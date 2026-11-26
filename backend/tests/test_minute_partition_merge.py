@@ -67,7 +67,9 @@ def test_merge_preserves_untouched_symbols_and_keeps_last_for_touched(tmp_path):
     a = stored.filter(pl.col("symbol") == "000001.SZ")
     assert a["close"].to_list() == [10.0, 10.9, 10.2]
     assert stored.height == 6
-    assert written == 6
+    # 返回值是新增行数 (1 根 09:33:00), 不是分区总行数: 分批同步会对同一分区
+    # 反复读改写, 累加总行数会乘上批数, 报出远超磁盘增量的行数。
+    assert written == 1
     assert stored.select(["symbol", "datetime"]).unique().height == stored.height
     # 全局有序不变量
     assert stored.equals(stored.sort("symbol", "datetime"))
@@ -96,7 +98,8 @@ def test_merge_aligns_provider_columns_and_legacy_numeric_types(tmp_path):
         "000001.SZ": [("2026-01-05 09:31:00", 11.0), ("2026-01-05 09:32:00", 12.0)],
     }).with_columns(pl.col("close").cast(pl.Int64)).select("symbol", "close", "datetime")
 
-    assert _write_minute_partition(incoming, minute_dir) == 3
+    # 新增 1 根 (09:32:00); 09:31:00 是已有键的覆盖更新, 不计入新增
+    assert _write_minute_partition(incoming, minute_dir) == 1
     stored = _read(minute_dir / "date=2026-01-05" / "part.parquet")
     assert stored.filter(pl.col("symbol") == "000001.SZ")["close"].to_list() == [11.0, 12.0]
     assert stored.filter(pl.col("symbol") == "600000.SH")["close"].to_list() == [8.0]

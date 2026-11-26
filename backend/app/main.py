@@ -28,6 +28,7 @@ from app.api import (
     guardian,
     import_center,
     indices,
+    internal_raw,
     intraday,
     kline,
     lab,
@@ -647,11 +648,16 @@ app.add_middleware(
 #   1. 未设密码 + 本机/内网 → 放行(让本机用户访问面板 + 调 /api/auth/setup 设密码)
 #   2. 未设密码 + 公网       → 拒绝(403, 防裸奔也防抢占; 引导本机设密码)
 #   3. 已设密码              → 检查 session, 无效则 401(前端跳登录)
-# 白名单: /api/auth/* (设密码/登录本身)、/health 等探活。
+# 白名单: /api/auth/* (设密码/登录本身)、/health 等探活、/api/internal 两个取数
+# 端点 (同机 Go 分发进程无会话 cookie, 端点内按 peer 地址自行校验本机/内网)。
+# 内部端点按精确路径列, 不用前缀 —— 前缀会让将来新增的 /api/internal/* 默认裸奔。
 _AUTH_WHITELIST_PREFIX = ("/api/auth/",)
 _AUTH_WHITELIST_EXACT = (
     "/health",
     "/api/health",
+    "/api/internal/quote-raw",
+    "/api/internal/index-quote-raw",
+    "/api/internal/depth-raw",
     "/openapi.json",
     "/api/openapi.json",
     "/docs",
@@ -783,6 +789,8 @@ app.include_router(news.router)
 app.include_router(events.router)
 app.include_router(rps.router)
 app.include_router(sector_rotation.router)
+# 中心服务的本机取数端点 (仅同机 Go 进程用, 端点内自行校验来源)
+app.include_router(internal_raw.router)
 
 # 二次开发路由与小粒度策略在所有核心路由后注册, 禁止覆盖核心路径。
 extension_registry, extension_load_errors = configure_backend_extensions(app)

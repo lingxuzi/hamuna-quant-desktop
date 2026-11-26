@@ -110,6 +110,14 @@ def index_quotes(
     if not rows:
         rows = _fallback_index_quotes_from_daily(request, symbol_list)
         return {"rows": rows, "count": len(rows), "source": "index_daily"}
+    # 实时缓存只覆盖 CORE_INDEX_SYMBOLS(4 只)+基准+监控规则的指数; 前端展示层
+    # 要 10 只核心指数, 缺的 5 只在有缓存时反而拿不到 (缓存非空就不走整表兜底)。
+    # 逐符号补齐: 实时行保持原样, 缺的从本地指数日K取最近收盘。
+    if symbol_list:
+        have = {r.get("symbol") for r in rows}
+        missing = [s for s in symbol_list if s and s not in have]
+        if missing:
+            rows = rows + _fallback_index_quotes_from_daily(request, missing)
     return {"rows": rows, "count": len(rows), "source": "realtime"}
 
 

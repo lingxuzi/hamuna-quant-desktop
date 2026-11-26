@@ -11,9 +11,9 @@ from unittest.mock import MagicMock
 
 import polars as pl
 
+from app.data_providers.capabilities import Cap, CapabilityLimits, CapabilitySet
 from app.market_time import CN_TZ
 from app.services import kline_sync
-from app.data_providers.capabilities import Cap, CapabilityLimits, CapabilitySet
 
 
 def test_fetch_minute_single_window_is_beijing_wall_clock(monkeypatch):
@@ -65,7 +65,7 @@ def _capture_minute_window(monkeypatch, tmp_path, local_dt: datetime, **kwargs) 
 
     repo = MagicMock()
     repo.store.data_dir = tmp_path
-    repo.execute_one = lambda sql: (local_dt,)
+    repo.execute_one = lambda sql, params=None: (local_dt,)
     kline_sync.sync_and_persist_minute(
         ["600000.SH"],
         repo,
@@ -82,7 +82,11 @@ def test_sync_and_persist_minute_incremental_window_is_beijing_wall_clock(monkey
     UTC 容器上起点(北京 14:30)反而晚于终点, 一个请求都发不出去, 分钟 K 永远
     停在首次拉取的位置。
     """
-    local_latest = datetime(2026, 8, 14, 14, 30)  # 本地最新分钟 K: 北京墙钟 naive
+    # 本地最新分钟 K: 北京墙钟 naive。必须落在增量窗口下限 (now - 12 天) 之内,
+    # 否则会被 _minute_incremental_start 的 floor 钳掉 —— 那是另一条断言。
+    local_latest = (
+        kline_sync.cn_now() - timedelta(days=1)
+    ).replace(tzinfo=None, microsecond=0)
 
     captured = _capture_minute_window(monkeypatch, tmp_path, local_latest)
     start, end = captured["start_time"], captured["end_time"]

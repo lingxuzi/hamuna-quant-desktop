@@ -1,0 +1,231 @@
+"""中心数据服务客户端 provider 测试。
+
+覆盖四个最容易出错的地方:
+  1. offset 分页 —— 中心按 limit 截断, 客户端必须翻页到「不足 limit」才停,
+     否则要么少一半数据, 要么无限翻同一页;
+  2. adj_factor 类型 —— 全 null 列会被 polars 推成 Null dtype, 落盘时与
+     已有 schema 冲突;
+  3. depth 形状 —— easytdx 给平铺 bid_prices/ask_prices, 通用 HTTP 源给
+     [[价,量]], 两边都要归一成 depth_service 认的形状;
+  4. instruments —— 中心返回扁平 13 列, provider 契约要 ext 嵌套。
+"""
+from __future__ import annotations
+
+import httpx
+import polars as pl
+import pytest
+
+from app.data_providers.base import ProviderRequestError
+from app.plugins.center import provider as center_mod
+from app.plugins.center.provider import CenterProvider
+
+
+@pytest.fixture
+def provider(monkeypatch: pytest.MonkeyPatch) -> CenterProvider:
+    monkeypatch.setattr(center_mod, "center_url", lambda: "http://center.test")
+    monkeypatch.setattr(center_mod, "center_token", lambda: "")
+    p = CenterProvider()
+    yield p
+    p.close()
+
+
+def _bind(p: CenterProvider, handler) -> list[httpx.Request]:
+    """把 provider 的 HTTP 客户端换成 mock, 并记录收到的请求。"""
+    seen: list[httpx.Request] = []
+
+    def _wrapped(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return handler(request)
+
+    p._client = httpx.Client(transport=httpx.MockTransport(_wrapped))
+    return seen
+
+
+# ── 1. offset 分页 ──────────────────────────────────────────────
+def test_pages_advance_offset_until_short_page(provider, monkeypatch):
+    monkeypatch.setattr(center_mod, "_PAGE_SIZE", 3)
+    rows = [{"symbol": f"S{i}.SZ", "date": "2024-01-02"} for i in range(7)]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        offset = int(request.url.params.get("offset", "0"))
+        limit = int(request.url.params.get("limit", "0"))
+        return httpx.Response(200, json=rows[offset:offset + limit])
+
+    seen = _bind(provider, handler)
+    out = provider._rows("/v1/daily", {"symbols": "A"})
+
+    assert len(out) == 7
+    assert [int(r.url.params.get("offset")) for r in seen] == [0, 3, 6]
+    # limit 必须与中心的 maxRows 对齐, 否则服务端会按更小的上限截断
+    assert int(seen[0].url.params.get("limit")) == 3
+
+
+def test_pages_single_full_page_stops(provider, monkeypatch):
+    """恰好一页取满时仍要再要一次, 靠「不足 limit」判断结束。"""
+    monkeypatch.setattr(center_mod, "_PAGE_SIZE", 2)
+    calls = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(int(request.url.params.get("offset", "0")))
+        offset = calls[-1]
+        if offset == 0:
+            return httpx.Response(200, json=[{"symbol": "A"}, {"symbol": "B"}])
+        return httpx.Response(200, json=[])
+
+    _bind(provider, handler)
+    assert len(provider._rows("/v1/daily", {})) == 2
+    assert calls == [0, 2]
+
+
+def test_get_raises_on_error_status(provider):
+    _bind(provider, lambda request: httpx.Response(401, text="令牌无效"))
+    with pytest.raises(ProviderRequestError, match="令牌"):
+        provider.get_realtime()
+
+    _bind(provider, lambda request: httpx.Response(500, text="boom"))
+    with pytest.raises(ProviderRequestError, match="500"):
+        provider.get_realtime()
+
+
+def test_get_raises_when_payload_not_array(provider):
+    _bind(provider, lambda request: httpx.Response(200, json={"oops": 1}))
+    with pytest.raises(ProviderRequestError):
+        provider.get_realtime()
+
+
+# ── 2. adj_factor 类型 ─────────────────────────────────────────
+def test_adj_factor_casts_all_null_columns(provider):
+    rows = [{
+        "symbol": "000001.SZ",
+        "trade_date": "2024-01-02",
+        "ex_factor": 1.0,
+        "dividend": None,
+        "bonus": None,
+        "allot": None,
+        "allot_price": None,
+        "prev_close": 10.5,
+    }]
+    _bind(provider, lambda request: httpx.Response(200, json=rows))
+
+    df = provider.get_adj_factors(["000001.SZ"], None, None)
+    assert df.schema["trade_date"] == pl.Date
+    # 全 null 列不能是 Null dtype —— 落盘会与已有分区 schema 冲突
+    for col in ("dividend", "bonus", "allot", "allot_price"):
+        assert df.schema[col] == pl.Float64, f"{col} 应为 Float64"
+    assert df.schema["ex_factor"] == pl.Float64
+    assert df.height == 1
+
+
+def test_adj_factor_empty_returns_typed_frame(provider):
+    _bind(provider, lambda request: httpx.Response(200, json=[]))
+    df = provider.get_adj_factors(["000001.SZ"], None, None)
+    assert df.is_empty()
+    assert df.schema["trade_date"] == pl.Date
+
+
+# ── 3. depth 形状归一 ──────────────────────────────────────────
+def test_depth_normalizes_both_shapes(provider):
+    body = {
+        # 通用 HTTP 源形状: [[价,量], ...]
+        "A.SZ": {"asks": [[11.0, 100]], "bids": [[10.9, 200]]},
+        # easytdx 形状: 平铺价量数组
+        "B.SZ": {
+            "ask_prices": [12.0], "ask_volumes": [300],
+            "bid_prices": [11.9], "bid_volumes": [400],
+            "timestamp": 1700000000000,
+        },
+    }
+    _bind(provider, lambda request: httpx.Response(200, json=body))
+
+    out = provider.get_depth_batch(["A.SZ", "B.SZ"])
+    assert out["A.SZ"]["asks"] == [[11.0, 100]]
+    assert out["A.SZ"]["ask_volumes"] == [100]
+    assert out["A.SZ"]["bids"] == [[10.9, 200]]
+    assert out["B.SZ"]["asks"] == [[12.0, 300]]
+    assert out["B.SZ"]["bid_volumes"] == [400]
+    assert out["B.SZ"]["timestamp"] == 1700000000000
+
+
+def test_depth_empty_symbols_returns_empty(provider):
+    assert provider.get_depth_batch([]) == {}
+
+
+# ── 4. instruments ext 嵌套 ────────────────────────────────────
+def test_instruments_renest_into_ext(provider):
+    body = [{
+        "symbol": "000001.SZ", "name": "平安银行", "code": "000001",
+        "exchange": "SZSE", "region": "CN", "type": "stock",
+        "listing_date": "1991-04-03", "total_shares": 19405918198.0,
+        "float_shares": 19405918198.0, "tick_size": 0.01,
+        "limit_up": 14.36, "limit_down": 10.2,
+    }]
+    _bind(provider, lambda request: httpx.Response(200, json=body))
+
+    out = provider.get_instruments("stock")
+    assert len(out) == 1
+    item = out[0]
+    assert item["symbol"] == "000001.SZ"
+    assert item["name"] == "平安银行"
+    # 维表同步只认 ext 里的字段, 扁平形状会被静默丢掉
+    assert item["ext"]["listing_date"] == "1991-04-03"
+    assert item["ext"]["tick_size"] == 0.01
+    assert item["ext"]["limit_up"] == 14.36
+
+
+def test_instruments_drops_absent_limits(provider):
+    """中心 parquet 的 limit_up/limit_down 是未填充列 —— 不该搬成 None 传下去。"""
+    body = [{
+        "symbol": "920992.BJ", "name": "X", "code": "920992",
+        "exchange": "BSE", "region": "CN", "type": "stock",
+        "listing_date": "2022-10-18", "total_shares": 1.0,
+        "float_shares": 1.0, "tick_size": 0.01,
+    }]
+    _bind(provider, lambda request: httpx.Response(200, json=body))
+
+    ext = provider.get_instruments("stock")[0]["ext"]
+    assert "limit_up" not in ext and "limit_down" not in ext
+    assert ext["listing_date"] == "2022-10-18"
+
+
+# ── daily 形状 ─────────────────────────────────────────────────
+def test_daily_volume_is_int64(provider):
+    rows = [{
+        "symbol": "000001.SZ", "date": "2024-01-02",
+        "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2,
+        "volume": 12345.0, "amount": 1.2e8,
+    }]
+    _bind(provider, lambda request: httpx.Response(200, json=rows))
+
+    df = provider.get_daily(["000001.SZ"], None, None)
+    assert df.schema["volume"] == pl.Int64
+    assert df.schema["date"] == pl.Date
+    assert df["volume"][0] == 12345
+
+
+def test_daily_no_symbols_yields_nothing(provider):
+    _bind(provider, lambda request: httpx.Response(200, json=[]))
+    assert provider.get_daily([], None, None).is_empty()
+
+# ── 5. 指数实时快照 ────────────────────────────────────────────
+def test_index_realtime_hits_dedicated_endpoint(provider):
+    """指数在源侧是独立端点: 全市场快照 (/v1/realtime) 里根本没有指数代码。
+
+    quote_service 用 getattr 鸭子类型探测, 缺这个方法时指数缓存恒空 ——
+    盘中侧栏指数退化成上一交易日收盘, kline_index_enriched 也不再更新。
+    """
+    rows = [{"symbol": "000001.SH", "name": "上证指数", "last_price": 3476.9,
+             "prev_close": 3476.4, "change_pct": 0.001}]
+    seen = _bind(provider, lambda request: httpx.Response(200, json=rows))
+
+    out = provider.get_realtime_indices(["000001.SH"])
+    assert out == rows
+    assert seen[0].url.path == "/v1/index_realtime"
+    assert seen[0].url.params["symbols"] == "000001.SH"
+
+def test_index_realtime_failure_returns_none_not_empty(provider):
+    """None = 拉取失败 (上层保留上轮缓存), [] = 确实没数据。两者不能混淆。"""
+    _bind(provider, lambda request: httpx.Response(503, text="上游不可用"))
+    assert provider.get_realtime_indices(["000001.SH"]) is None
+
+def test_index_realtime_empty_symbols_returns_empty(provider):
+    assert provider.get_realtime_indices([]) == []

@@ -73,6 +73,10 @@ class HeavyJobLimiter:
             return {"capacity": self.capacity, "in_use": self._used, "waiting": len(self._waiters),
                     "max_waiters": self._max_waiters}
 
+    def held_weight(self) -> int:
+        """当前线程已持有的重任务预留量 (0 = 未持)。只读, 不参与调度。"""
+        return getattr(self._local, "weight", 0)
+
     @property
     def in_use(self) -> int:
         with self._condition:

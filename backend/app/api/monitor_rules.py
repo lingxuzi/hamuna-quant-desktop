@@ -407,6 +407,9 @@ def _demo_rule(rule_id: str, name: str, rtype: str, scope: str, symbols: list[st
     return rule
 
 
+# 每行 7 项: (名称, 类型, 范围, 标的, 条件, 逻辑, 严重度)。
+# 别给前几行补第 8 项 —— 解包处只取 7 项; 早期版本把 severity 写了两遍
+# ("warn", "warn"), 解包 8 项时抛 ValueError, /api/monitor-rules/seed 恒 500。
 _DEMO_RULES_TEMPLATE = [
     ("个股信号 · 茅台放量突破", "signal", "symbols", ["600519.SH"],
      [{"field": "signal_volume_surge", "op": "truth"},
@@ -414,15 +417,15 @@ _DEMO_RULES_TEMPLATE = [
     ("个股信号 · 宁德金叉", "signal", "symbols", ["300750.SZ"],
      [{"field": "signal_ma_golden_5_20", "op": "truth"}], "or", "info"),
     ("价格 · 平安跌幅监控", "price", "symbols", ["000001.SZ"],
-     [{"field": "change_pct", "op": "<", "value": -0.03}], "or", "warn", "warn"),
+     [{"field": "change_pct", "op": "<", "value": -0.03}], "or", "warn"),
     ("价格 · 比亚迪RSI超卖", "price", "symbols", ["002594.SZ"],
-     [{"field": "rsi_14", "op": "<", "value": 30}], "and", "warn", "warn"),
+     [{"field": "rsi_14", "op": "<", "value": 30}], "and", "warn"),
     ("市场异动 · 全市场涨停", "market", "all", [],
-     [{"field": "signal_limit_up", "op": "truth"}], "or", "critical", "critical"),
+     [{"field": "signal_limit_up", "op": "truth"}], "or", "critical"),
     ("市场异动 · 全市场炸板", "market", "all", [],
-     [{"field": "signal_broken_limit_up", "op": "truth"}], "or", "warn", "warn"),
+     [{"field": "signal_broken_limit_up", "op": "truth"}], "or", "warn"),
     ("市场异动 · 跌幅超5%", "market", "all", [],
-     [{"field": "change_pct", "op": "<", "value": -0.05}], "or", "warn", "warn"),
+     [{"field": "change_pct", "op": "<", "value": -0.05}], "or", "warn"),
     ("个股信号 · 茅台跌破MA20", "signal", "symbols", ["600519.SH"],
      [{"field": "signal_ma20_breakdown", "op": "truth"}], "or", "info"),
 ]
@@ -457,9 +460,10 @@ def seed_demo_rules(request: Request):
     ts = int(_time.time() * 1000)
     created = []
     i = 0
-    for (name, rtype, scope, symbols, conditions, logic, severity, sev) in _DEMO_RULES_TEMPLATE:
+    for (name, rtype, scope, symbols, conditions, logic, severity) in _DEMO_RULES_TEMPLATE:
         rule_id = f"demo_{ts}_{i}"
-        rule = _demo_rule(rule_id, name, rtype, scope, symbols, conditions, logic, 3600, sev)
+        rule = _demo_rule(rule_id, name, rtype, scope, symbols, conditions, logic,
+                          3600, severity)
         monitor_rules.save_one(_data_dir(request), rule)
         created.append(rule_id)
         i += 1

@@ -13,10 +13,12 @@ easytdx 同时保留 app/plugins/easytdx/plugin.yaml: 那份清单承载「安�
 """
 from __future__ import annotations
 
+from app.plugins.center.provider import CenterProvider
 from app.plugins.easytdx.provider import EasyTdxProvider
 
 _PROVIDERS = {
     "easytdx": EasyTdxProvider,
+    "center": CenterProvider,
 }
 
 

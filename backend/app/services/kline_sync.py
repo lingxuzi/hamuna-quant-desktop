@@ -11,6 +11,7 @@ import contextlib
 import inspect
 import logging
 import shutil
+import threading
 import time
 import uuid
 from collections.abc import Callable
@@ -1036,10 +1037,56 @@ def _datetime_to_ms(dt: datetime) -> int:
     return int(dt.timestamp() * 1000)
 
 
-def _write_minute_partition(df: pl.DataFrame, minute_dir) -> int:
-    """按 _trade_date 分区落盘分钟 K (读旧→concat→unique→原子写)。返回写入行数。
+def _minute_partition_fingerprint(path: Path) -> tuple[int, int] | None:
+    """分区文件的修改指纹 (mtime_ns, size); 不存在返回 None。"""
+    try:
+        st = path.stat()
+    except FileNotFoundError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _merged_minute_partition(day_df: pl.DataFrame, out: Path) -> tuple[pl.DataFrame, int]:
+    """算出该分区的最终 DataFrame 与本次新增行数 (不落盘, 可在锁外执行)。"""
+    new_rows = day_df.drop("_trade_date")
+    if not out.exists():
+        return new_rows.sort("symbol", "datetime"), new_rows.height
+    existing = pl.read_parquet(out)
+    if "datetime" in existing.columns:
+        existing = existing.filter(pl.col("datetime").is_not_null())
+    # 只对本次触及的 symbol 合并去重, 未触及行原样保留: 单股补齐时避免
+    # 为合并几行数据把全市场分区整体 unique 的写放大 (issue #305)。
+    touched = new_rows["symbol"].unique().to_list()
+    same = existing.filter(pl.col("symbol").is_in(touched))
+    other = existing.filter(~pl.col("symbol").is_in(touched))
+    merged = pl.concat([same, new_rows], how="diagonal_relaxed").unique(
+        subset=["symbol", "datetime"], keep="last",
+    )
+    merged = pl.concat([other, merged], how="diagonal_relaxed")
+    added = len(
+        set(zip(new_rows["symbol"].to_list(), new_rows["datetime"].to_list(), strict=True))
+        - set(zip(same["symbol"].to_list(), same["datetime"].to_list(), strict=True))
+    )
+    return merged.sort("symbol", "datetime"), added
+
+
+def _write_minute_partition(
+    df: pl.DataFrame, minute_dir: Path, *, write_lock: threading.Lock | None = None,
+) -> int:
+    """按 _trade_date 分区落盘分钟 K (读旧→concat→unique→原子写)。返回**新增**行数。
 
     抽自原 sync_and_persist_minute 末尾的循环, 供流式落盘 (每段一次) 与一次性迁移共用。
+
+    只算本次真正落进分区的新行, 不算分区原有行: 分批同步会对同一分区反复
+    读-改-写, 按总行数累加会乘上批数 (2026-11-26 实测 112 批把 666923 行报成
+    74690038 行, 磁盘一行没多)。
+
+    write_lock: 仓库存写锁。给了就按仓库既有模式做「锁外读+合并, 锁内只做
+    指纹校验 + 原子替换」(见 repository._optimistic_upsert_partition), 失配重试。
+    必须这样做: 全历史补齐时一个 chunk 会同时写 8 个分区、每个 117 万行, 读+
+    unique+排序约 3s —— 全压在全局写锁里会让 watchdog 的 1s 写锁试探连续超时,
+    进程被判定僵死自杀 (2026-11-26 客户端实测)。不给则保持原样直读直写, 由
+    调用方自己持锁。
     """
     if df.is_empty():
         return 0
@@ -1049,25 +1096,26 @@ def _write_minute_partition(df: pl.DataFrame, minute_dir) -> int:
         trade_date = day_df["_trade_date"][0]
         out = minute_dir / f"date={trade_date}" / "part.parquet"
         out.parent.mkdir(parents=True, exist_ok=True)
-        if out.exists():
-            existing = pl.read_parquet(out)
-            if "datetime" in existing.columns:
-                existing = existing.filter(pl.col("datetime").is_not_null())
-            new_rows = day_df.drop("_trade_date")
-            # 只对本次触及的 symbol 合并去重, 未触及行原样保留: 单股补齐时避免
-            # 为合并几行数据把全市场分区整体 unique 的写放大 (issue #305)。
-            touched = new_rows["symbol"].unique().to_list()
-            same = existing.filter(pl.col("symbol").is_in(touched))
-            other = existing.filter(~pl.col("symbol").is_in(touched))
-            merged = pl.concat([same, new_rows], how="diagonal_relaxed").unique(
-                subset=["symbol", "datetime"], keep="last",
-            )
-            day_df = pl.concat([other, merged], how="diagonal_relaxed")
+        if write_lock is None:
+            merged, added = _merged_minute_partition(day_df, out)
+            _atomic_write_parquet(merged, out)
+            written += added
+            continue
+        for _ in range(3):
+            base_fp = _minute_partition_fingerprint(out)
+            merged, added = _merged_minute_partition(day_df, out)
+            with write_lock:
+                if _minute_partition_fingerprint(out) != base_fp:
+                    continue  # 基底被并发写者改过, 出锁重读重算
+                _atomic_write_parquet(merged, out)
+            written += added
+            break
         else:
-            day_df = day_df.drop("_trade_date")
-        day_df = day_df.sort("symbol", "datetime")
-        _atomic_write_parquet(day_df, out)
-        written += day_df.height
+            # 乐观重试耗尽 (罕见: 高频并发写同一分区): 锁内直读直写保正确性
+            with write_lock:
+                merged, added = _merged_minute_partition(day_df, out)
+                _atomic_write_parquet(merged, out)
+            written += added
     return written
 
 
@@ -1383,6 +1431,11 @@ def _fetch_minute_single(
 
     只走生效分钟源的 provider 契约; 源不可用或请求失败时 fail-closed,
     不跨源补数据, 避免同一批分钟K混进两个源。
+
+    例外: 指数分钟不落盘、中心也不分发 (中心只镜像 8 个股票数据集), 生效源
+    若对 index 空手而归, 按 kline_sync 一贯的「链上下一跳」契约回退默认源。
+    不这样做的后果实测: 日K源切到中心后 /api/index/minute 恒返回 0 行,
+    分时图全空 —— 而股票分钟仍正常, 极难归因。
     """
     from datetime import datetime
     # 北京时间窗口必须带时区: naive datetime 会被 .timestamp() 按服务器本地时区解释,
@@ -1394,9 +1447,35 @@ def _fetch_minute_single(
         [symbol], start_time=start_time, end_time=end_time,
         asset_type=asset_type, freq="1m",
     )
-    if not resolved or df is None:
-        return pl.DataFrame()
-    return df
+    if resolved and df is not None and not df.is_empty():
+        return df
+    if asset_type != "index":
+        # 股票/ETF 分钟必须 fail-closed: 混源会把两份口径写进同一批分区。
+        return df if resolved and df is not None else pl.DataFrame()
+
+    # 指数分钟: 只读不落盘, 回退不会污染任何分区。
+    from app.data_providers import custom as custom_sources
+    from app.data_providers.capabilities import default_provider_for
+
+    selected = _selected_minute_provider_name()
+    for name in (default_provider_for("minute"), "easytdx"):
+        if not name or name == selected:
+            continue
+        if not custom_sources.provider_has_dataset(name, "minute"):
+            continue
+        try:
+            fallback = custom_sources.get_provider(name)
+            out = fallback.get_minute(
+                [symbol], start_time=start_time, end_time=end_time,
+                asset_type="index", freq="1m",
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.warning("指数分钟回退源 %s 拉取失败: %s", name, e)
+            continue
+        if out is not None and not out.is_empty():
+            logger.info("指数分钟 %s 由回退源 %s 提供 (生效源 %s 无该资产)", symbol, name, selected)
+            return _normalize_minute(out, source=name)
+    return pl.DataFrame()
 
 
 def fetch_adj_factor_single(
@@ -1447,6 +1526,45 @@ def _latest_minute_datetime(repo: KlineRepository, asset_type: AssetType = "stoc
     except Exception:  # noqa: BLE001
         pass
     return None
+
+
+# 增量起点要落到「最落后的那只票」: 分批同步里只要有一票刷到今天, 全表 max
+# 就顶到今天, 其余票的历史缺口永远补不上 (2026-11-26 实测: 客户端 5 只票有
+# 11-26, 其余 5 千只停在 11-17, days=5 的偏好完全失效)。按 symbol 分组取
+# max 再取全局 min, 语义是「缺得最多的那只票从哪里接着补」。成本 ~0.12s。
+#
+# 只统计末根 K 落在窗口内的标的 (HAVING mx >= floor): 长期停牌票的末根 K
+# 可能是几年前, 计入就会让日常同步变成全市场回溯数年。窗口外的缺口交给
+# /api/kline/repair_minute_gaps 定向补, 不在日常路径上做。窗口内一只都没有
+# (首拉、或唯一标的本身很旧) 时退化为全表最新, 保持原行为。
+def _minute_incremental_start(
+    repo: KlineRepository, symbols: list[str], asset_type: AssetType = "stock",
+    floor: datetime | None = None,
+) -> datetime | None:
+    """增量起点: 请求标的中最落后的末根 K (只数末根 K 落在 floor 之后的)。"""
+    if not symbols:
+        return None
+    table = "kline_etf_minute" if asset_type == "etf" else "kline_minute"
+    having = ""
+    params: list = list(symbols)
+    if floor is not None:
+        having = " HAVING max(datetime) >= ?"
+        params.append(_as_beijing(floor).replace(tzinfo=None))
+    try:
+        res = repo.execute_one(
+            "SELECT min(mx) FROM (SELECT symbol, max(datetime) AS mx "
+            f"FROM {table} WHERE symbol IN ({','.join('?' * len(symbols))}) "
+            f"GROUP BY symbol{having})",
+            params,
+        )
+        if res and res[0]:
+            d = res[0]
+            if isinstance(d, datetime):
+                return _as_beijing(d)
+            return _as_beijing(datetime.fromisoformat(str(d)))
+    except Exception as e:  # noqa: BLE001
+        logger.warning("分钟增量起点查询失败, 退化为全表最新: %s", e)
+    return _latest_minute_datetime(repo, asset_type)
 
 
 def _earliest_minute_datetime(repo: KlineRepository, asset_type: AssetType = "stock") -> datetime | None:
@@ -1536,10 +1654,8 @@ def _migrate_symbol_to_date_partition(repo: KlineRepository) -> None:
             if f.is_file():
                 f.unlink()
         # 移除空目录
-        try:
+        with contextlib.suppress(OSError):
             d.rmdir()
-        except OSError:
-            pass
 
     logger.info("minute-K migration done: %d rows migrated", combined.height)
 
@@ -1623,11 +1739,16 @@ def sync_and_persist_minute(
     else:
         # 默认增量模式: 首次拉取回溯 N 天, 已有数据则从最新时间增量补到今天
         # force_full_days=True: 强制回溯 days 自然日 (个股补齐历史, 不增量)
-        last_dt = _latest_minute_datetime(repo, asset_type)
+        # 增量起点 = 请求标的中最落后的末根 K (见 _minute_incremental_start);
+        # 不能只看全表 max, 否则一票刷到今天其余票的缺口永远补不上。
+        calendar_days = int(days * 7 / 5) + 5
+        floor = now - timedelta(days=calendar_days)
+        last_dt = None if force_full_days else _minute_incremental_start(
+            repo, symbols, asset_type, floor=floor
+        )
         if force_full_days:
             # 按交易日换算自然日 (7/5 系数), 确保覆盖足够交易日
-            calendar_days = int(days * 7 / 5) + 5
-            start_time = now - timedelta(days=calendar_days)
+            start_time = floor
         elif last_dt:
             start_time = last_dt
         else:
@@ -1651,9 +1772,11 @@ def sync_and_persist_minute(
         if source_stamp != preferences.data_source_stamp():
             raise WorkBusyError("分钟数据源配置已变化，请重新补齐")
         # 单股自动补齐可能与另一个补齐请求同时写同一日期分区。Windows 不允许
-        # 替换仍被另一写入占用的临时文件,因此读-改-写必须复用仓库写锁。
-        with repo._write_lock:
-            written_box[0] += _write_minute_partition(seg_df, minute_dir)
+        # 替换仍被另一写入占用的临时文件 —— 所以必须与其它写者串行, 但只串行
+        # 「指纹校验 + 替换」, 读+unique+排序留在锁外 (见 _write_minute_partition)。
+        written_box[0] += _write_minute_partition(
+            seg_df, minute_dir, write_lock=repo._write_lock,
+        )
 
     segment_days = preferences.get_minute_sync_segment_days()
     try:

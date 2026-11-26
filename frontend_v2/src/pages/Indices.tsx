@@ -101,8 +101,10 @@ export function Indices() {
   }
 
   const quotes = useQuery({
-    queryKey: QK.indexQuotes,
-    queryFn: () => api.indexQuotes(),
+    queryKey: [...QK.indexQuotes, 'page', 'core'] as const,
+    // 传核心 10 只: 后端实时缓存只含 4 只核心 + 基准 + 监控规则指数, 不传符号
+    // 时缺的 5 格全显示「—」。传了才走按符号补齐。
+    queryFn: () => api.indexQuotes(CORE_INDEXES.map(p => p.symbol)),
     placeholderData: (prev) => prev,
   })
 

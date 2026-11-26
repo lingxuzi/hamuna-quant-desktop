@@ -68,8 +68,9 @@ def pull(repo, symbols: list[str], *, asset_type: str, start: datetime, end: dat
             raise WorkBusyError("分钟数据源或价格基准已变化，请重新加载")
         if not frame.is_empty():
             try:
-                with repo._write_lock:
-                    kline_sync._write_minute_partition(frame, folder)
+                kline_sync._write_minute_partition(
+                    frame, folder, write_lock=repo._write_lock,
+                )
                 if on_updated:
                     on_updated("minute")
             except Exception:  # noqa: BLE001 -- persistence must preserve live/local fallback

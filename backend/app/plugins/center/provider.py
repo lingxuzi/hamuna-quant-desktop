@@ -1,0 +1,449 @@
+"""中心数据服务的客户端 provider —— 从团队自建的 Go 分发服务拉数。
+
+为什么不用 YAML 自定义源 (``GenericHTTPProvider``): 它是「按 symbols 分批发
+请求」, 而中心是「按日期分区 + 单次 20 万行上限」。全市场一天 5580 行, 分批
+请求一旦合计超限, 服务端会按上限截断而后返回 200 —— 同步报成功、数据缺一半。
+所以这里用专用类: 请求带 ``offset``, 直到某页返回行数少于 limit 为止。
+
+契约 (与中心 ``data_center/README.md`` 一致):
+  - 全部响应是扁平 JSON 数组 (depth5 是按 symbol 键的对象)
+  - daily 是原始价; 前复权由客户端 ``indicators.pipeline`` 用本地因子链计算
+  - minute 是中心侧已定口径的序列, 客户端原样接收
+  - daily/minute ``volume`` 单位手, ``amount`` 元; realtime 的
+    ``change_pct`` / ``turnover_rate`` 是小数制
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Iterator
+from dataclasses import dataclass, field
+from datetime import datetime
+
+import httpx
+import polars as pl
+
+from app.data_providers.base import ProviderRequestError
+from app.data_providers.normalizer import normalize_daily
+from app.secrets_store import get_env_backed_secret
+
+logger = logging.getLogger(__name__)
+
+_DATASETS = (
+    "daily", "adj_factor", "realtime", "minute",
+    "depth5", "full_minute", "financial", "instruments",
+)
+
+# 与中心 maxRows 对齐: 单页取满即视为「可能还有」, 继续用 offset 续取。
+_PAGE_SIZE = 200_000
+_TIMEOUT = 60.0
+# 分页之间的最小间隔: 中心是我们自己的服务, 不需要压测式的连发。
+_PAGE_INTERVAL_S = 0.05
+# 单请求最多带多少个标的: 全市场 5584 只拼成一个查询串约 56KB, 服务端拒收
+# ("URL component 'query' too long"), 按批切开。
+_SYMBOLS_PER_REQ = 1000
+
+_ADJ_SCHEMA = {
+    "symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64,
+    "dividend": pl.Float64, "bonus": pl.Float64, "allot": pl.Float64,
+    "allot_price": pl.Float64, "prev_close": pl.Float64,
+}
+
+
+def center_url() -> str:
+    """中心地址 (Settings.center_url)。留空 = 未部署中心。"""
+    from app.config import settings
+
+    return (settings.center_url or "").strip().rstrip("/")
+
+
+def center_token() -> str:
+    """鉴权令牌: 设置页写入的 secrets.json 优先, .env 的 CENTER_TOKEN 兜底。"""
+    return get_env_backed_secret("center_api_key", "CENTER_TOKEN")
+
+
+def availability() -> tuple[bool, str]:
+    """插件可用性: 只查地址是否配置, 不做网络探测 (冷启动不该等 TCP 超时)。"""
+    if not center_url():
+        return False, "未配置中心地址, 在 .env 设置 CENTER_URL"
+    return True, "ok"
+
+
+@dataclass
+class _CenterConfig:
+    """轻量 config shim, 让 custom loader 的 provider_has_dataset 能识别本 provider。"""
+
+    name: str = "center"
+    display_name: str = "团队数据服务"
+    datasets: dict = field(default_factory=lambda: dict.fromkeys(_DATASETS))
+    path: None = None
+    builtin: bool = True
+
+
+class CenterProvider:
+    """中心分发服务的客户端。历史数据按分区 + offset 分页取, 实时原样透传。"""
+
+    name = "center"
+    builtin = True
+
+    def __init__(self) -> None:
+        self.config = _CenterConfig()
+        self._client: httpx.Client | None = None
+
+    def close(self) -> None:
+        if self._client is not None:
+            self._client.close()
+            self._client = None
+
+    # ---- 传输 ----
+    def _http(self) -> httpx.Client:
+        if self._client is None:
+            self._client = httpx.Client(timeout=_TIMEOUT, follow_redirects=True)
+        return self._client
+
+    def _get(self, path: str, params: dict) -> object:
+        base = center_url()
+        if not base:
+            raise ProviderRequestError("中心地址未配置 (CENTER_URL)")
+        headers = {}
+        token = center_token()
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        try:
+            resp = self._http().get(base + path, params=params, headers=headers)
+        except httpx.HTTPError as e:
+            raise ProviderRequestError(f"中心请求失败 {path}: {e}") from e
+        if resp.status_code == 401:
+            raise ProviderRequestError("中心拒绝了令牌, 检查 CENTER_TOKEN")
+        if resp.status_code != 200:
+            # 明确失败必须抛, 不能退化成「空数据」骗上层同步成功
+            raise ProviderRequestError(
+                f"中心返回 {resp.status_code} {path}: {resp.text[:200]}",
+            )
+        try:
+            return resp.json()
+        except ValueError as e:
+            raise ProviderRequestError(f"中心返回了非 JSON: {path}") from e
+
+    def _pages(self, path: str, params: dict) -> Iterator[list[dict]]:
+        """按 offset 分页取, 某页不足 limit 即结束。
+
+        ``symbols`` 会自动切成多批: 全市场 5584 只拼成一个查询串约 56KB, 服务端
+        直接 414/400 (实测 httpx 报 "URL component 'query' too long")。切成多批
+        再分页, 各批标的互不重叠, 结果并集与原语义一致。
+        """
+        params = dict(params)
+        symbols = params.pop("symbols", None)
+        chunks = _split_symbols(symbols) if symbols else [None]
+        for chunk in chunks:
+            page_params = params if chunk is None else {**params, "symbols": chunk}
+            offset = 0
+            while True:
+                body = self._get(path, {**page_params, "limit": _PAGE_SIZE, "offset": offset})
+                if not isinstance(body, list):
+                    raise ProviderRequestError(
+                        f"中心 {path} 应返回数组, 实际 {type(body).__name__}")
+                yield body
+                if len(body) < _PAGE_SIZE:
+                    break
+                offset += len(body)
+                time.sleep(_PAGE_INTERVAL_S)
+
+    def _rows(self, path: str, params: dict) -> list[dict]:
+        rows: list[dict] = []
+        for page in self._pages(path, params):
+            rows.extend(page)
+        return rows
+
+    # ---- daily ----
+    def iter_daily(
+        self,
+        symbols: list[str],
+        start_time: datetime | None,
+        end_time: datetime | None,
+        asset_type: str = "stock",
+        on_chunk_done=None,
+    ) -> Iterator[pl.DataFrame]:
+        """按日期分区逐页产出日K帧 (raw 原始价)。
+
+        进度语义与逐标的源不同: 中心不知道自己有多少页, 所以 (done, total) 用
+        递增页号表示「第 N 批」, 进度条只会单调前进、不会停在 50%。
+        """
+        if not symbols:
+            if on_chunk_done:
+                on_chunk_done(0, 0)
+            return
+        params = {"symbols": ",".join(symbols)}
+        if start_time is not None:
+            params["start"] = start_time.date().isoformat()
+        if end_time is not None:
+            params["end"] = end_time.date().isoformat()
+        page_no = 0
+        for page in self._pages("/v1/daily", params):
+            page_no += 1
+            if on_chunk_done:
+                on_chunk_done(page_no, page_no + 1)
+            df = self._daily_frame(page)
+            if not df.is_empty():
+                yield df
+        logger.info(
+            "center daily: %d 只 / %s~%s → %d 页",
+            len(symbols), params.get("start"), params.get("end"), page_no,
+        )
+
+    def get_daily(
+        self,
+        symbols: list[str],
+        start_time: datetime | None,
+        end_time: datetime | None,
+        asset_type: str = "stock",
+        on_chunk_done=None,
+    ) -> pl.DataFrame:
+        frames = [
+            df for df in self.iter_daily(
+                symbols, start_time, end_time, asset_type, on_chunk_done=on_chunk_done,
+            )
+            if not df.is_empty()
+        ]
+        return pl.concat(frames, how="diagonal_relaxed") if frames else pl.DataFrame()
+
+    def _daily_frame(self, rows: list[dict]) -> pl.DataFrame:
+        if not rows:
+            return pl.DataFrame()
+        df = normalize_daily(rows, source=self.name)
+        if df.is_empty():
+            return df
+        # 存储契约: 日K volume 是整数手 (中心 parquet 同口径), 别让 float 漏进分区
+        return (
+            df.with_columns(pl.col("volume").cast(pl.Int64, strict=False))
+            if "volume" in df.columns else df
+        )
+
+    # ---- adj_factor ----
+    def get_adj_factors(
+        self,
+        symbols: list[str],
+        start_time: datetime | None,
+        end_time: datetime | None,
+        asset_type: str = "stock",
+        on_chunk_done=None,
+    ) -> pl.DataFrame:
+        """单事件除权因子 (非累积链; 累积由 indicators.pipeline 构建)。"""
+        if not symbols:
+            return pl.DataFrame(schema=_ADJ_SCHEMA)
+        params = {"symbols": ",".join(symbols)}
+        if start_time is not None:
+            params["start"] = start_time.date().isoformat()
+        if end_time is not None:
+            params["end"] = end_time.date().isoformat()
+        rows = self._rows("/v1/adj_factor", params)
+        if on_chunk_done:
+            on_chunk_done(1, 1)
+        if not rows:
+            return pl.DataFrame(schema=_ADJ_SCHEMA)
+        df = pl.DataFrame(rows)
+        # 中心返回 JSON 数值/字符串, 这里显式定类型 —— 全 null 列会被推成 Null dtype,
+        # 直接写分区可能和已有 schema 冲突。
+        for col in _ADJ_SCHEMA:
+            if col == "symbol":
+                continue
+            if col not in df.columns:
+                continue
+            target = pl.Date if col == "trade_date" else pl.Float64
+            df = df.with_columns(pl.col(col).cast(target, strict=False))
+        keep = [c for c in _ADJ_SCHEMA if c in df.columns]
+        return df.select(keep)
+
+    # ---- minute / full_minute ----
+    def get_minute(
+        self,
+        symbols: list[str],
+        start_time: datetime | None,
+        end_time: datetime | None,
+        asset_type: str = "stock",
+        freq: str = "1m",
+        on_chunk_done=None,
+    ) -> pl.DataFrame:
+        if not symbols or freq != "1m":
+            if on_chunk_done:
+                on_chunk_done(0, 0)
+            return pl.DataFrame()
+        params = {"symbols": ",".join(symbols)}
+        if start_time is not None:
+            params["start"] = start_time.date().isoformat()
+        if end_time is not None:
+            params["end"] = end_time.date().isoformat()
+        rows = self._rows("/v1/minute", params)
+        if on_chunk_done:
+            on_chunk_done(1, 1)
+        return self._minute_frame(rows)
+
+    def get_intraday_batch(
+        self, symbols: list[str], count: int = 300, asset_type: str = "stock",
+    ) -> pl.DataFrame:
+        """全量分钟修复轮: 当日窗口。count 由中心按日期决定, 这里不参与请求。"""
+        if not symbols:
+            return pl.DataFrame()
+        from app.market_time import cn_now
+
+        today = cn_now().date().isoformat()
+        rows = self._rows("/v1/full_minute", {"symbols": ",".join(symbols), "date": today})
+        if not rows:
+            # 空结果本身不是错误 (中心可能还没跑当日管道), 但静默空轮会让
+            # 「修复轮每天什么都没做」看起来像成功 —— 至少留一条可检索的日志。
+            logger.warning(
+                "center full_minute: %s 在中心无分钟数据 (%d 只标的), 本轮为空",
+                today, len(symbols),
+            )
+            return pl.DataFrame()
+        return self._minute_frame(rows)
+
+    @staticmethod
+    def _minute_frame(rows: list[dict]) -> pl.DataFrame:
+        """复用通用源的分钟归一化 (datetime 解析 + canonical 列裁剪), 不另写一份。
+
+        函数内 import: custom.provider → custom.loader → registry → 本模块,
+        模块级 import 会成环 (registry 收录 CenterProvider)。
+        """
+        if not rows:
+            return pl.DataFrame()
+        from app.data_providers.custom.provider import GenericHTTPProvider
+
+        return GenericHTTPProvider._normalize_minute(pl.DataFrame(rows))
+
+    # ---- realtime / depth5 ----
+    def get_realtime(self) -> list[dict]:
+        """全市场实时快照 (中心侧缓存, 契约形状已是 decimal 小数制)。"""
+        body = self._get("/v1/realtime", {})
+        if not isinstance(body, list):
+            raise ProviderRequestError("中心 /v1/realtime 应返回数组")
+        return body
+
+    def get_realtime_indices(self, symbols: list[str]) -> list[dict] | None:
+        """指数实时快照。全市场快照不含指数, 中心走独立端点转上游的指数端点。
+
+        必须实现: quote_service 用 ``getattr(provider, "get_realtime_indices")``
+        鸭子类型探测, 缺这个方法时指数缓存恒空 —— 盘中侧栏指数退化成上一交易日
+        收盘, kline_index_enriched 也不再更新 (指数监控规则与偏离值列随之失效)。
+
+        返回 None 与 [] 语义不同: None = 拉取失败, 上层保留上轮缓存; [] = 确实没
+        数据。中心 503 (上游未配置) 属前者。
+        """
+        wanted = [s for s in symbols if s]
+        if not wanted:
+            return []
+        try:
+            body = self._get("/v1/index_realtime", {"symbols": ",".join(wanted)})
+        except ProviderRequestError as e:
+            logger.warning("center 指数实时快照失败, 保留上轮缓存: %s", e)
+            return None
+        if not isinstance(body, list):
+            logger.warning("center /v1/index_realtime 应返回数组, 实际 %s", type(body).__name__)
+            return None
+        return body
+
+    def get_depth_batch(self, symbols: list[str]) -> dict[str, dict]:
+        """五档盘口, 按 symbol 键。把上游两种形状统一成 asks/bids + 量序列。"""
+        if not symbols:
+            return {}
+        body = self._get("/v1/depth5", {"symbols": ",".join(symbols)})
+        if not isinstance(body, dict):
+            raise ProviderRequestError("中心 /v1/depth5 应返回对象")
+        out: dict[str, dict] = {}
+        for symbol, raw in body.items():
+            if not isinstance(raw, dict):
+                continue
+            # 上游 easytdx 给 bid_prices/ask_prices 分开的平铺价, 通用 HTTP 源给
+            # [[价,量],...]; 两种都收, 统一成同一形状给 depth_service。
+            asks = raw.get("asks") or _zipped(raw.get("ask_prices"), raw.get("ask_volumes"))
+            bids = raw.get("bids") or _zipped(raw.get("bid_prices"), raw.get("bid_volumes"))
+            entry = {
+                "asks": asks,
+                "bids": bids,
+                "ask_volumes": raw.get("ask_volumes") or [lv[1] for lv in asks],
+                "bid_volumes": raw.get("bid_volumes") or [lv[1] for lv in bids],
+            }
+            if raw.get("timestamp") is not None:
+                entry["timestamp"] = raw["timestamp"]
+            out[str(symbol)] = entry
+        return out
+
+    # ---- financial ----
+    def get_financials(
+        self, table: str, symbols: list[str], latest_only: bool = True,
+    ) -> pl.DataFrame:
+        """财务表。中心存全量历史, latest_only 不参与请求 —— 多返回是超集, 不失真。
+
+        ponytail: 中心不按报告期裁剪; 客户端只写表不依赖行数上限。若将来表变大
+        到影响同步耗时, 在中心侧加 periods 参数, 而不是在这里过滤。
+        """
+        if not symbols:
+            return pl.DataFrame()
+        rows = self._rows("/v1/financial", {"table": table, "symbols": ",".join(symbols)})
+        return pl.DataFrame(rows) if rows else pl.DataFrame()
+
+    # ---- instruments ----
+    _INSTRUMENT_EXT = (
+        "listing_date", "total_shares", "float_shares", "tick_size",
+        "limit_up", "limit_down",
+    )
+    # 数值列: 中心用 Go 的 json.Marshal 序列化 float64, 整数值会输出成 "96730934"
+    # (没有小数点), 客户端 json 解析成 int → polars 把整列推断成 Int64 →
+    # 股本小数点被截断 (19405684418.186436 → 19405684418), 且列类型和既有
+    # instruments.parquet (DOUBLE) 不一致。这里显式定型。
+    _INSTRUMENT_NUM = frozenset({"total_shares", "float_shares", "tick_size",
+                                 "limit_up", "limit_down"})
+
+    def get_instruments(self, asset_type: str = "stock") -> list[dict]:
+        """标的维表。中心扁平 13 列 → provider 契约的 ext 嵌套形状。
+
+        只搬中心真实给出的字段: limit_up/limit_down 在中心 parquet 里是未填充的
+        NULL 列, 不搬 —— 免得下游把「中心没算」当成「中心算过、值为空」。
+
+        可空列 (listing_date / tick_size / 股本) 中心侧 NULL 就不在 JSON 里出现,
+        这里也不能补空值: instrument_sync._preserve_share_fields 只补「缺失」,
+        补成 ""/0 会覆盖本地已有值 —— 本机维表 listing_date 有 2655 行、tick_size
+        有 2910 行本来就是 NULL, 中心不该把它们说成不存在。
+        """
+        rows = self._rows("/v1/instruments", {"asset_type": asset_type})
+        out: list[dict] = []
+        for row in rows:
+            ext = {}
+            for k in self._INSTRUMENT_EXT:
+                v = row.get(k)
+                # 空字符串同样是「没有」—— 有的源拿空串表示未知
+                if v is None or v == "":
+                    continue
+                ext[k] = float(v) if k in self._INSTRUMENT_NUM else v
+            out.append({
+                "symbol": row.get("symbol"),
+                "name": row.get("name"),
+                "code": row.get("code"),
+                "exchange": row.get("exchange"),
+                "region": row.get("region"),
+                "type": row.get("type"),
+                "ext": ext,
+            })
+        return out
+
+
+def _split_symbols(symbols: str | list[str]) -> list[str]:
+    """把标的串切成每批不超过 _SYMBOLS_PER_REQ 个的查询串。
+
+    上限按 URL 长度定: 一个代码 9 字符 + 逗号, 1500 个约 15KB, 远低于常见
+    8KB~32KB 的请求行限制里最保守的一档之外 —— 实际取 1000 个(~10KB)更稳,
+    同时 5584 只全市场只需 6 个请求, 不会把中心打成小请求风暴。
+    """
+    seq = symbols.split(",") if isinstance(symbols, str) else list(symbols)
+    return [
+        ",".join(seq[i:i + _SYMBOLS_PER_REQ])
+        for i in range(0, len(seq), _SYMBOLS_PER_REQ)
+    ]
+
+
+def _zipped(prices, volumes) -> list[list[float]]:
+    """两个平行数组 → [[价, 量], ...]; 任一缺失或长度不齐按较短的一端截断。"""
+    if not isinstance(prices, (list, tuple)) or not isinstance(volumes, (list, tuple)):
+        return []
+    return [[p, v] for p, v in zip(prices, volumes, strict=False)]

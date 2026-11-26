@@ -135,3 +135,28 @@ describe('Chronicle 盘前 / 要闻条目', () => {
     expect(html).not.toContain('事件传导')
   })
 })
+
+describe('要闻可点击', () => {
+  it('有原文地址的条目渲染成链接, 在新窗口打开', () => {
+    const withUrl: NewsItem[] = [
+      { id: 'a', title: '贵州茅台上调出厂价', url: 'https://finance.eastmoney.com/a/1.html', source: '东方财富' },
+    ] as unknown as NewsItem[]
+    const html = renderToStaticMarkup(<Chronicle ctx={ctx({ news: withUrl })} />)
+
+    expect(html).toContain('href="https://finance.eastmoney.com/a/1.html"')
+    expect(html).toContain('target="_blank"')
+    // 外链必带 noopener: 否则新页面能通过 window.opener 反向操作本页
+    expect(html).toContain('rel="noopener noreferrer"')
+  })
+
+  it('没有原文地址的条目保持静态, 不渲染空链接', () => {
+    const noUrl: NewsItem[] = [
+      { id: 'b', title: '美股收盘涨跌不一', url: null, source: 'CNBC' },
+    ] as unknown as NewsItem[]
+    const html = renderToStaticMarkup(<Chronicle ctx={ctx({ news: noUrl })} />)
+
+    expect(html).toContain('美股收盘涨跌不一')
+    expect(html).not.toContain('href="null"')
+    expect(html).not.toContain('href=""')
+  })
+})

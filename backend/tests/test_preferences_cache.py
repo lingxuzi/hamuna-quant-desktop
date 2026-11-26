@@ -123,6 +123,37 @@ def test_mining_schedule_setter_rejects_invalid_profile():
         preferences.set_mining_schedule(True, 4, "exploratory")
 
 
+def test_stamp_ignores_non_routing_writes(_isolated, tmp_path, monkeypatch):
+    """last_fetch_ms 这类非路由写入不得改变数据源签名。
+
+    quote_service 每 30 秒写一次 last_fetch_ms; 旧签名取 preferences.json 的
+    mtime, 于是实时行情开着时任何超过 30 秒的分钟/日K 补齐都会中途报
+    「数据源配置已变化」并被丢弃 (实测 days=2 全市场分钟同步在 26% 批被打断)。
+    """
+    from app.config import settings
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+
+    preferences.save({"minute_data_provider": "easytdx"})
+    before = preferences.data_source_stamp()
+
+    preferences.save({"last_fetch_ms": 1.0})
+    preferences.save({"last_fetch_ms": 2.0, "ui_prefs": {"theme": "dark"}})
+
+    assert preferences.data_source_stamp() == before
+
+
+def test_stamp_changes_when_routing_changes(_isolated, tmp_path, monkeypatch):
+    from app.config import settings
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+
+    preferences.save({"minute_data_provider": "easytdx"})
+    before = preferences.data_source_stamp()
+
+    preferences.save({"minute_data_provider": "center"})
+
+    assert preferences.data_source_stamp() != before
+
+
 def test_external_push_channel_whitelists_include_custom_and_email(_isolated):
     assert preferences.set_webhook_default_channels([
         "custom", "email", "custom", "unsupported",

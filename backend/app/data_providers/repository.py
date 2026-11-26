@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -740,7 +741,16 @@ class KlineRepository:
         """
         from app.services.heavy_job_limiter import shared_heavy_job_limiter
 
-        with shared_heavy_job_limiter.slot("exclusive"):
+        # 自选补齐 (daily_bootstrap) 等调用方在外层已持共享重任务槽, 再申请
+        # exclusive 会被 limiter 以 "cannot upgrade" 拒绝 (升级必然超过外层
+        # weight), 50 万日K补齐恒失败。已持槽时直接在原槽内执行 —— 外层
+        # 本就把整个补齐视为一个重任务, 内存预算已覆盖; 独占性由外层共享槽
+        # (容量 2) 降为并发 2, 可接受。未持槽路径语义不变 (仍独占全容量)。
+        if shared_heavy_job_limiter.held_weight() > 0:
+            ctx = contextlib.nullcontext()
+        else:
+            ctx = shared_heavy_job_limiter.slot("exclusive")
+        with ctx:
             try:
                 self._refresh_enriched_impl()
             except EnrichedGenerationUnavailableError as e:

@@ -294,8 +294,10 @@ export function Chronicle({ ctx }: { ctx: ChronicleCtx }) {
           <div className="roster one">
             {newsRows.slice(0, 6).map(n => {
               const hits = (n.symbols ?? []).filter(s => watch.has(s))
-              return (
-                <div key={n.id} className="it">
+              // 有原文地址的行整行可点, 打开系统浏览器 (桌面端 pywebview 的
+              // OPEN_EXTERNAL_LINKS_IN_BROWSER 默认 true)。没有 url 的退回静态行。
+              const row = (
+                <>
                   <span className="n">{n.title}</span>
                   <span className="code">
                     {hits.length > 0
@@ -303,7 +305,21 @@ export function Chronicle({ ctx }: { ctx: ChronicleCtx }) {
                       : (n.source || '')}
                   </span>
                   {hits.length > 0 && <span className="p">自选</span>}
-                </div>
+                </>
+              )
+              return n.url ? (
+                <a
+                  key={n.id}
+                  className="it btn"
+                  href={n.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title="打开原文"
+                >
+                  {row}
+                </a>
+              ) : (
+                <div key={n.id} className="it">{row}</div>
               )
             })}
           </div>

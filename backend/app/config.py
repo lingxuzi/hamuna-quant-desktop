@@ -159,6 +159,11 @@ class Settings(BaseSettings):
     duckdb_threads: int = 4
     duckdb_memory_limit: str = "4GB"
 
+    # 中心数据服务 (团队自建的统一取数服务, 见 app/plugins/center)。
+    # 留空 = 未部署中心, 插件灰显不可切换。令牌走 CENTER_TOKEN 环境变量或
+    # 设置页写入 secrets.json (不放在这里, 避免落进 config 快照)。
+    center_url: str = ""
+
     # Auth — 首次启动时预置访问密码(明文, 仅用于初始化, 详见 services/auth.bootstrap_from_env)
     # 公网服务器部署时免去 SSH 端口转发设密码的麻烦。写入 auth.json(哈希)后即不再读取。
     auth_password: str = ""

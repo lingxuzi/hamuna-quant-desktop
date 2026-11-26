@@ -1,0 +1,18 @@
+# 中心数据服务 — 内网一台机器统一取数, 其余 H-Quant 只拉增量。
+# 纯 HTTP 源 (runtime: none); 地址与令牌在 .env 或环境变量配置。
+#
+# 与 YAML 自定义源的本质区别: 中心是「按日期分区 + 单次 20 万行上限」,
+# 而 GenericHTTPProvider 是「按 symbols 分批发请求」。全市场一天 5580 行 / 6 天
+# 就撞上限, 按 symbols 分块会在服务端静默截断。本插件用专用类按分区拉取 +
+# offset 分页, 不经过 YAML 的 chunking 模型。
+
+name: center
+# 展示名不暴露部署细节 —— 界面上叫「团队数据服务」。
+display_name: "团队数据服务"
+runtime: none
+entry: app.plugins.center.provider:CenterProvider
+check: app.plugins.center.provider:availability
+datasets: [daily, adj_factor, realtime, minute, depth5, full_minute, financial, instruments]
+api_key_env: CENTER_TOKEN   # 中心开鉴权时必填; 未配置且中心未开鉴权时也可用
+description: "团队自建的统一数据服务: 日K(原始价)、除权因子、分钟K、全市场实时快照、五档盘口、财务表、标的维表。数据由中心统一取一次, 各客户端只拉增量。"
+install_hint: "在 .env 配置 CENTER_URL(如 http://10.0.0.5:3020); 中心开了鉴权再配 CENTER_TOKEN。"

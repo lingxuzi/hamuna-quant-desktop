@@ -129,7 +129,8 @@ def test_write_minute_partition_survives_reader_race(tmp_path, monkeypatch):
 
     written = kline_sync._write_minute_partition(_minute_frame(), tmp_path)
 
-    assert written == 1
+    # 写入与既有分区完全相同的行 → 新增 0 (返回值是新增行数, 不是分区总行数)
+    assert written == 0
     assert state["calls"] >= 3  # 至少经历了重试
 
 
@@ -158,4 +159,5 @@ def test_minute_date_queries_do_not_pin_partition_handles(tmp_path):
     assert held == []
 
     # 钉住场景的端到端后果: 查询后重写同一分区必须成功 (旧实现在此 PermissionError)
-    assert kline_sync._write_minute_partition(_minute_frame(), minute_dir) == 1
+    # 返回 0 = 无新增行, 写本身没抛异常即通过
+    assert kline_sync._write_minute_partition(_minute_frame(), minute_dir) == 0

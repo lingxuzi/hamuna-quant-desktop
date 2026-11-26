@@ -51,3 +51,32 @@ def test_demo_templates_still_seed_when_strategy_exists():
     eng = _FakeEngine(ids)
     kept = [t for t in _DEMO_STRATEGY_RULES if _strategy_available(eng, t["strategy_id"])]
     assert len(kept) == len(_DEMO_STRATEGY_RULES)
+
+
+def test_demo_rule_template_arity():
+    """模板每行必须是 7 项 —— seed 解包 7 项, 多一项就 ValueError → 接口恒 500。
+
+    2026-11-26 实测: /api/monitor-rules/seed 在原客户端与新客户端上都是 500,
+    因为模板里 6 行多写了一个 severity ("warn", "warn") 而解包要 8 项。
+    """
+    from app.api.monitor_rules import _DEMO_RULES_TEMPLATE
+
+    for row in _DEMO_RULES_TEMPLATE:
+        assert len(row) == 7, f"{row[0]} 有 {len(row)} 项, 应为 7 项"
+
+
+def test_seed_demo_rules_writes_rules(tmp_path):
+    """seed 必须真的落盘规则, 不能抛异常。"""
+    from types import SimpleNamespace
+
+    from app.api import monitor_rules as mod
+
+    req = SimpleNamespace(
+        app=SimpleNamespace(
+            state=SimpleNamespace(repo=SimpleNamespace(store=SimpleNamespace(data_dir=tmp_path)))
+        )
+    )
+    out = mod.seed_demo_rules(req)
+    assert out["generated"] > 0, "seed 应该至少创建一条规则"
+    saved = mod.monitor_rules.load_all(tmp_path)
+    assert len(saved) == out["generated"]

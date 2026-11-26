@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import logging
 import re
@@ -36,19 +37,41 @@ def _invalidate_cache() -> None:
     _cache_sig = None
 
 
+_ROUTING_KEYS: tuple[str, ...] | None = None
+
+
+def _routing_keys() -> tuple[str, ...]:
+    """能力注册表里的数据源路由字段 (唯一真相源, 不另抄一份)。"""
+    global _ROUTING_KEYS
+    if _ROUTING_KEYS is None:
+        from app.data_providers.capabilities import CAPABILITY_REGISTRY
+        _ROUTING_KEYS = tuple(
+            sorted(c["field"] for c in CAPABILITY_REGISTRY if c.get("field"))
+        )
+    return _ROUTING_KEYS
+
+
 def data_source_stamp() -> tuple:
-    """请求去重的配置版本，只取文件元信息，不携带 Key 或配置内容。"""
+    """数据源路由配置的版本签名 —— 内容摘要, 不是文件元信息。
+
+    只摘要路由字段与该源的 Key, 不携带明文。**不能**用文件 mtime: 同一个
+    preferences.json 里 quote_service 每 30 秒写一次 last_fetch_ms, 实时行情
+    开着时任何超过 30 秒的分钟/日K 补齐都会中途报「数据源配置已变化」——
+    实测 days=2 全市场分钟同步在 26% 批被打断。
+    """
+    from app import secrets_store
     from app.config import settings
 
-    result = []
-    for name in ("preferences.json", "secrets.json"):
-        path = settings.data_dir / "user_data" / name
-        try:
-            stat = path.stat()
-            result.append((stat.st_mtime_ns, stat.st_size))
-        except FileNotFoundError:
-            result.append(None)
-    return (str(settings.data_dir.resolve()), *result)
+    prefs = load()
+    payload = {
+        "routes": [[k, prefs.get(k)] for k in _routing_keys()],
+        "keys": [[k, v] for k, v in sorted(secrets_store.load().items())
+                 if k.endswith("_api_key")],
+    }
+    digest = hashlib.sha256(
+        json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str).encode()
+    ).hexdigest()
+    return (str(settings.data_dir.resolve()), digest)
 
 
 def load() -> dict:

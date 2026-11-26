@@ -53,7 +53,13 @@ def fetch_instruments_via_provider(asset_type: str = "stock") -> list[dict] | No
     """用生效日K源 (或其默认源) 拉标的维表。
 
     标的维表跟随日K数据源(二者天然耦合, 无独立偏好项)。生效源不实现
-    get_instruments 时 (如 fuyao) 回退默认源 (内置 easytdx)。
+    get_instruments 时 (如 fuyao) 回退默认源 (内置 easytdx); 实现了但对某类
+    资产返回空时同样走链上下一跳 —— 与 kline_sync._provider_chain 的契约一致
+    ("生效源声明了该数据集但对某类资产空手而归时, 按契约走到链上下一跳")。
+
+    空结果必须回退而不是直接 return: 中心源只服务股票维表, index/etf 一律
+    返回空, 若在此处 return 就把指数/ETF 维表整个断掉 —— 客户端日K源切到中心后
+    instruments_index / instruments_etf 同步会写 0 行, 指数页与 ETF 页标的池变空。
 
     返回 flatten 行列表; 所有候选源都拿不到维表时返回 None。
     asset_type: stock=A股维表, index/etf=指数/ETF 维表 (index_sync 复用)。
@@ -75,6 +81,12 @@ def fetch_instruments_via_provider(asset_type: str = "stock") -> list[dict] | No
             logger.warning("provider %s get_instruments(%s) 失败: %s", provider_name, asset_type, e)
             continue
         rows = _flatten_instruments(items)
+        if not rows:
+            logger.info(
+                "provider %s 未返回 %s 维表 (仅服务部分资产时属预期), 回退下一源",
+                provider_name, asset_type,
+            )
+            continue
         logger.info("instruments via %s: %d %s", provider_name, len(rows), asset_type)
         return rows
     logger.warning("维表源不可用 (%s/%s), 本轮跳过标的维表同步", effective, asset_type)

@@ -333,13 +333,13 @@ class MinuteRefreshService:
                 self._state.basis_warned = True
             self._state.minute_basis_raw = basis_raw
             write_started = time.perf_counter()
-            # 读-改-写必须持仓库写锁 (与 minute-batch 补拉 / 盘后同步同一纪律):
-            # 无互斥的两个写者并发替换同一分区时, 后写者以过期基底覆盖丢整批行,
-            # 且会共用同一 tmp 文件交错损坏。实测增量轮落盘 ~10ms, 锁占用可忽略。
-            with self._repo._write_lock:
-                written = kline_sync._write_minute_partition(
-                    df, self._repo.store.data_dir / "kline_minute",
-                )
+            # 写者必须串行 (与 minute-batch 补拉 / 盘后同步同一纪律): 无互斥的两个
+            # 写者并发替换同一分区时, 后写者以过期基底覆盖丢整批行, 且会共用同一
+            # tmp 文件交错损坏。串行的只是「指纹校验 + 替换」这一小段。
+            written = kline_sync._write_minute_partition(
+                df, self._repo.store.data_dir / "kline_minute",
+                write_lock=self._repo._write_lock,
+            )
             write_ms = (time.perf_counter() - write_started) * 1000
 
         self._state.rounds += 1

@@ -1,0 +1,89 @@
+// 中心数据服务 (serve 进程) — 读 Python ingest 落好的 parquet，对外 HTTP 分发。
+//
+// 不做：取数（Python ingest 负责）、写 parquet、指标计算（客户端负责）。
+// 只做：分区发现 → 内存快照 → gzip JSON 分发 + 实时端点反向代理。
+package main
+
+import (
+	"context"
+	"flag"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/hmcz/hquant-data-center/internal/api"
+	"github.com/hmcz/hquant-data-center/internal/snapshot"
+	"github.com/hmcz/hquant-data-center/internal/watcher"
+)
+
+func main() {
+	var (
+		addr        = flag.String("addr", ":3020", "监听地址")
+		dataDir     = flag.String("data", "../data", "parquet 根目录（Python 侧的 data/）")
+		token       = flag.String("token", os.Getenv("CENTER_TOKEN"), "鉴权令牌，空=不鉴权")
+		realtimeURL = flag.String("realtime-url", os.Getenv("CENTER_REALTIME_URL"),
+			"Python ingest 实时端点基址，如 http://127.0.0.1:3019")
+	)
+	flag.Parse()
+
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
+		Level: slog.LevelInfo,
+	})))
+
+	abs, err := absPath(*dataDir)
+	if err != nil {
+		slog.Error("数据目录不可用", "dir", *dataDir, "err", err)
+		os.Exit(1)
+	}
+	slog.Info("启动中心数据服务", "data", abs, "addr", *addr,
+		"鉴权", *token != "", "实时上游", *realtimeURL != "")
+
+	snap := snapshot.New(abs)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	w := watcher.New(snap, abs)
+	go w.Run(ctx)
+
+	srv := api.New(snap, abs, api.Options{
+		Token:       *token,
+		RealtimeURL: *realtimeURL,
+		DepthTTL:    3 * time.Second,
+	})
+	httpSrv := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	go func() {
+		slog.Info("监听中", "addr", *addr)
+		if err := httpSrv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			slog.Error("HTTP 服务异常退出", "err", err)
+			os.Exit(1)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+	slog.Info("收到退出信号，优雅关闭")
+	cancel()
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer shutCancel()
+	_ = httpSrv.Shutdown(shutCtx)
+}
+
+func absPath(p string) (string, error) {
+	fi, err := os.Stat(p)
+	if err != nil {
+		return "", err
+	}
+	if !fi.IsDir() {
+		return "", os.ErrInvalid
+	}
+	return p, nil
+}
