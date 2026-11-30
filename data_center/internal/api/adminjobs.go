@@ -15,9 +15,13 @@ import (
 // Go 只是管理入口，把请求透过去、把状态捞回来；任务队列与互斥都在 ingest 侧，
 // 两边各存一份状态只会漂移。
 //
-// 不复用 realtimeCache: 它只支持 GET、超时 120s、且过期仍返回旧体。对「按了
-// 按钮到底跑没跑」这类要立刻生效的请求，旧数据是有害的，所以直连、短超时。
-const jobFetchTimeout = 5 * time.Second
+// 不复用 realtimeCache: 它只支持 GET、且过期仍返回旧体。对「按了按钮到底
+// 跑没跑」这类要立刻生效的请求，旧数据是有害的，所以直连。
+//
+// 超时不能按「正常请求很轻」来定：全量回补时 ingest 是单进程 GIL + polars
+// 争锁，实测状态接口会憋到 30s+。5s 会让控制台在最重要的时刻（任务正在跑）
+// 显示「取数服务不可达」，比不显示更糟。
+const jobFetchTimeout = 60 * time.Second
 
 // adminJobs 返回各手动任务的状态（GET /v1/admin/jobs）。
 func (s *Server) adminJobs(w http.ResponseWriter, r *http.Request) {

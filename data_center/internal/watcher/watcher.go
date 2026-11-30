@@ -18,6 +18,14 @@ import (
 // 轮询间隔 — 5s 是「客户端几乎无感」与「服务端开销可忽略」的折中。
 const defaultInterval = 5 * time.Second
 
+// 批量写入时的退避：全量回补每分钟都在重写几十个分钟分区，而一次全量重建
+// 要几分钟、瞬时堆到十几 GB。看到变化就重建等于让重建任务无缝连轴转，
+// 7.7G 的机器会直接被拖死。所以要求「安静了」才重建，且两次重建之间留间隔。
+const (
+	settleDelay = 30 * time.Second
+	minInterval = 5 * time.Minute
+)
+
 // 分区型数据集（date=*）与单文件数据集。集中一处，seed 与 changed 共用，
 // 避免两份清单漂移 —— 曾经加数据集只改了一处，导致新数据永远不触发重建。
 var (
@@ -57,6 +65,7 @@ func (w *Watcher) Run(ctx context.Context) {
 		slog.Error("启动时快照构建失败（继续重试）", "err", err)
 	}
 	w.seed()
+	lastBuild, lastChange := time.Now(), time.Time{}
 
 	t := time.NewTicker(w.interval)
 	defer t.Stop()
@@ -64,17 +73,34 @@ func (w *Watcher) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
-			if changed, reason := w.changed(); changed {
-				slog.Info("检测到数据变化，重建快照", "reason", reason)
-				if err := w.snap.Rebuild(); err != nil {
-					slog.Error("重建失败，保留旧快照", "err", err)
-					continue
-				}
-				w.seed()
+		case now := <-t.C:
+			changed, reason := w.changed()
+			if changed {
+				lastChange = now
 			}
+			if !shouldRebuild(now, changed, lastChange, lastBuild) {
+				continue
+			}
+			slog.Info("数据已静止，重建快照", "reason", reason)
+			if err := w.snap.Rebuild(); err != nil {
+				slog.Error("重建失败，保留旧快照", "err", err)
+				continue
+			}
+			lastBuild, lastChange = now, time.Time{}
+			w.seed()
 		}
 	}
+}
+
+// shouldRebuild 决定这一轮要不要重建。
+//
+// 正在收数据时不要重建: 等写入安静下来再一次性吸收, 否则每 5s 一次全量重建
+// 会与取数抢 CPU/内存, 且重建本身要几分钟, 永远追不上写入。
+func shouldRebuild(now time.Time, changed bool, lastChange, lastBuild time.Time) bool {
+	if !changed || now.Sub(lastChange) < settleDelay {
+		return false
+	}
+	return now.Sub(lastBuild) >= minInterval
 }
 
 // seed 记录当前全部分区的 mtime，作为下一次比对的基线。
