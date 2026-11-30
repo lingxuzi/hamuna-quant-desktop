@@ -75,7 +75,8 @@ frontend/tsconfig*.tsbuildinfo
 
 # ===== Private deploy / 服务器私有信息(不开源) =====
 DEPLOY.md
-deploy.sh
+/deploy.sh
+# 上一条只忽略仓库根的同名私有脚本; data_center/deploy.sh 是通用部署脚本, 要入库
 
 # ===== 内部设计文档(不开源) =====
 DESIGN.md
@@ -118,3 +119,4 @@ relicensing/
 
 # 本地代码索引器状态 (config 指向别的仓库路径 + 176MB 索引库,不入库)
 .tokensave/
+data_center/.env.center

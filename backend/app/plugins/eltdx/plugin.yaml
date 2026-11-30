@@ -1,0 +1,25 @@
+# eltdx — 通达信 7709 协议直连插件 (Rust 核心 + Python 绑定, PyPI 有 manylinux wheel)
+# 无需 Key/计费; 依赖 eltdx, 未装时灰显并提供一键安装。
+#
+# 与旧 easytdx 插件的关系: 本插件是其替代品。eltdx 用 Rust 实现 7709 协议,
+# K 线与除权事件同走一个池化 Client(不再分双通道/fork), 且有 manylinux wheel
+# (旧 easy-tdx-plus 锁 GitHub commit tarball, 构建要连 github.com)。
+# 符号格式差异(本库 600519.SH / eltdx sh600519)只在 client.py 内部转换。
+
+name: eltdx
+# 展示名不暴露实现库名 —— 界面上只叫「内部数据源」。
+display_name: "内部数据源"
+runtime: python
+entry: app.plugins.eltdx.provider:ElTdxProvider
+check: app.plugins.eltdx.provider:availability
+datasets: [daily, adj_factor, realtime, minute, depth5, full_minute]
+description: "内置直连行情源: 日K(原始价)、除权因子、全市场实时快照、分钟K、五档盘口、全量分钟六项能力; 覆盖沪深京 A 股与指数, 无需 Key 与计费。未接入财务(eltdx 财务为单期快照无报告期序列), 财务能力自动回退第三方源。"
+usage_notes:
+  - "实时快照: 全市场一次拉取(实测约 5584 只 / 9 秒), 含北交所"
+  - "日K: 单标的内部分页, 深度受服务端历史长度限制"
+  - "除权因子: 取除权除息事件, 按交易所公式推导单事件 ex_factor, 带涨跌停自检"
+  - "分钟K: 1m 逐标的, 240 根/日, 实测可回溯约 97 个交易日"
+  - "五档盘口: 原生全 5 档(不再只有买一/卖一)"
+  - "全量分钟: 逐标的拉当日 1m; 并发 12 路, 全市场一轮约数分钟"
+  - "标的维表: ext 额外带 ST / 停牌标记"
+install_hint: "点「安装依赖」自动补齐, 需几分钟。"

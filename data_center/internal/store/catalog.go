@@ -32,16 +32,35 @@ func NewCatalog(root string) *Catalog {
 
 // DatasetDir 返回数据集在磁盘上的目录。
 // financial 是 data/financials/<table>/part.parquet，不是 date 分区。
+//
+// 盘中瞬态目录以点开头，与正式分区目录（date=*）互不干扰：
+// 中心的「正式历史」和「盘中分时」是两份数据，生命周期也不同（后者收盘即清）。
 func (c *Catalog) DatasetDir(dataset string) string {
 	switch dataset {
 	case DatasetInstruments:
 		return filepath.Join(c.root, "instruments")
+	case DatasetInstrumentsIdx:
+		return filepath.Join(c.root, "instruments_index")
+	case DatasetInstrumentsETF:
+		return filepath.Join(c.root, "instruments_etf")
 	case DatasetDaily:
 		return filepath.Join(c.root, "kline_daily")
+	case DatasetDailyIndex:
+		return filepath.Join(c.root, "kline_index_daily")
+	case DatasetDailyETF:
+		return filepath.Join(c.root, "kline_etf_daily")
 	case DatasetAdjFactor:
 		return filepath.Join(c.root, "adj_factor")
+	case DatasetAdjFactorETF:
+		return filepath.Join(c.root, "adj_factor_etf")
 	case DatasetMinute, DatasetFullMinute:
 		return filepath.Join(c.root, "kline_minute")
+	case DatasetMinuteETF:
+		return filepath.Join(c.root, "kline_etf_minute")
+	case DatasetMinuteIndex:
+		return filepath.Join(c.root, ".index_minute")
+	case DatasetIntradayMinute:
+		return filepath.Join(c.root, ".intraday_minute")
 	case DatasetDepth5:
 		return filepath.Join(c.root, "depth5")
 	case DatasetFinancial:
@@ -86,10 +105,14 @@ func (c *Catalog) Partitions(dataset string) ([]Partition, error) {
 // SingleFile 返回单文件数据集的路径。
 func (c *Catalog) SingleFile(dataset string) (string, error) {
 	switch dataset {
-	case DatasetAdjFactor:
+	case DatasetAdjFactor, DatasetAdjFactorETF:
 		return filepath.Join(c.DatasetDir(dataset), "all.parquet"), nil
 	case DatasetInstruments:
 		return filepath.Join(c.DatasetDir(dataset), "instruments.parquet"), nil
+	case DatasetInstrumentsIdx:
+		return filepath.Join(c.DatasetDir(dataset), "instruments_index.parquet"), nil
+	case DatasetInstrumentsETF:
+		return filepath.Join(c.DatasetDir(dataset), "instruments_etf.parquet"), nil
 	}
 	return "", fmt.Errorf("%s 不是单文件数据集", dataset)
 }

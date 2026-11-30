@@ -163,6 +163,10 @@ class Settings(BaseSettings):
     # 留空 = 未部署中心, 插件灰显不可切换。令牌走 CENTER_TOKEN 环境变量或
     # 设置页写入 secrets.json (不放在这里, 避免落进 config 快照)。
     center_url: str = ""
+    # 切流开关: true 时默认行情源从 eltdx 改为 center。默认 false = 行为不变。
+    # 只有 center_url 已配且 Go 服务在运行时才该打开 —— 否则默认源指向一个连不上
+    # 的地址, 全市场取数失败。用户也可在设置页逐项显式选源, 覆盖此默认。
+    center_primary: bool = False
 
     # Auth — 首次启动时预置访问密码(明文, 仅用于初始化, 详见 services/auth.bootstrap_from_env)
     # 公网服务器部署时免去 SSH 端口转发设密码的麻烦。写入 auth.json(哈希)后即不再读取。

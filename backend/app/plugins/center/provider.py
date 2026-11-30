@@ -19,7 +19,7 @@ import logging
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 
 import httpx
 import polars as pl
@@ -174,7 +174,7 @@ class CenterProvider:
             if on_chunk_done:
                 on_chunk_done(0, 0)
             return
-        params = {"symbols": ",".join(symbols)}
+        params = {"symbols": ",".join(symbols), **_asset_param(asset_type)}
         if start_time is not None:
             params["start"] = start_time.date().isoformat()
         if end_time is not None:
@@ -232,7 +232,7 @@ class CenterProvider:
         """单事件除权因子 (非累积链; 累积由 indicators.pipeline 构建)。"""
         if not symbols:
             return pl.DataFrame(schema=_ADJ_SCHEMA)
-        params = {"symbols": ",".join(symbols)}
+        params = {"symbols": ",".join(symbols), **_asset_param(asset_type)}
         if start_time is not None:
             params["start"] = start_time.date().isoformat()
         if end_time is not None:
@@ -269,7 +269,7 @@ class CenterProvider:
             if on_chunk_done:
                 on_chunk_done(0, 0)
             return pl.DataFrame()
-        params = {"symbols": ",".join(symbols)}
+        params = {"symbols": ",".join(symbols), **_asset_param(asset_type)}
         if start_time is not None:
             params["start"] = start_time.date().isoformat()
         if end_time is not None:
@@ -288,7 +288,9 @@ class CenterProvider:
         from app.market_time import cn_now
 
         today = cn_now().date().isoformat()
-        rows = self._rows("/v1/full_minute", {"symbols": ",".join(symbols), "date": today})
+        rows = self._rows("/v1/full_minute", {
+            "symbols": ",".join(symbols), "date": today, **_asset_param(asset_type),
+        })
         if not rows:
             # 空结果本身不是错误 (中心可能还没跑当日管道), 但静默空轮会让
             # 「修复轮每天什么都没做」看起来像成功 —— 至少留一条可检索的日志。
@@ -354,7 +356,7 @@ class CenterProvider:
         for symbol, raw in body.items():
             if not isinstance(raw, dict):
                 continue
-            # 上游 easytdx 给 bid_prices/ask_prices 分开的平铺价, 通用 HTTP 源给
+            # 内置源给 bid_prices/ask_prices 分开的平铺价, 通用 HTTP 源给
             # [[价,量],...]; 两种都收, 统一成同一形状给 depth_service。
             asks = raw.get("asks") or _zipped(raw.get("ask_prices"), raw.get("ask_volumes"))
             bids = raw.get("bids") or _zipped(raw.get("bid_prices"), raw.get("bid_volumes"))
@@ -422,10 +424,89 @@ class CenterProvider:
                 "code": row.get("code"),
                 "exchange": row.get("exchange"),
                 "region": row.get("region"),
-                "type": row.get("type"),
+                # 指数/ETF 窄表只有 asset_type，没有 type 列；回填让下游 _flatten 拿到正确类型。
+                "type": row.get("type") or row.get("asset_type"),
                 "ext": ext,
             })
         return out
+
+    # ---- 设置页试拉 / 裸代码补全 / 交易日 ----
+    def test_dataset(self, dataset: str, symbols: list[str] | None = None) -> dict:
+        """设置页「试拉」：真连中心取一小段，把行数/列/预览回给 UI。"""
+        from app.market_time import cn_now
+
+        syms = [s for s in (symbols or [])][:3] or ["600519.SH"]
+        try:
+            if dataset == "realtime":
+                recs = self.get_realtime()
+                return {"provider": self.name, "dataset": dataset, "rows": len(recs),
+                        "columns": list(recs[0].keys()) if recs else [],
+                        "preview": recs[:5],
+                        **({} if recs else {"error": "中心实时快照 0 条"})}
+            if dataset == "instruments":
+                rows = self.get_instruments("stock")
+                return {"provider": self.name, "dataset": dataset, "rows": len(rows),
+                        "columns": list(rows[0].keys()) if rows else [], "preview": rows[:5]}
+            if dataset == "daily":
+                df = self.get_daily(syms, cn_now() - timedelta(days=30), cn_now())
+            elif dataset == "adj_factor":
+                df = self.get_adj_factors(syms, cn_now() - timedelta(days=365), cn_now())
+            elif dataset == "minute":
+                end = cn_now()
+                df = self.get_minute(syms, end - timedelta(days=3), end)
+            elif dataset == "full_minute":
+                df = self.get_intraday_batch(syms, count=3)
+            else:
+                return {"provider": self.name, "dataset": dataset, "rows": 0,
+                        "error": f"中心未接入 {dataset} 数据集"}
+        except ProviderRequestError as e:
+            return {"provider": self.name, "dataset": dataset, "rows": 0, "error": str(e)}
+        head = df.head(5).to_dicts()
+        for row in head:  # date/datetime → ISO，保证 JSON 可序列化
+            for k, v in list(row.items()):
+                if isinstance(v, (date, datetime)):
+                    row[k] = v.isoformat()
+        return {"provider": self.name, "dataset": dataset, "rows": df.height,
+                "columns": df.columns, "preview": head}
+
+    def resolve_symbols(self, codes: list[str]) -> dict[str, str]:
+        """裸代码（600519）→ 带后缀符号（600519.SH）。
+
+        中心不提供代码表别名解析接口；用股票维表（symbol 已是带后缀）建
+        「纯数字 code → symbol」映射。取不到维表返回 {}，调用方按「补全失败」跳过。
+        """
+        want = {str(c) for c in codes if c and "." not in str(c)}
+        if not want:
+            return {}
+        out: dict[str, str] = {}
+        for row in self.get_instruments("stock"):
+            sym = row.get("symbol") or ""
+            code = row.get("code") or ""
+            if code in want and sym:
+                out.setdefault(code, sym)
+        return out
+
+    def trading_days(self) -> set | None:
+        """近一年交易日集合 —— 读中心 /v1/trading_calendar。
+
+        中心只落盘当日判定（today / is_trading_day），没有整年日历；这里若拿不到
+        「今天在不在集合」所需的数据就返回 None，让 trading_day 走分钟 K 兜底，
+        不臆造一份日历。
+        """
+        try:
+            body = self._get("/v1/trading_calendar", {})
+        except ProviderRequestError:
+            return None
+        if not isinstance(body, dict):
+            return None
+        today = body.get("today")
+        verdict = body.get("is_trading_day")
+        if not today or verdict is None:
+            return None
+        # 契约是「近期交易日集合」，调用方用 `now.date() in days` 判定。
+        # 中心只有今天一天的判定：交易日 → {今天}；非交易日 → 一个绝不含今天的
+        # 哨兵（不能返回空集，否则调用方 `if days else None` 会误判成「未知」）。
+        return {date.fromisoformat(today)} if verdict else {date(1970, 1, 1)}
 
 
 def _split_symbols(symbols: str | list[str]) -> list[str]:
@@ -440,6 +521,18 @@ def _split_symbols(symbols: str | list[str]) -> list[str]:
         ",".join(seq[i:i + _SYMBOLS_PER_REQ])
         for i in range(0, len(seq), _SYMBOLS_PER_REQ)
     ]
+
+
+def _asset_param(asset_type: str | None) -> dict:
+    """asset_type → 中心查询参数。stock 缺省不传（保持旧客户端行为不变）。
+
+    非 stock 的资产编码进 URL 的 ``asset=`` —— 中心把资产维度翻译成内部数据集名，
+    `daily?asset=index` 走指数量、`adj_factor?asset=etf` 走 ETF 因子。传一个中心
+    不支持的资产会 400（fail-closed），不会静默回落到股票。
+    """
+    if not asset_type or asset_type == "stock":
+        return {}
+    return {"asset": asset_type}
 
 
 def _zipped(prices, volumes) -> list[list[float]]:

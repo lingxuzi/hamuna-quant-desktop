@@ -61,6 +61,7 @@ import {
 } from './BrandIcons'
 import { Logo } from './Logo'
 import { api, type CapabilityMatrix, type IndexQuote } from '@/lib/api'
+import { BUILTIN_PROVIDER } from '@/lib/provider-routing'
 import { cn } from '@/lib/cn'
 import { useIsDesktop, useMediaQuery } from '@/lib/useMediaQuery'
 import { useDialogBackdrop } from '@/lib/useDialogBackdrop'
@@ -574,7 +575,7 @@ export function Layout() {
   const realtimeModeLabel = isWatchlistMode ? '自选' : '全市场'
   // 当前实时行情数据源名称 (插件/自定义源显示源名, 内置源不显示)
   const realtimeProvider = prefs?.realtime_data_provider
-  const realtimeProviderName = realtimeProvider && realtimeProvider !== 'easytdx'
+  const realtimeProviderName = realtimeProvider && realtimeProvider !== BUILTIN_PROVIDER
     ? (findDataSource(dataSources, realtimeProvider)?.display_name || realtimeProvider)
     : null
   const realtimeToggleDisabled = toggleQuote.isPending || isPaused

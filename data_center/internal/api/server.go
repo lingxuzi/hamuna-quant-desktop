@@ -9,8 +9,11 @@ package api
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -29,6 +32,7 @@ type Options struct {
 type Server struct {
 	snap *snapshot.Snapshot
 	cat  *store.Catalog
+	root string
 	opt  Options
 	rt   *realtimeCache
 }
@@ -40,6 +44,7 @@ func New(snap *snapshot.Snapshot, root string, opt Options) *Server {
 	return &Server{
 		snap: snap,
 		cat:  store.NewCatalog(root),
+		root: root,
 		opt:  opt,
 		rt:   newRealtimeCache(opt.RealtimeURL, opt.DepthTTL),
 	}
@@ -59,6 +64,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/realtime", s.guard(s.realtime))
 	mux.HandleFunc("GET /v1/index_realtime", s.guard(s.indexRealtime))
 	mux.HandleFunc("GET /v1/depth5", s.guard(s.depth5))
+	mux.HandleFunc("GET /v1/trading_calendar", s.guard(s.tradingCalendar))
+	mux.HandleFunc("GET /v1/premarket", s.guard(s.premarket))
+	mux.HandleFunc("GET /v1/us_overnight", s.guard(s.usOvernight))
 	mux.HandleFunc("POST /v1/admin/reload", s.guard(s.reload))
 	return gzipMiddleware(mux)
 }
@@ -88,6 +96,12 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 		"daily_min_date":  formatDate(d.DailyMinDate),
 		"daily_max_date":  formatDate(d.DailyMaxDate),
 		"minute_max_date": formatDate(d.MinuteMaxDate),
+		// 资产维度：探活时就能看出「指数/ETF 有没有装上」，不用一个个端点试。
+		"index_daily_rows":  d.DailyIndex.Len(),
+		"etf_daily_rows":    d.DailyETF.Len(),
+		"etf_minute_rows":   d.MinuteETF.Len(),
+		"index_minute_rows": d.MinuteIndex.Len(),
+		"adj_etf_rows":      len(d.AdjETF),
 	}
 	if err := s.snap.Err(); err != nil {
 		resp["last_error"] = err.Error()
@@ -102,6 +116,11 @@ func (s *Server) partitions(w http.ResponseWriter, r *http.Request) {
 	if ds == "" {
 		writeErr(w, http.StatusBadRequest, "缺少 dataset 参数")
 		return
+	}
+	// 支持 ?dataset=daily&asset=index 这种语义化查询：先翻译成内部数据集名。
+	// 非市场数据集（financial 等）没有 asset 维度，原样使用。
+	if internal, ok := store.ResolveDataset(ds, r.URL.Query().Get("asset")); ok {
+		ds = internal
 	}
 	parts, err := s.cat.Partitions(ds)
 	if err != nil {
@@ -151,20 +170,48 @@ type instrumentOut struct {
 	TickSize    *float64 `json:"tick_size,omitempty"`
 }
 
+// instrumentSlimOut 是 4 列窄维表（指数 / ETF）的输出形状。
+// 源只给这 4 列，其余列如实缺席，不伪造。
+type instrumentSlimOut struct {
+	Symbol    string `json:"symbol"`
+	Name      string `json:"name"`
+	Code      string `json:"code"`
+	AssetType string `json:"asset_type"`
+}
+
 func (s *Server) instruments(w http.ResponseWriter, r *http.Request) {
-	rows := s.snap.Current().Instruments
 	assetType := r.URL.Query().Get("asset_type")
-	out := make([]instrumentOut, 0, len(rows))
-	for _, row := range rows {
-		if assetType != "" && row.Type != assetType {
-			continue
+
+	// index / etf 走 4 列窄表；stock（缺省）走 13 列股票维表。
+	switch assetType {
+	case "index":
+		streamSlim(w, r, s.snap.Current().InstrumentsIndex)
+	case "etf":
+		streamSlim(w, r, s.snap.Current().InstrumentsETF)
+	default:
+		rows := s.snap.Current().Instruments
+		out := make([]instrumentOut, 0, len(rows))
+		for _, row := range rows {
+			if assetType != "" && row.Type != assetType {
+				continue
+			}
+			out = append(out, instrumentOut{
+				Symbol: row.Symbol, Name: row.Name, Code: row.Code,
+				Exchange: row.Exchange, Region: row.Region, Type: row.Type,
+				ListingDate: row.ListingDate,
+				TotalShares: row.TotalShares, FloatShares: row.FloatShares,
+				TickSize: row.TickSize,
+			})
 		}
-		out = append(out, instrumentOut{
-			Symbol: row.Symbol, Name: row.Name, Code: row.Code,
-			Exchange: row.Exchange, Region: row.Region, Type: row.Type,
-			ListingDate: row.ListingDate,
-			TotalShares: row.TotalShares, FloatShares: row.FloatShares,
-			TickSize: row.TickSize,
+		streamSlice(w, out, rowLimit(r), rowOffset(r))
+	}
+}
+
+func streamSlim(w http.ResponseWriter, r *http.Request, rows []store.InstrumentsSlimRow) {
+	out := make([]instrumentSlimOut, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, instrumentSlimOut{
+			Symbol: row.Symbol, Name: row.Name, Code: row.Code, AssetType: row.AssetType,
 		})
 	}
 	streamSlice(w, out, rowLimit(r), rowOffset(r))
@@ -187,6 +234,10 @@ func (s *Server) daily(w http.ResponseWriter, r *http.Request) {
 	symbols := splitSymbols(r.URL.Query().Get("symbols"))
 	start := parseDate(r.URL.Query().Get("start"))
 	end := parseDate(r.URL.Query().Get("end"))
+	vec, ok := s.marketVec(w, r, "daily")
+	if !ok {
+		return
+	}
 
 	// 无 symbols 且无日期范围 = 全市场全历史，必须显式拒绝：
 	// 5.6M 行 / 918MB 响应，单请求能打满内存。
@@ -195,9 +246,33 @@ func (s *Server) daily(w http.ResponseWriter, r *http.Request) {
 			"全市场全历史查询请指定 start/end 或 symbols；单次上限 200000 行")
 		return
 	}
+	streamWalk(w, vec, symbols, start, end, rowLimit(r), rowOffset(r), toDailyOut)
+}
 
+// marketVec 按 `asset` 参数选日K/分钟向量。资产不支持时写 400 并返回 false。
+//
+// asset 缺省 = stock，保持旧客户端（不传 asset）的行为不变。
+func (s *Server) marketVec(w http.ResponseWriter, r *http.Request, dataset string) (
+	*snapshot.Vec[store.DailyRow], bool) {
+	asset := r.URL.Query().Get("asset")
+	internal, ok := store.ResolveDataset(dataset, asset)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf(
+			"%s 不支持 asset=%q（可用: %s）", dataset, asset,
+			strings.Join(store.AssetsOf(dataset), "/")))
+		return nil, false
+	}
 	d := s.snap.Current()
-	streamWalk(w, d.Daily, symbols, start, end, rowLimit(r), rowOffset(r), toDailyOut)
+	switch internal {
+	case store.DatasetDaily:
+		return d.Daily, true
+	case store.DatasetDailyIndex:
+		return d.DailyIndex, true
+	case store.DatasetDailyETF:
+		return d.DailyETF, true
+	}
+	writeErr(w, http.StatusBadRequest, "未知资产组合: "+dataset+"/"+asset)
+	return nil, false
 }
 
 func toDailyOut(row *store.DailyRow) dailyOut {
@@ -230,7 +305,18 @@ func (s *Server) adjFactor(w http.ResponseWriter, r *http.Request) {
 	start := parseDate(r.URL.Query().Get("start"))
 	end := parseDate(r.URL.Query().Get("end"))
 
+	asset := r.URL.Query().Get("asset")
+	internal, ok := store.ResolveDataset("adj_factor", asset)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf(
+			"adj_factor 不支持 asset=%q（可用: %s）", asset,
+			strings.Join(store.AssetsOf("adj_factor"), "/")))
+		return
+	}
 	rows := s.snap.Current().AdjFactor
+	if internal == store.DatasetAdjFactorETF {
+		rows = s.snap.Current().AdjETF
+	}
 	out := make([]adjOut, 0, min(len(rows), maxRows))
 	for _, row := range rows {
 		if len(set) > 0 && !set[row.Symbol] {
@@ -276,6 +362,15 @@ func (s *Server) minute(w http.ResponseWriter, r *http.Request) {
 	start := parseDate(r.URL.Query().Get("start"))
 	end := parseDate(r.URL.Query().Get("end"))
 
+	asset := r.URL.Query().Get("asset")
+	internal, ok := store.ResolveDataset("minute", asset)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf(
+			"minute 不支持 asset=%q（可用: %s）", asset,
+			strings.Join(store.AssetsOf("minute"), "/")))
+		return
+	}
+
 	// 无 symbols 且无日期范围 = 全市场全历史分钟（12M 行），拒绝。
 	if len(symbols) == 0 && start == 0 && end == 0 {
 		writeErr(w, http.StatusBadRequest,
@@ -284,7 +379,14 @@ func (s *Server) minute(w http.ResponseWriter, r *http.Request) {
 	}
 
 	d := s.snap.Current()
-	streamWalk(w, d.Minute, symbols, start, end, rowLimit(r), rowOffset(r), toMinuteOut)
+	vec := d.Minute
+	switch internal {
+	case store.DatasetMinuteETF:
+		vec = d.MinuteETF
+	case store.DatasetMinuteIndex:
+		vec = d.MinuteIndex
+	}
+	streamWalk(w, vec, symbols, start, end, rowLimit(r), rowOffset(r), toMinuteOut)
 }
 
 func toMinuteOut(row *store.MinuteRow) minuteOut {
@@ -308,16 +410,53 @@ func (s *Server) fullMinute(w http.ResponseWriter, r *http.Request) {
 			start, end = d, d
 		}
 	}
+
+	// asset=index 走指数瞬态分钟；stock（缺省）走「瞬态优先、正式兜底」。
+	asset := r.URL.Query().Get("asset")
+	internal, ok := store.ResolveDataset("full_minute", asset)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf(
+			"full_minute 不支持 asset=%q（可用: %s）", asset,
+			strings.Join(store.AssetsOf("full_minute"), "/")))
+		return
+	}
+	d := s.snap.Current()
+	today := cnToday()
+
+	if internal == store.DatasetMinuteIndex {
+		if start == 0 && end == 0 {
+			start, end = today, today
+		}
+		streamWalk(w, d.MinuteIndex, symbols, start, end,
+			rowLimit(r), rowOffset(r), toMinuteOut)
+		return
+	}
+
+	// 当日修复轮：当日分区由客户端写，中心的正式分区永远到昨天为止。盘中 ingest
+	// 把当日分钟写进瞬态目录 .intraday_minute，收盘清理。所以:
+	//   1. 未指定日期 → 优先取当日瞬态，瞬态空则退到正式分区最新一天；
+	//   2. 指定日期 → 该日期有瞬态就用瞬态，否则读正式分区（历史在正式分区）。
+	// 不这样做，客户端修复轮每天跑一次、每天拿到空，日志刷 warning 而没人能归因。
 	if start == 0 && end == 0 {
-		latest := s.snap.Current().MinuteMaxDate
+		if latest := d.IntradayMinute.MaxDate(); latest != 0 {
+			streamWalk(w, d.IntradayMinute, symbols, latest, latest,
+				rowLimit(r), rowOffset(r), toMinuteOut)
+			return
+		}
+		latest := d.MinuteMaxDate
 		if latest == 0 {
 			writeJSON(w, http.StatusOK, []minuteOut{})
 			return
 		}
-		start, end = latest, latest
+		streamWalk(w, d.Minute, symbols, latest, latest, rowLimit(r), rowOffset(r), toMinuteOut)
+		return
 	}
-	streamWalk(w, s.snap.Current().Minute, symbols, start, end,
-		rowLimit(r), rowOffset(r), toMinuteOut)
+	if start == today && d.IntradayMinute.MaxDate() == today {
+		streamWalk(w, d.IntradayMinute, symbols, start, end,
+			rowLimit(r), rowOffset(r), toMinuteOut)
+		return
+	}
+	streamWalk(w, d.Minute, symbols, start, end, rowLimit(r), rowOffset(r), toMinuteOut)
 }
 
 // ── financial ──────────────────────────────────────────────────────
@@ -353,6 +492,40 @@ func (s *Server) financial(w http.ResponseWriter, r *http.Request) {
 		rows = filtered
 	}
 	streamSlice(w, rows, rowLimit(r), rowOffset(r))
+}
+
+// ── live JSON（ingest 落盘的三个小文件）──────────────────────────────
+//
+// ponytail: 直接 os.ReadFile，不做 mtime 缓存 —— 这三个文件几 KB，客户端
+// 轮询频率低，文件系统 page cache 已兜住；真成热点再加缓存。
+
+func (s *Server) tradingCalendar(w http.ResponseWriter, r *http.Request) {
+	s.serveJSONFile(w, "trading_calendar.json")
+}
+
+func (s *Server) premarket(w http.ResponseWriter, r *http.Request) {
+	s.serveJSONFile(w, "premarket.json")
+}
+
+func (s *Server) usOvernight(w http.ResponseWriter, r *http.Request) {
+	s.serveJSONFile(w, "us_overnight.json")
+}
+
+// serveJSONFile 原样吐出 data/<name>。文件名写死（不接受 query 拼路径），
+// 避免 ../ 逃逸。文件还没产出时 404，让客户端知道「暂不可用」而不是空对象。
+func (s *Server) serveJSONFile(w http.ResponseWriter, name string) {
+	data, err := os.ReadFile(filepath.Join(s.root, name))
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeErr(w, http.StatusNotFound, name+" 尚未产出")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 func (s *Server) reload(w http.ResponseWriter, r *http.Request) {
@@ -398,6 +571,13 @@ func parseDate(s string) int32 {
 		return 0
 	}
 	return int32(t.Unix() / 86400)
+}
+
+// cnToday 返回北京时间的「今天」天数。
+// 容器与服务器默认 UTC，直接 time.Now() 会在北京时间 00:00–08:00 之间算成昨天，
+// 当日修复轮就会去拉昨天的分区。这里显式按 +08:00 取。
+func cnToday() int32 {
+	return int32(time.Now().UTC().Add(8*time.Hour).Unix() / 86400)
 }
 
 // formatMicros 把墙钟微秒值转成 "YYYY-MM-DD HH:MM:SS"。

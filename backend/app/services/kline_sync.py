@@ -55,7 +55,7 @@ def _log_cap_unavailable(cap_id: str, action: str) -> None:
 
 
 # ── 数据集取数源解析 ────────────────────────────────────────────────────
-# 生效源 (偏好路由) 优先; 生效源没提供该数据集时回退内置默认源 (easytdx)。
+# 生效源 (偏好路由) 优先; 生效源没提供该数据集时回退内置默认源 (eltdx)。
 # 回退源取自能力注册表, 不在这里硬编码源名 —— 硬编码会让注册表改了这里不跟。
 def _dataset_provider(dataset: str) -> tuple[object | None, str]:
     """数据集生效源 → (provider 实例, 源名); 拿不到返回 (None, 生效源名)。"""
@@ -64,7 +64,7 @@ def _dataset_provider(dataset: str) -> tuple[object | None, str]:
 
 
 def _provider_chain(dataset: str) -> list[tuple[str, object]]:
-    """数据集取数源链: 生效源优先, 内置默认源 (easytdx) 兜底。
+    """数据集取数源链: 生效源优先, 内置默认源 (eltdx) 兜底。
 
     生效源声明了该数据集但对某类资产空手而归时, 按契约走到链上下一跳;
     生效源就是内置源时链上只有一跳, 拿不到就是真没有。
@@ -167,7 +167,7 @@ def _instruments_symbol_index(data_dir) -> dict[str, list[str]] | None:
 def _live_symbol_index(codes: list[str]) -> dict[str, str] | None:
     """向生效日K源 (或默认源) 要全市场代码表 → {裸代码: 完整符号}。
 
-    内置 easytdx 走标准协议证券列表 (与 MAC 行情通道独立), 权威且含北交所;
+    内置 eltdx 的证券列表走标准协议 (与行情通道独立), 权威且含北交所;
     比本地维表全 (维表是 MAC 快照, 缺新上市代码)。源不提供该能力 / 调用
     失败 → 返回 None, 调用方退回代码前缀推断。
     """
@@ -923,7 +923,7 @@ def _enforce_minute_beijing_wallclock(df: pl.DataFrame, *, source: str) -> pl.Da
     return df
 
 
-def _normalize_minute(df_in, default_symbol: str | None = None, *, source: str = "easytdx") -> pl.DataFrame:
+def _normalize_minute(df_in, default_symbol: str | None = None, *, source: str = "eltdx") -> pl.DataFrame:
     """把 SDK 返回的分钟 K 数据规范成 canonical 列 (datetime 收口为北京墙钟)。"""
     if df_in is None or len(df_in) == 0:
         return pl.DataFrame()
@@ -1458,8 +1458,11 @@ def _fetch_minute_single(
     from app.data_providers.capabilities import default_provider_for
 
     selected = _selected_minute_provider_name()
-    for name in (default_provider_for("minute"), "easytdx"):
-        if not name or name == selected:
+    # 回退链 = 默认源 + 另一个能供指数分钟的内置源。不写死 "eltdx": 默认源从
+    # eltdx 切到 center 后, center 在链首、eltdx 作为次选, 无需再改这里。
+    fallback_chain = [n for n in (default_provider_for("minute"), "eltdx", "center") if n]
+    for name in dict.fromkeys(fallback_chain):  # 去重保序
+        if name == selected:
             continue
         if not custom_sources.provider_has_dataset(name, "minute"):
             continue

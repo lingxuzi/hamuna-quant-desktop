@@ -25,11 +25,22 @@ type Data struct {
 	Depth5    *Vec[store.Depth5Row]
 	AdjFactor []store.AdjFactorRow
 
+	// 资产维度（指数 / ETF）。指数日K 563 只 × 258 天 ≈ 5.8 万行，ETF 65 天
+	// ≈ 11 万行 —— 相比股票日K 562 万行可以忽略，但单独成 Vec 才能按资产路由。
+	DailyIndex     *Vec[store.DailyRow]
+	DailyETF       *Vec[store.DailyRow]
+	MinuteETF      *Vec[store.MinuteRow]
+	MinuteIndex    *Vec[store.MinuteRow] // 盘中瞬态；收盘后为空
+	IntradayMinute *Vec[store.MinuteRow] // 盘中瞬态；收盘后为空
+	AdjETF         []store.AdjFactorRow
+
 	// 小表也放进快照。以前 instruments/financial 每个请求现读 parquet:
 	// 维表 12.8ms、metrics 23.6ms —— 6s 轮询下等于每分钟几十次无谓解码,
 	// 且和「读路径只碰内存」的设计自相矛盾。整表几十万行, 常驻更便宜。
-	Instruments []store.InstrumentRow
-	Financial   map[string][]map[string]any // 表名 → 行
+	Instruments      []store.InstrumentRow
+	InstrumentsIndex []store.InstrumentsSlimRow
+	InstrumentsETF   []store.InstrumentsSlimRow
+	Financial        map[string][]map[string]any // 表名 → 行
 
 	LoadedAt      time.Time
 	DailyMinDate  int32
@@ -48,28 +59,44 @@ type Snapshot struct {
 	lastErr atomic.Pointer[error]
 
 	// 分区级缓存：只重读 mtime 变了的分区。只在 mu 保护下访问。
-	dailyParts  *partStore[store.DailyRow]
-	minuteParts *partStore[store.MinuteRow]
-	depth5Parts *partStore[store.Depth5Row]
-	adjMTime    time.Time
-	adjRows     []store.AdjFactorRow
+	dailyParts       *partStore[store.DailyRow]
+	dailyIndexParts  *partStore[store.DailyRow]
+	dailyETFParts    *partStore[store.DailyRow]
+	minuteParts      *partStore[store.MinuteRow]
+	minuteETFParts   *partStore[store.MinuteRow]
+	minuteIndexParts *partStore[store.MinuteRow]
+	intradayMinParts *partStore[store.MinuteRow]
+	depth5Parts      *partStore[store.Depth5Row]
+	adjMTime         time.Time
+	adjRows          []store.AdjFactorRow
+	adjETFMTime      time.Time
+	adjETFRows       []store.AdjFactorRow
 
 	// 单文件小表：按 mtime 判断要不要重读。
-	instrumentsMTime time.Time
-	instruments      []store.InstrumentRow
-	financialMTime   map[string]time.Time        // 表名 → mtime
-	financial        map[string][]map[string]any // 表名 → 行
+	instrumentsMTime    time.Time
+	instruments         []store.InstrumentRow
+	instrumentsIdxMTime time.Time
+	instrumentsIdx      []store.InstrumentsSlimRow
+	instrumentsETFMTime time.Time
+	instrumentsETF      []store.InstrumentsSlimRow
+	financialMTime      map[string]time.Time        // 表名 → mtime
+	financial           map[string][]map[string]any // 表名 → 行
 }
 
 func New(root string) *Snapshot {
 	s := &Snapshot{
-		root:           root,
-		cat:            store.NewCatalog(root),
-		dailyParts:     newPartStore[store.DailyRow](),
-		minuteParts:    newPartStore[store.MinuteRow](),
-		depth5Parts:    newPartStore[store.Depth5Row](),
-		financialMTime: make(map[string]time.Time),
-		financial:      make(map[string][]map[string]any),
+		root:             root,
+		cat:              store.NewCatalog(root),
+		dailyParts:       newPartStore[store.DailyRow](),
+		dailyIndexParts:  newPartStore[store.DailyRow](),
+		dailyETFParts:    newPartStore[store.DailyRow](),
+		minuteParts:      newPartStore[store.MinuteRow](),
+		minuteETFParts:   newPartStore[store.MinuteRow](),
+		minuteIndexParts: newPartStore[store.MinuteRow](),
+		intradayMinParts: newPartStore[store.MinuteRow](),
+		depth5Parts:      newPartStore[store.Depth5Row](),
+		financialMTime:   make(map[string]time.Time),
+		financial:        make(map[string][]map[string]any),
 	}
 	s.ptr.Store(&Data{LoadedAt: time.Now()})
 	return s
@@ -97,6 +124,13 @@ func NewTestSnapshotWithInstruments(rows []store.InstrumentRow) *Snapshot {
 func NewTestSnapshotWithFinancial(tables map[string][]map[string]any) *Snapshot {
 	s := New("")
 	s.ptr.Store(&Data{Financial: tables, LoadedAt: time.Now()})
+	return s
+}
+
+// NewTestSnapshotDated 仅供测试：塞入股票 / 指数两条日K向量，验证 asset 路由。
+func NewTestSnapshotDated(stock, index *Vec[store.DailyRow]) *Snapshot {
+	s := New("")
+	s.ptr.Store(&Data{Daily: stock, DailyIndex: index, LoadedAt: time.Now()})
 	return s
 }
 
@@ -146,6 +180,20 @@ func (s *Snapshot) load() (*Data, error) {
 	}
 	d.Daily = newVec(dparts, func(r *store.DailyRow) int32 { return r.Date })
 
+	// 指数/ETF 日K：分区数少（258 / 65），读了就常驻；读失败不阻塞主数据。
+	if parts, perr := s.dailyIndexParts.build(s.cat, store.DatasetDailyIndex, true,
+		func(r *store.DailyRow) string { return r.Symbol }); perr == nil {
+		d.DailyIndex = newVec(parts, func(r *store.DailyRow) int32 { return r.Date })
+	} else {
+		slog.Warn("kline_index_daily 读取失败, 该资产本轮为空", "err", perr)
+	}
+	if parts, perr := s.dailyETFParts.build(s.cat, store.DatasetDailyETF, true,
+		func(r *store.DailyRow) string { return r.Symbol }); perr == nil {
+		d.DailyETF = newVec(parts, func(r *store.DailyRow) int32 { return r.Date })
+	} else {
+		slog.Warn("kline_etf_daily 读取失败, 该资产本轮为空", "err", perr)
+	}
+
 	mparts, err := s.minuteParts.build(s.cat, store.DatasetMinute, true,
 		func(r *store.MinuteRow) string { return r.Symbol })
 	if err != nil {
@@ -153,20 +201,33 @@ func (s *Snapshot) load() (*Data, error) {
 	}
 	d.Minute = newVec(mparts, func(r *store.MinuteRow) int32 { return int32(r.Datetime / microsPerDay) })
 
-	// adj_factor：单文件，按 mtime 判断要不要重读
-	if p, err := s.cat.SingleFile(store.DatasetAdjFactor); err == nil {
-		if info, statErr := os.Stat(p); statErr == nil {
-			if info.ModTime().Equal(s.adjMTime) && s.adjRows != nil {
-				d.AdjFactor = s.adjRows
-			} else if rows, rerr := store.ReadRows[store.AdjFactorRow](p); rerr == nil {
-				d.AdjFactor = rows
-				s.adjRows = rows
-				s.adjMTime = info.ModTime()
-			} else {
-				slog.Warn("adj_factor 读取失败", "err", rerr)
-			}
-		}
+	// ETF 分钟：当前磁盘 0 个分区（历史从未写入），读到空 Vec 属正常。
+	if eparts, perr := s.minuteETFParts.build(s.cat, store.DatasetMinuteETF, true,
+		func(r *store.MinuteRow) string { return r.Symbol }); perr == nil {
+		d.MinuteETF = newVec(eparts, func(r *store.MinuteRow) int32 {
+			return int32(r.Datetime / microsPerDay)
+		})
 	}
+	// 指数分钟：盘中瞬态目录，收盘后 ingest 清空 → 读不到就是空。
+	if iparts, perr := s.minuteIndexParts.build(s.cat, store.DatasetMinuteIndex, true,
+		func(r *store.MinuteRow) string { return r.Symbol }); perr == nil {
+		d.MinuteIndex = newVec(iparts, func(r *store.MinuteRow) int32 {
+			return int32(r.Datetime / microsPerDay)
+		})
+	}
+	// 股票当日瞬态分钟：/v1/full_minute 优先读它（正式分区永远是昨天及以前）
+	if tparts, perr := s.intradayMinParts.build(s.cat, store.DatasetIntradayMinute, true,
+		func(r *store.MinuteRow) string { return r.Symbol }); perr == nil {
+		d.IntradayMinute = newVec(tparts, func(r *store.MinuteRow) int32 {
+			return int32(r.Datetime / microsPerDay)
+		})
+	}
+
+	// adj_factor / adj_factor_etf：单文件，按 mtime 判断要不要重读
+	d.AdjFactor, s.adjRows, s.adjMTime = loadAdjFile(s.cat, store.DatasetAdjFactor,
+		s.adjRows, s.adjMTime)
+	d.AdjETF, s.adjETFRows, s.adjETFMTime = loadAdjFile(s.cat, store.DatasetAdjFactorETF,
+		s.adjETFRows, s.adjETFMTime)
 
 	// depth5：无 symbol 索引（日终定版，客户端按日期整批取）
 	if kparts, err := s.depth5Parts.build(s.cat, store.DatasetDepth5, false, nil); err == nil {
@@ -184,34 +245,94 @@ func (s *Snapshot) load() (*Data, error) {
 	return d, nil
 }
 
+// loadAdjFile 读单文件除权因子；文件缺失返回上一份（nil 也行）。
+func loadAdjFile(cat *store.Catalog, dataset string, prev []store.AdjFactorRow,
+	prevMTime time.Time) ([]store.AdjFactorRow, []store.AdjFactorRow, time.Time) {
+	p, err := cat.SingleFile(dataset)
+	if err != nil {
+		return prev, prev, prevMTime
+	}
+	info, statErr := os.Stat(p)
+	if statErr != nil {
+		return prev, prev, prevMTime
+	}
+	if info.ModTime().Equal(prevMTime) && prev != nil {
+		return prev, prev, prevMTime
+	}
+	rows, rerr := store.ReadRows[store.AdjFactorRow](p)
+	if rerr != nil {
+		slog.Warn(dataset+" 读取失败", "err", rerr)
+		return prev, prev, prevMTime
+	}
+	return rows, rows, info.ModTime()
+}
+
 // loadInstruments 把小表读进快照，按 mtime 判断要不要重读。
 //
 // 读失败保留上一次的副本 —— 维表整表替换时 mtime 会先变后稳定, 中间那一瞬
 // 读到半个文件不该让客户端突然拿不到标的池。
 func (s *Snapshot) loadInstruments(d *Data) {
-	p, err := s.cat.SingleFile(store.DatasetInstruments)
+	if rows, mt, ok := loadSlimOrFull(s.cat, store.DatasetInstruments,
+		s.instrumentsMTime, s.instruments); ok {
+		s.instruments, s.instrumentsMTime = rows, mt
+	}
+	d.Instruments = s.instruments
+
+	if rows, mt, ok := loadSlim(s.cat, store.DatasetInstrumentsIdx,
+		s.instrumentsIdxMTime, s.instrumentsIdx); ok {
+		s.instrumentsIdx, s.instrumentsIdxMTime = rows, mt
+	}
+	d.InstrumentsIndex = s.instrumentsIdx
+
+	if rows, mt, ok := loadSlim(s.cat, store.DatasetInstrumentsETF,
+		s.instrumentsETFMTime, s.instrumentsETF); ok {
+		s.instrumentsETF, s.instrumentsETFMTime = rows, mt
+	}
+	d.InstrumentsETF = s.instrumentsETF
+}
+
+// loadSlimOrFull 读股票维表（13 列）。返回 (rows, mtime, 是否需要更新缓存)。
+func loadSlimOrFull(cat *store.Catalog, dataset string, prevMTime time.Time,
+	prev []store.InstrumentRow) ([]store.InstrumentRow, time.Time, bool) {
+	p, err := cat.SingleFile(dataset)
 	if err != nil {
-		d.Instruments = s.instruments
-		return
+		return prev, prevMTime, false
 	}
 	info, err := os.Stat(p)
 	if err != nil {
-		d.Instruments = s.instruments
-		return
+		return prev, prevMTime, false
 	}
-	if info.ModTime().Equal(s.instrumentsMTime) && s.instruments != nil {
-		d.Instruments = s.instruments
-		return
+	if info.ModTime().Equal(prevMTime) && prev != nil {
+		return prev, prevMTime, false
 	}
 	rows, err := store.ReadRows[store.InstrumentRow](p)
 	if err != nil {
-		slog.Warn("instruments 读取失败, 沿用上一份", "err", err)
-		d.Instruments = s.instruments
-		return
+		slog.Warn(dataset+" 读取失败, 沿用上一份", "err", err)
+		return prev, prevMTime, false
 	}
-	s.instruments = rows
-	s.instrumentsMTime = info.ModTime()
-	d.Instruments = rows
+	return rows, info.ModTime(), true
+}
+
+// loadSlim 读 4 列窄维表（指数 / ETF）。
+func loadSlim(cat *store.Catalog, dataset string, prevMTime time.Time,
+	prev []store.InstrumentsSlimRow) ([]store.InstrumentsSlimRow, time.Time, bool) {
+	p, err := cat.SingleFile(dataset)
+	if err != nil {
+		return prev, prevMTime, false
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return prev, prevMTime, false
+	}
+	if info.ModTime().Equal(prevMTime) && prev != nil {
+		return prev, prevMTime, false
+	}
+	rows, err := store.ReadRows[store.InstrumentsSlimRow](p)
+	if err != nil {
+		slog.Warn(dataset+" 读取失败, 沿用上一份", "err", err)
+		return prev, prevMTime, false
+	}
+	return rows, info.ModTime(), true
 }
 
 // loadFinancial 把各财务表读进快照。表清单每次重建都扫一遍（目录很小），

@@ -38,7 +38,7 @@ def test_source_without_realtime_dataset_has_no_realtime(monkeypatch):
     assert QuoteService.is_realtime_allowed() is False
 
 
-def test_builtin_easytdx_is_full_market(monkeypatch):
-    """内置源 easytdx 提供 realtime → 全市场实时。"""
-    _source(monkeypatch, "easytdx", ("realtime", "daily", "minute"))
+def test_builtin_eltdx_is_full_market(monkeypatch):
+    """内置源 eltdx 提供 realtime → 全市场实时。"""
+    _source(monkeypatch, "eltdx", ("realtime", "daily", "minute"))
     assert QuoteService.realtime_mode() == "full_market"

@@ -1,6 +1,7 @@
 // capability 内部名 → 用户能理解的中文标签
 import { useNavigate } from 'react-router-dom'
 import type { CapabilityMatrix, CapabilityRoute } from './api'
+import { BUILTIN_PROVIDER } from './provider-routing'
 
 export const CAP_LABELS: Record<string, { name: string; hint: string }> = {
   // 能力矩阵里的数据集 id (后端能力注册表同口径)
@@ -84,5 +85,5 @@ export function routeCapUsable(matrix: CapabilityMatrix | undefined, id: RouteCa
 /** 生效源非内置源时返回其展示名 (卡片徽章显示实际数据源), 否则 null */
 export function routeProviderDisplay(matrix: CapabilityMatrix | undefined, id: RouteCapId): string | null {
   const cap = routeCap(matrix, id)
-  return cap && cap.usable && cap.effective !== 'easytdx' ? cap.effective_display : null
+  return cap && cap.usable && cap.effective !== BUILTIN_PROVIDER ? cap.effective_display : null
 }

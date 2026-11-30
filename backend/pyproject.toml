@@ -39,7 +39,7 @@ dependencies = [
     # Watchlist screenshot OCR (Tesseract)
     "pytesseract>=0.3.10",
     "Pillow>=10.0",
-    "easy-tdx-plus"
+    "eltdx>=3.3.5",               # 内置行情源: 通达信 7709 协议 (Rust 核心 + Python 绑定)
 ]
 
 [project.optional-dependencies]
@@ -63,13 +63,6 @@ desktop = [
     "pywebview>=5.0",
 ]
 
-# 通达信 MAC 协议直连数据源插件 (easy-tdx-plus, 非 PyPI → 固定 commit tarball,
-# 免构建机有 git 二进制)。与 app/plugins/easytdx/requirements.txt 同源同版本。
-# 启用:`uv sync --extra easytdx`
-easytdx = [
-    "easy-tdx-plus @ https://github.com/N2XK/easy-tdx-plus/archive/a6eb63e6c96474146b97667806cbe402c8c82987.tar.gz",
-]
-
 dev = [
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
@@ -83,11 +76,6 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
-
-# easytdx extra 用 tarball 直接引用(该库未发 PyPI), hatchling 默认拒绝 direct
-# reference —— 只放开元数据校验, 不影响 wheel 构建产物。
-[tool.hatch.metadata]
-allow-direct-references = true
 
 [tool.ruff]
 line-length = 100

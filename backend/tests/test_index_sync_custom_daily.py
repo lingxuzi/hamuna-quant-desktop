@@ -1,7 +1,7 @@
 """指数/ETF 日K同步的数据源路由 (#502)。
 
 指数/ETF 日K跟随日K数据源: 生效源声明 daily 数据集时接管 (asset_type=index/etf),
-源只服务股票 (fuyao) 时空手而归, 由链上下一跳 (内置 easytdx) 接管。
+源只服务股票 (fuyao) 时空手而归, 由链上下一跳 (内置 eltdx) 接管。
 """
 from types import SimpleNamespace
 
@@ -71,22 +71,22 @@ class _FakeRepo:
 
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
-    """路由到 fake_src, 默认日K源固定为内置 easytdx。"""
+    """路由到 fake_src, 默认日K源固定为内置 eltdx。"""
     monkeypatch.setattr(preferences, "get_daily_data_provider", lambda: "fake_src")
     monkeypatch.setattr(index_sync, "compute_enriched", lambda df, factors=None, instruments=None: df)
     from app.data_providers import custom as custom_sources
-    # 默认日K源 = 内置 easytdx (capabilities._default_provider 读 custom.names())
-    monkeypatch.setattr(custom_sources, "names", lambda: {"fake_src", "easytdx"})
+    # 默认日K源 = 内置 eltdx (capabilities._default_provider 读 custom.names())
+    monkeypatch.setattr(custom_sources, "names", lambda: {"fake_src", "eltdx"})
     return SimpleNamespace(tmp_path=tmp_path, monkeypatch=monkeypatch)
 
 
 def _route(harness, provider, fallback=None):
-    """取数链 = 生效源 fake_src (+ 默认源 easytdx)。"""
+    """取数链 = 生效源 fake_src (+ 默认源 eltdx)。"""
     from app.data_providers import custom as custom_sources
 
     providers = {"fake_src": provider}
     if fallback is not None:
-        providers["easytdx"] = fallback
+        providers["eltdx"] = fallback
     harness.monkeypatch.setattr(
         custom_sources, "provider_has_dataset",
         lambda name, ds: ds == "daily" and name in providers,
@@ -139,8 +139,8 @@ def test_custom_index_daily_via_get_daily_only_provider(harness):
     assert fallback.iter_calls == []
 
 
-def test_custom_provider_stock_only_falls_back_to_easytdx(harness):
-    """源对 asset_type=index 空手而归 (fuyao 只服务股票) → 回退默认源 easytdx。"""
+def test_custom_provider_stock_only_falls_back_to_eltdx(harness):
+    """源对 asset_type=index 空手而归 (fuyao 只服务股票) → 回退默认源 eltdx。"""
     provider = _FakeProvider(frames=[])
     fallback = _FakeProvider(frames=[_index_df()])
     _route(harness, provider, fallback)
@@ -155,16 +155,16 @@ def test_custom_provider_stock_only_falls_back_to_easytdx(harness):
     assert repo.refreshed == 1
 
 
-def test_provider_without_daily_dataset_falls_back_to_easytdx(harness):
+def test_provider_without_daily_dataset_falls_back_to_eltdx(harness):
     from app.data_providers import custom as custom_sources
 
     provider = _FakeProvider(frames=[_index_df()])
     fallback = _FakeProvider(frames=[_index_df()])
     _route(harness, provider, fallback)
-    # 生效源没声明 daily → 链上只剩默认源 easytdx
+    # 生效源没声明 daily → 链上只剩默认源 eltdx
     harness.monkeypatch.setattr(
         custom_sources, "provider_has_dataset",
-        lambda name, ds: ds == "daily" and name == "easytdx",
+        lambda name, ds: ds == "daily" and name == "eltdx",
     )
     repo = _FakeRepo(harness.tmp_path)
 
@@ -175,9 +175,9 @@ def test_provider_without_daily_dataset_falls_back_to_easytdx(harness):
     assert fallback.iter_calls[0]["asset_type"] == "index"
 
 
-def test_easytdx_selected_keeps_builtin_path(harness):
-    """生效源就是内置 easytdx: 链上只有一跳, 数据由它直接提供。"""
-    harness.monkeypatch.setattr(preferences, "get_daily_data_provider", lambda: "easytdx")
+def test_eltdx_selected_keeps_builtin_path(harness):
+    """生效源就是内置 eltdx: 链上只有一跳, 数据由它直接提供。"""
+    harness.monkeypatch.setattr(preferences, "get_daily_data_provider", lambda: "eltdx")
     fallback = _FakeProvider(frames=[_index_df()])
     _route(harness, _FakeProvider(frames=[_index_df()]), fallback)
     repo = _FakeRepo(harness.tmp_path)
@@ -204,7 +204,7 @@ def test_custom_provider_takes_over_etf_daily(harness):
     assert fallback.iter_calls == []
 
 
-def test_custom_etf_stock_only_falls_back_to_easytdx(harness):
+def test_custom_etf_stock_only_falls_back_to_eltdx(harness):
     provider = _FakeProvider(frames=[])
     fallback = _FakeProvider(frames=[_etf_df()])
     _route(harness, provider, fallback)

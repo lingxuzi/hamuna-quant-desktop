@@ -115,20 +115,34 @@ class CapabilityDenied(Exception):
 # 数据集注册表 (能力路由矩阵的真相源)
 # ---------------------------------------------------------------------------
 
-def _default_provider() -> str:
-    """默认源 = easytdx 内置源可用则 easytdx, 否则空串。
+def primary_provider() -> str:
+    """内置默认行情源: center(切流开关打开且已配置) → eltdx → 空串。
 
-    必须与 preferences._default_provider() 同口径: 注册表是能力矩阵
-    展示的唯一真相源, 两处不一致会让「默认」列显示一个当前装不上的源。
-    惰性导入: 本模块被 custom/__init__ 导入链引用, 顶层 import custom
-    会造成循环初始化。
+    单一口径, preferences._default_provider() 复用本函数, 两处永不漂移。
+    切流 = 改配置 ``CENTER_PRIMARY=true``, 不改代码; 默认仍是 eltdx。
     """
     from app.data_providers import custom as _custom
-    return "easytdx" if "easytdx" in _custom.names() else ""
+
+    names = _custom.names()
+    if "center" in names:
+        try:
+            from app.config import settings
+            if settings.center_primary and (settings.center_url or "").strip():
+                return "center"
+        except Exception:  # noqa: BLE001 — 配置读取失败按未切流处理, 不改默认
+            pass
+    if "eltdx" in names:
+        return "eltdx"
+    return ""
 
 
-# 五项能力跟随 easytdx (主力源); 财务跟随 fuyao (见 _default_financial_provider)。
-_EASYTDX_ROUTED = frozenset({"daily", "adj_factor", "realtime", "minute", "depth5"})
+def _default_provider() -> str:
+    """默认源 = primary_provider()。保留函数名给注册表内部调用。"""
+    return primary_provider()
+
+
+# 五项能力跟随内置源 eltdx (主力源); 财务跟随 fuyao (见 _default_financial_provider)。
+_INTERNAL_ROUTED = frozenset({"daily", "adj_factor", "realtime", "minute", "depth5"})
 
 
 def _default_financial_provider() -> str:
@@ -142,18 +156,17 @@ def _default_financial_provider() -> str:
 
 
 def _default_full_minute_provider() -> str:
-    """全量分钟默认源 = easytdx 内置源可用则 easytdx, 否则空串。
+    """全量分钟默认源 = primary_provider()，与行情默认源同步切流。
 
-    与 preferences._default_full_minute_provider() 同口径。easytdx 逐标的拉
-    当日 1m (全市场一轮约 13 分钟), 仅在盘中刷新开关打开时才跑, 不会因
-    默认值变化自动产生负载。
+    与 preferences._default_full_minute_provider() 同口径。仅在盘中刷新开关
+    打开时才跑, 不会因默认值变化自动产生负载。center 的 /v1/full_minute 已实现
+    「瞬态优先、正式分区兜底」, 切流后可直接供给当日修复轮。
     """
-    from app.data_providers import custom as _custom
-    return "easytdx" if "easytdx" in _custom.names() else ""
+    return primary_provider()
 
 
 def _default_for(cap_id: str) -> str:
-    if cap_id in _EASYTDX_ROUTED:
+    if cap_id in _INTERNAL_ROUTED:
         return _default_provider()
     if cap_id == "financial":
         return _default_financial_provider()
@@ -441,7 +454,7 @@ def detect_capabilities() -> CapabilitySet:
     纯本地计算, 无网络探测: 生效源与能力声明都在进程内, 偏好或插件状态一变
     就能立刻重算, 不需要「重检测」端点。
 
-    限速参数不来自本模块 —— 速率由各源自身的节流策略决定 (easytdx 逐标的
+    限速参数不来自本模块 —— 速率由各源自身的节流策略决定 (内置源逐标的
     间隔 20ms), 能力集只回答「能不能做」。
     """
     capset = CapabilitySet()

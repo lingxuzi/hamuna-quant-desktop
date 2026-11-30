@@ -1,0 +1,56 @@
+# 中心数据服务 —— serve(Go 分发) + ingest(Python 取数/实时)。
+#
+# ingest 是唯一写 data/ 的组件: 用 eltdx 取数落 parquet, 并在 :3019 提供实时
+# 快照 (quote/index/depth)。serve 只读 /data:ro, 历史走 parquet, 实时反向代理到
+# ingest 容器。客户端 (另一台 H-Quant) 只连 serve:3020。
+#
+# 不再依赖宿主机上另跑的后端: 实时源就是本 compose 的 ingest 容器。
+name: hquant-center
+
+services:
+  serve:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: hquant-center:latest
+    container_name: hquant-center
+    ports:
+      - "${CENTER_PORT:-3020}:3020"
+    env_file:
+      - .env.center
+    environment:
+      # 实时快照回源到 ingest 容器 (容器网络内固定地址, 不受 .env.center 旧值影响)
+      - CENTER_REALTIME_URL=http://ingest:3019
+    depends_on:
+      ingest:
+        condition: service_started
+    volumes:
+      # 只读: serve 永不写盘, 写入由 ingest 负责
+      - ${DATA_DIR:?DATA_DIR 未设置}:/data:ro
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3020/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+      retries: 3
+
+  ingest:
+    build:
+      context: ./ingest
+      dockerfile: Dockerfile
+    image: hquant-ingest:latest
+    container_name: hquant-ingest
+    environment:
+      - TZ=Asia/Shanghai
+    volumes:
+      # 读写: ingest 是唯一写 data/ 的组件 (取数落盘 + 实时快照)
+      - ${DATA_DIR:?DATA_DIR 未设置}:/data
+    restart: unless-stopped
+    healthcheck:
+      # slim 镜像无 curl/wget, 用 python 探实时服务端口
+      test: ["CMD-SHELL", "uv run python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:3019/healthz', timeout=3).status==200 else 1)\""]
+      interval: 30s
+      timeout: 10s
+      start_period: 90s
+      retries: 3

@@ -1,0 +1,254 @@
+"""ingest 常驻进程 —— 调度 + 任务编排。
+
+用法:
+    uv run python -m ingest --data ../data          # 常驻
+    uv run python -m ingest --data ../data --once daily_pipeline
+    uv run python -m ingest --data ../data --selfcheck   # 只验证契约, 不取数
+
+★ 单线程串行: 取数任务是慢活 (全市场日K约 2~3 分钟), 并发跑只会让上游限流。
+1s 循环里按 schedule 判定该跑什么, 同一任务同分钟只触发一次。
+
+★ 失败不退出: 单个任务失败记日志 + 记 last_error, 下一轮照跑。常驻进程被一个
+上游超时打死会让中心数据整体断更, 比单日缺数据严重得多。
+"""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import signal
+import sys
+import time
+import traceback
+from datetime import date, datetime
+from pathlib import Path
+
+import polars as pl
+
+from ingest import contract, schedule, store
+from ingest.client import ElTdxClient, ElTdxError
+from ingest.clock import cn_now, cn_today, is_weekend
+from ingest.fetchers import adj_factor, daily, depth5, instruments, minute
+from ingest.live import calendar, premarket, us_overnight
+
+logger = logging.getLogger("ingest")
+
+_STOP = False
+
+
+def _handle_signal(signum, _frame):
+    global _STOP
+    logger.info("收到信号 %s, 当前任务跑完后退出", signum)
+    _STOP = True
+
+
+# ── 标的池 ────────────────────────────────────────────────────────────
+
+def _read_symbols(data_dir: Path, table: str, filename: str) -> list[str]:
+    path = data_dir / table / filename
+    if not path.exists():
+        return []
+    try:
+        return pl.read_parquet(path, columns=["symbol"])["symbol"].to_list()
+    except Exception as e:  # noqa: BLE001
+        logger.warning("%s 读取失败: %s", path, e)
+        return []
+
+
+def universe(data_dir: Path) -> dict[str, list[str]]:
+    """当前标的池。维表未同步时返回空 —— 调用方据此跳过, 不用猜。"""
+    return {
+        "stock": _read_symbols(data_dir, "instruments", "instruments.parquet"),
+        "index": _read_symbols(data_dir, "instruments_index", "instruments_index.parquet"),
+        "etf": _read_symbols(data_dir, "instruments_etf", "instruments_etf.parquet"),
+    }
+
+
+# ── 任务 ──────────────────────────────────────────────────────────────
+
+def task_instruments(client: ElTdxClient, data_dir: Path) -> dict:
+    """维表同步。股票 / 指数 / ETF 三张表。"""
+    return {
+        "stock": instruments.sync_stock_instruments(client, data_dir),
+        "index": instruments.sync_index_instruments(client, data_dir),
+        "etf": instruments.sync_etf_instruments(client, data_dir),
+    }
+
+
+def task_daily_pipeline(client: ElTdxClient, data_dir: Path) -> dict:
+    """盘后主管道: 维表 → 除权 → 日K (指数/ETF) → 日K (股票)。
+
+    顺序不能改:
+      1. 维表 —— 标的池是后面所有步骤的输入;
+      2. **除权因子先拉** —— 客户端 ``indicators.pipeline`` 用这份因子链算前复权,
+         因子比日K晚到一天, 客户端那天的复权价就是错的;
+      3. 日K —— 股票放最后, 因为它最慢, 前面失败也不阻塞指数/ETF 的可读性。
+    """
+    out: dict = {}
+    u = universe(data_dir)
+    if not u["stock"]:
+        out["instruments"] = task_instruments(client, data_dir)
+        u = universe(data_dir)
+
+    out["adj_factor"] = adj_factor.sync_adj_factor(
+        client, data_dir, {"stock": u["stock"], "etf": u["etf"]})
+    out["daily"] = daily.sync_daily(client, data_dir, {
+        "index": u["index"], "etf": u["etf"], "stock": u["stock"]})
+    return out
+
+
+def task_depth_finalize(client: ElTdxClient, data_dir: Path) -> int:
+    day = cn_today()
+    if is_weekend(day):
+        return 0
+    symbols = universe(data_dir)["stock"]
+    return depth5.sync_depth5(client, data_dir, symbols, day)
+
+
+def task_minute_intraday(client: ElTdxClient, data_dir: Path) -> dict:
+    u = universe(data_dir)
+    return minute.sync_intraday(client, data_dir, u["stock"], u["index"])
+
+
+def task_trading_calendar(client: ElTdxClient, data_dir: Path) -> dict:
+    return calendar.run_once(data_dir, client)
+
+
+# 带内部状态的任务 (premarket 需要上一轮 payload 做 stale 回退)
+_state: dict[str, dict] = {}
+
+
+def task_premarket(client: ElTdxClient, data_dir: Path) -> dict | None:
+    payload = premarket.run_once(data_dir, _state.get("premarket"))
+    if payload is not None:
+        _state["premarket"] = payload
+    return payload
+
+
+def task_us_overnight(client: ElTdxClient, data_dir: Path) -> bool:
+    return us_overnight.run_once(data_dir)
+
+
+TASKS = {
+    "instruments": task_instruments,
+    "daily_pipeline": task_daily_pipeline,
+    "depth_finalize": task_depth_finalize,
+    "minute_intraday": task_minute_intraday,
+    "trading_calendar": task_trading_calendar,
+    "premarket": task_premarket,
+    "us_overnight": task_us_overnight,
+}
+
+
+def run_task(name: str, client: ElTdxClient, data_dir: Path) -> None:
+    fn = TASKS[name]
+    t0 = time.monotonic()
+    logger.info("▶ %s", name)
+    try:
+        result = fn(client, data_dir)
+        logger.info("✓ %s (%.1fs) %s", name, time.monotonic() - t0, result)
+    except ElTdxError as e:
+        logger.error("✗ %s 上游失败: %s", name, e)
+    except Exception:  # noqa: BLE001
+        logger.error("✗ %s 异常:\n%s", name, traceback.format_exc())
+
+
+# ── 首次回补 ──────────────────────────────────────────────────────────
+
+def bootstrap(client: ElTdxClient, data_dir: Path, days: int) -> None:
+    """空仓首次运行: 维表 → 除权 → 日K(全窗口) → 分钟历史。
+
+    分钟历史受上游深度限制 (约 97 个交易日), ``days`` 自动钳到 90。
+    """
+    logger.info("首次回补: 窗口 %d 天", days)
+    run_task("instruments", client, data_dir)
+    u = universe(data_dir)
+
+    run_task("daily_pipeline", client, data_dir)  # 先拉日K (日K 也要 3 分钟)
+    t0 = time.monotonic()
+    n = minute.sync_history(client, data_dir, u["stock"], days=min(days, 90))
+    logger.info("✓ minute 历史 (%.1fs) %d 行", time.monotonic() - t0, n)
+
+
+def needs_bootstrap(data_dir: Path) -> bool:
+    """没有任何日K分区 = 空仓。"""
+    return not any((data_dir / "kline_daily").glob("date=*/part.parquet"))
+
+
+# ── 主循环 ────────────────────────────────────────────────────────────
+
+def loop(client: ElTdxClient, data_dir: Path, days: int) -> None:
+    if needs_bootstrap(data_dir):
+        bootstrap(client, data_dir, days)
+
+    fired: dict[str, str] = {}  # 任务 → 上次触发的 "YYYY-MM-DD HH:MM"
+    logger.info("进入调度循环, %d 个任务", len(schedule.TASKS))
+    while not _STOP:
+        now = cn_now()
+        key = now.strftime("%Y-%m-%d %H:%M")
+        for name in schedule.due_tasks(now):
+            if fired.get(name) == key:
+                continue  # 同一分钟内只触发一次
+            fired[name] = key
+            run_task(name, client, data_dir)
+        time.sleep(1)
+
+
+def unlock_check(data_dir: Path) -> None:
+    """启动自检: 瞬态目录必须是点开头, 否则会被中心当成正式分区。"""
+    for name in contract.INTRADAY_DATASETS:
+        rel = store.TRANSIENT.get(name, name)
+        if not rel.startswith("."):
+            raise SystemExit(
+                f"瞬态数据集 {name!r} 的目录 {rel!r} 必须以点开头 (中心扫描 date=* 会撞车)")
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="ingest")
+    ap.add_argument("--data", type=Path, required=True, help="parquet 数据目录")
+    ap.add_argument("--once", choices=sorted(TASKS), help="只跑一个任务后退出")
+    ap.add_argument("--days", type=int, default=365, help="首次回补天数 (分钟钳到 90)")
+    ap.add_argument("--selfcheck", action="store_true", help="验证列契约后退出")
+    ap.add_argument(
+        "--live-port", type=int, default=3019,
+        help="实时快照 HTTP 端口 (供 Go serve 回源; 0 关闭; --once/--selfcheck 不启)",
+    )
+    ap.add_argument("--log-level", default="INFO")
+    args = ap.parse_args(argv)
+
+    logging.basicConfig(
+        level=args.log_level,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+    data_dir = args.data.resolve()
+    data_dir.mkdir(parents=True, exist_ok=True)
+    unlock_check(data_dir)
+
+    if args.selfcheck:
+        from ingest import selfcheck
+
+        return 0 if selfcheck.run(data_dir) else 1
+
+    client = ElTdxClient()
+    client.prepare()
+    try:
+        if args.once:
+            run_task(args.once, client, data_dir)
+            return 0
+        # 常驻才起实时服务: 独立线程 + 独立 eltdx 连接, 不阻塞取数主循环。
+        if args.live_port:
+            from ingest.live import quotesrv
+
+            quotesrv.serve(args.live_port)
+        signal.signal(signal.SIGINT, _handle_signal)
+        signal.signal(signal.SIGTERM, _handle_signal)
+        loop(client, data_dir, args.days)
+    finally:
+        us_overnight.close()
+        client.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

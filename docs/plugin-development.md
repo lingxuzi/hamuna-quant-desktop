@@ -2,7 +2,7 @@
 
 数据源插件是可选的行情数据来源(fuyao、akshare 等),作为独立模块放在
 `backend/app/plugins/` 下。services 层(kline_sync / quote_service / financial_sync)
-全部通过统一路由点分流:插件声明了某数据集就走插件,未声明自动回退内置源 easytdx。
+全部通过统一路由点分流:插件声明了某数据集就走插件,未声明自动回退内置源 eltdx。
 因此**一个合格的插件只需要正确实现契约,不需要改动任何 service / API 代码**;
 反过来,插件也必须遵守内部数据契约(单位、代码格式、复权口径),框架不会替你转换。
 
@@ -55,7 +55,7 @@ key_manage_label: "获取 Key / 查看用量"    # (可选)缺省为「管理 Ke
 这两处详情及数据源安装预览的 `description`、详情中的 `usage_notes` 支持基础 Markdown：1–4 级标题、加粗、行内代码、无序/有序列表、引用、分隔线、表格和 HTTP/HTTPS 链接。YAML 多行正文可用 `|` 编写；名称、按钮与链接文案保持纯文本。当前不是完整 GFM，不支持图片、代码围栏或原始 HTML；原始 HTML 和不安全协议链接只显示为文字，不会执行。
 
 只声明真实提供的数据集;未声明的数据集 `provider_has_dataset` 返回 False,自动回退
-内置源 easytdx。不要声明做不了的数据集(粒度含义见下文"能力声明的粒度")。
+内置源 eltdx。不要声明做不了的数据集(粒度含义见下文"能力声明的粒度")。
 
 #### api_key_env(界面配置 API Key)
 
@@ -112,7 +112,7 @@ def availability() -> tuple[bool, str]:
 | --- | --- | --- |
 | `change_pct` | **小数制**, `0.0366` = 3.66% | 接口给百分数(3.66)时必须在 provider 内显式 /100 |
 | `turnover_rate`(realtime 入口) | **小数制**, `0.05` = 5% | 下游 enriched 管道统一转百分数值存储 |
-| `volume` | **手**, `436231` = 43,623,100 股 | 日K 与实时快照均以手计(1手=100股), 股票/ETF/指数一致(与内置源 easytdx 口径一致, 可用 amount÷volume÷100≈当日均价自验); 接口给股时必须在 provider 内显式 /100(参考 fuyao) |
+| `volume` | **手**, `436231` = 43,623,100 股 | 日K 与实时快照均以手计(1手=100股), 股票/ETF/指数一致(与内置源 eltdx 口径一致, 可用 amount÷volume÷100≈当日均价自验); 接口给股时必须在 provider 内显式 /100(参考 fuyao) |
 | `amount` / `turnover` | 元 | |
 | 日K OHLC | **不复权原始价** | 复权由 adj_factor + enriched 管道处理, provider 不得自行复权 |
 
@@ -206,7 +206,7 @@ class MyProvider:
     def test_dataset(self, dataset: str, symbols=None) -> dict:
         """(强烈建议)设置页"试拉"按钮。
         返回 {provider, dataset, rows, columns, preview, error?}; 未支持的数据集
-        返回 error 字段说明会回退内置源 easytdx。"""
+        返回 error 字段说明会回退内置源 eltdx。"""
 ```
 
 `get_depth_batch` 返回结构如下。价格和数量数组均按一档到五档排列;数量单位为“手”,
@@ -237,10 +237,10 @@ provider 不应自行切换或回退到其他数据源。
 
 入口守卫（`kline_sync._enforce_minute_beijing_wallclock`）对所有分钟源强制归一：
 带时区 → 自动换算成北京墙钟；naive 但整体呈 UTC 特征（如 01:30）→ 自动 +8 纠偏并
-记日志；完全无法识别的口径 → 拒收并回退内置源 easytdx。契约仍要求源头写对，守卫只是兜底。
+记日志；完全无法识别的口径 → 拒收并回退内置源 eltdx。契约仍要求源头写对，守卫只是兜底。
 
 可选类属性 `minute_history_days = 5` 声明 1 分钟历史深度（交易日）；未声明视为
-深历史（内置源 easytdx 基准）。浅源（如免费分时仅保留最近 5 个交易日的源）声明后，
+深历史（内置源 eltdx 基准）。浅源（如免费分时仅保留最近 5 个交易日的源）声明后，
 个股分时档位自动收窄为可行选项并默认 5 日，深源默认 20 日。
 
 > **全量分钟 (full_minute) 数据集契约**:声明 `full_minute` 数据集并把
@@ -274,7 +274,7 @@ provider 不应自行切换或回退到其他数据源。
 | `get_realtime` | **软失败**: 返回 `[]` + warning 日志, 保证轮询线程不中断 |
 | `get_realtime_indices` | **软失败**: 返回 `None` + warning 日志, 保留上轮有效缓存; 成功无数据返回 `[]` |
 | `get_depth_batch` | 单批异常由服务隔离并保留其他批次; 不跨数据源回退 |
-| `get_minute` | 抛异常时调用方自动回退内置源 easytdx 重试 |
+| `get_minute` | 抛异常时调用方自动回退内置源 eltdx 重试 |
 | `get_daily` / `get_adj_factors` / `get_financials` | 异常由上层同步流程捕获记录; 无数据返回空 DataFrame |
 | `iter_daily` | 可选; 每批必须符合 `get_daily` 契约。流正常结束后才提交 staging; 未捕获异常会丢弃 staging。provider 内已定义的单标的软失败语义保持不变; 单票拉取失败可经 `on_symbol_failed` 回调上报(未声明该参数的源按「入库 0 行」回报) |
 
@@ -306,7 +306,7 @@ provider 不应自行切换或回退到其他数据源。
 
 `provider_has_dataset(name, dataset)` 通过 `dataset in provider.config.datasets` 判断。
 这是 services 层路由的关键: 用户在设置页选了插件, 但某数据集未声明时, 该数据集
-自动回退该能力的默认源(内置源 easytdx 或插件源 fuyao)。
+自动回退该能力的默认源(内置源 eltdx 或插件源 fuyao)。
 
 ```python
 class MyConfig:
@@ -347,13 +347,13 @@ uv run --extra dev python -m ruff check app/plugins/<your_plugin>/ tests/test_<y
   - `client.py` — httpx 客户端(X-api-key 认证 + 统一信封解包 + 分页 + 页间隔限频 + 单标的日K + dump 预签名下载, S3 下载不带 Key 头)
   - `provider.py` — Provider 实现(实测/文档双字段名映射、百分数→小数制、volume 股→手、上海零点戳 +8h 时区、dump 按 release 版本缓存、软失败、Key 探测)
   - `tests/test_fuyao_provider.py` — 73 个契约测试, 是新插件的测试范本
-- **`backend/app/plugins/easytdx/`** — 通达信 MAC 协议直连数据源(runtime: python; 依赖 `easy-tdx-plus`, 未装时灰显并提供一键安装; 内置源, 无需 Key 与计费)
-  - 提供 `daily`(原始价日K, 单标的每页 700 根自动翻页)、`adj_factor`(除权除息事件, 按交易所公式推导单事件 ex_factor, 带涨跌停自检)、`realtime`(全市场实时快照, 约 5600 只/轮)、`minute`(1m 分钟K, 240 根/日, 服务端保留约 20 个交易日)、`depth5`(上游仅买一/卖一, 第 2-5 档留空)、`full_minute`(逐标的拉当日 1m, 无批量端点); 未声明 financial → 回退插件源 fuyao
-  - `client.py` — easy_tdx 客户端封装(MacClient 走行情, TdxClient 仅用于除权事件)
-  - `provider.py` — Provider 实现(单位换算: vol 股→手、turnover 百分数→小数制、股本 万股→股; datetime 为服务端墙钟 naive, 不做时区换算)
+- **`backend/app/plugins/eltdx/`** — 通达信 7709 协议直连数据源(runtime: python; 依赖 PyPI `eltdx` wheel, 内置源, 无需 Key 与计费)
+  - 提供 `daily`(原始价日K, 单页上限 800 根, 超限自动翻页)、`adj_factor`(除权除息事件, 按交易所公式推导单事件 ex_factor, 带涨跌停自检)、`realtime`(全市场实时快照, 约 5600 只/轮)、`minute`(1m 分钟K, 240 根/日, 实测可回溯 97 个交易日)、`depth5`(原生完整五档)、`full_minute`(逐标的拉当日 1m, 无批量端点); 未声明 financial → 回退插件源 fuyao
+  - `client.py` — eltdx 客户端封装(符号 `600519.SH ⇄ sh600519` 双向映射 + 连接池 + 异常归一; volume_lots 已是手, 不 ÷100)
+  - `provider.py` — Provider 实现(time 带 +08:00 → 剥成 naive 北京墙钟; 除权 c1..c4 每 10 股口径 → ÷10 成每股; ST/停牌标记进 instruments.ext)
   - `plugin.yaml` — 内置源的清单载体(数据集声明 / usage_notes / runtime / 一键安装用的 requirements.txt)
 
-easytdx 声明的数据集未覆盖到某能力时, `provider_has_dataset` 返回 False, 该能力回退其默认源(日K / 除权 / 实时 / 分钟 / 五档 / 全量分钟 → easytdx,财务 → fuyao)。历史分钟请求失败会通过 `app.data_providers.base.ProviderRequestError` 传递到任务层并标记失败, 不转换成成功的 0 行或跨源重试; 插件可用该异常显式声明请求失败。带时区的分钟请求窗口在插件边界归一为北京墙钟, 再与原生分钟列比较。正常停牌、休市或窗口内无数据的空结果保留原语义。
+eltdx 声明的数据集未覆盖到某能力时, `provider_has_dataset` 返回 False, 该能力回退其默认源(日K / 除权 / 实时 / 分钟 / 五档 / 全量分钟 → eltdx,财务 → fuyao)。历史分钟请求失败会通过 `app.data_providers.base.ProviderRequestError` 传递到任务层并标记失败, 不转换成成功的 0 行或跨源重试; 插件可用该异常显式声明请求失败。带时区的分钟请求窗口在插件边界归一为北京墙钟, 再与原生分钟列比较。正常停牌、休市或窗口内无数据的空结果保留原语义。
 
 ## 路由机制(无需关心, 仅参考)
 

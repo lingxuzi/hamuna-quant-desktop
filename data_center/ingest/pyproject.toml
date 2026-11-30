@@ -1,0 +1,26 @@
+[project]
+# 中心数据层 ingest —— 取数 + 归一 + 落 parquet。
+#
+# 独立 uv 项目, **不 import backend/app**: 客户端要能被删掉, 中心要能单独跑。
+# 归一口径 (normalize.py / ex_factor.py) 与 backend 是复制关系, 靠
+# `ingest/selfcheck.py` 的逐列契约断言 + `tests/test_normalize_parity.py`
+# 的文件级 diff 锁死, 不靠人工记忆同步。
+name = "hquant-ingest"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "eltdx>=3.3.5",
+    # 与 backend 同锁: 升级前先跑 backend/scripts/stress_polars_concurrency.py
+    "polars>=1.44,<1.45",
+    "pyarrow>=15",
+    "httpx>=0.27",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

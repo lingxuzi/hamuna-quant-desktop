@@ -197,7 +197,7 @@ function WelcomeStep({ onNext, onSkip }: { onNext: () => void; onSkip: () => voi
 
 // ===== Step 2: 配置数据源 =====
 // 两个条目行 = 各数据源的全部信息聚合 (名称 / 数据集 / 说明 / 操作):
-// 内置源 easytdx 装好依赖即可用 (免 Key), 第三方源 fuyao 填好密钥后启用。
+// 内置源装好依赖即可用 (免 Key), 第三方源 fuyao 填好密钥后启用。
 // 每项能力最终用哪个源, 由「设置 → 数据源」逐项选择, 本步只负责把源接通。
 
 /** datasets 标签的中文名 (与能力注册表口径一致) */
@@ -220,13 +220,13 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
   })
 
   const plugins = sources.data?.plugins ?? []
-  const easyPlugin = plugins.find(p => p.name === 'easytdx')
+  const easyPlugin = plugins.find(p => p.name === 'eltdx')
   const fyPlugin = plugins.find(p => p.name === 'fuyao')
 
-  // 装依赖 (easytdx): 后端按插件声明的运行方式自动安装, 装完刷新插件清单
+  // 装依赖 (eltdx): 后端按插件声明的运行方式自动安装, 装完刷新插件清单
   const [installMsg, setInstallMsg] = useState<string | null>(null)
   const install = useMutation({
-    mutationFn: () => api.installPlugin('easytdx'),
+    mutationFn: () => api.installPlugin('eltdx'),
     onSuccess: (data) => {
       qc.invalidateQueries({ queryKey: QK.dataSources })
       qc.invalidateQueries({ queryKey: QK.capabilityMatrix })
@@ -378,7 +378,7 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
 // ===== Step 3: 能力路由检测结果 =====
 // 以能力路由矩阵呈现: 每个标准化数据集一行, 展示当前生效源与可用性,
 // 不再以单一数据源为中心 —— 各能力独立路由, 矩阵即真相。
-// 路由由后端按能力给出默认值 (行情类走内置源 easytdx, 财务走 fuyao),
+// 路由由后端按能力给出默认值 (行情类走内置源 eltdx, 财务走 fuyao),
 // 本步只做展示: 哪个能力由哪个源提供、当前是否可用。想改来源去「设置 → 数据源」。
 
 function ResultStep({ onNext, onBack }: { onNext: () => void; onBack: () => void }) {

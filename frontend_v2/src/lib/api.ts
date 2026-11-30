@@ -647,7 +647,7 @@ export interface EventChain {
   }
 }
 
-/** 美股夜盘环境（easytdx 增强块，腾讯/新浪兜底时可能为 null） */
+/** 美股夜盘环境（内置源增强块，腾讯/新浪兜底时可能为 null） */
 export interface UsOvernightRow {
   code: string
   name: string
@@ -677,7 +677,7 @@ export interface PremarketSnapshot {
   stale?: boolean
   risk: RiskTemperature
   events: EventChain[]
-  /** 美股夜盘：指数/龙头/期指/美债，来自 easytdx */
+  /** 美股夜盘：指数/龙头/期指/美债，来自内置源 */
   us?: UsOvernight | null
 }
 

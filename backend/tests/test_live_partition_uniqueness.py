@@ -1,6 +1,6 @@
 """实时落盘的当日唯一性契约 (同一 symbol+date 只留一行, 残缺快照不洗掉整天数据)。
 
-背景: 行情快照里同一 symbol 会出现多条 —— 实测 easytdx 全市场分类列表当天返回
+背景: 行情快照里同一 symbol 会出现多条 —— 实测内置源全市场分类列表当天返回
 5572 条记录但只有 5559 个唯一 symbol (13 只重复)。实时落盘按「当日分区」覆写,
 不去重会连锁放大:
 
@@ -22,7 +22,9 @@ import polars as pl
 from app.data_providers.repository import DataStore, KlineRepository
 from app.enriched_generation import EnrichedPublication
 from app.market_time import cn_today
-from app.plugins.easytdx.provider import EasyTdxProvider
+from types import SimpleNamespace
+
+from app.plugins.eltdx.provider import ElTdxProvider
 
 
 def _repo(tmp_path: Path) -> KlineRepository:
@@ -153,27 +155,27 @@ def test_replace_enriched_rows_does_not_persist_duplicate_rows(tmp_path):
 
 # ------------------------------------------------------------------ provider
 class _StubClient:
-    def __init__(self, rows: list[dict]) -> None:
+    def __init__(self, rows: list) -> None:
         self.rows = rows
 
-    def quote_list(self, category_name="A", count=6000):
+    def rank_snapshot(self, category="沪深A股", count=6000):
         return list(self.rows)
 
     def close(self) -> None:
         pass
 
 
-def _snapshot_row(close: float) -> dict:
-    return {
-        "market": 1, "code": "600000", "name": "浦发银行", "pre_close": 10.0,
-        "open": 10.0, "high": 10.0, "low": 10.0, "close": close,
-        "vol": 100.0, "amount": 1000.0, "turnover": 0.1,
-    }
+def _snapshot_row(close: float):
+    """RealtimeRankRow 形状: full_code + last_price, raw 带 OHLC。"""
+    raw = SimpleNamespace(pre_close_price=10.0, open_price=10.0, high_price=10.0,
+                          low_price=10.0, total_hand=100.0, amount=1000.0)
+    return SimpleNamespace(full_code="sh600000", name="浦发银行", last_price=close,
+                           pre_close=10.0, volume_hand=100.0, amount=1000.0, raw=raw)
 
 
 def test_get_realtime_keeps_one_record_per_symbol():
     """全市场分类列表偶发同一标的多行 → 快照按 symbol 去重 (保留最后一条)。"""
-    provider = EasyTdxProvider()
+    provider = ElTdxProvider()
     provider._client = _StubClient([_snapshot_row(10.0), _snapshot_row(10.5)])
 
     records = provider.get_realtime()

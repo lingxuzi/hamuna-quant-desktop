@@ -45,6 +45,8 @@
 | `GET /v1/financial` | `table`, `symbols`, `limit`, `offset` | 财务表 |
 | `GET /v1/depth5` | `symbols` | 反向代理到 Python 实时端点 |
 | `GET /v1/realtime` | — | 全市场快照反向代理 |
+| `GET /v1/index_realtime` | `symbols` | 指数快照反向代理（全市场快照不含指数） |
+| `POST /v1/admin/reload` | — | 立即重建内存快照 |
 
 ### 分页契约
 
@@ -68,11 +70,20 @@ Python 侧是未填充的 NULL 列，不输出 —— 免得客户端把「中�
 
 ## 部署
 
+一键（构建 + 起容器 + 探活；`DATA_DIR` 默认 `../data`）：
+
 ```bash
-# 构建
+./deploy.sh deploy     # 首跑自动生成 .env.center (含随机令牌)
+./deploy.sh status     # 容器状态
+./deploy.sh logs       # 跟随日志
+./deploy.sh down       # 停容器
+```
+
+手动等价：
+
+```bash
 docker build -t hquant-center:0.1.0 .
 
-# 运行（data/ 只读挂载，令牌必填）
 docker run -d --name hquant-center \
   -p 3020:3020 \
   -v /srv/hquant/data:/data:ro \
@@ -83,6 +94,11 @@ docker run -d --name hquant-center \
 
 curl localhost:3020/healthz
 ```
+
+`docker-compose.yml` 里 `CENTER_REALTIME_URL` 默认指向
+`http://host.docker.internal:3018`——即宿主机上跑着的 H-Quant 后端（它才是
+ingest，暴露 `/api/internal/*`）。容器内写 `127.0.0.1:3019` 会指向容器自己，
+realtime / index_realtime / depth5 三个端点会恒返回空。
 
 ### 配置
 

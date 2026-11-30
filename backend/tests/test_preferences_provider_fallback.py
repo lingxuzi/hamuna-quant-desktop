@@ -38,24 +38,24 @@ def _read(path: Path) -> dict:
 
 def test_retired_provider_is_written_back_to_default(store, monkeypatch):
     _write(store, {"minute_data_provider": "tickflow"})
-    monkeypatch.setattr(preferences, "_allowed_data_providers", lambda: {"easytdx", "fuyao"})
-    monkeypatch.setattr(preferences, "_known_data_providers", lambda: {"easytdx", "fuyao"})
-    monkeypatch.setattr(preferences, "_default_provider", lambda: "easytdx")
+    monkeypatch.setattr(preferences, "_allowed_data_providers", lambda: {"eltdx", "fuyao"})
+    monkeypatch.setattr(preferences, "_known_data_providers", lambda: {"eltdx", "fuyao"})
+    monkeypatch.setattr(preferences, "_default_provider", lambda: "eltdx")
 
-    assert preferences.get_minute_data_provider() == "easytdx"
-    assert _read(store)["minute_data_provider"] == "easytdx"
+    assert preferences.get_minute_data_provider() == "eltdx"
+    assert _read(store)["minute_data_provider"] == "eltdx"
 
 
 def test_retired_provider_warns_only_once(store, monkeypatch, caplog):
     _write(store, {"minute_data_provider": "tickflow"})
-    monkeypatch.setattr(preferences, "_allowed_data_providers", lambda: {"easytdx"})
-    monkeypatch.setattr(preferences, "_known_data_providers", lambda: {"easytdx"})
-    monkeypatch.setattr(preferences, "_default_provider", lambda: "easytdx")
+    monkeypatch.setattr(preferences, "_allowed_data_providers", lambda: {"eltdx"})
+    monkeypatch.setattr(preferences, "_known_data_providers", lambda: {"eltdx"})
+    monkeypatch.setattr(preferences, "_default_provider", lambda: "eltdx")
 
     with caplog.at_level(logging.WARNING, logger="app.services.preferences"):
-        assert preferences.get_minute_data_provider() == "easytdx"
-        assert preferences.get_minute_data_provider() == "easytdx"
-        assert preferences.get_minute_data_provider() == "easytdx"
+        assert preferences.get_minute_data_provider() == "eltdx"
+        assert preferences.get_minute_data_provider() == "eltdx"
+        assert preferences.get_minute_data_provider() == "eltdx"
     warns = [r for r in caplog.records if "minute_data_provider" in r.getMessage()]
     assert len(warns) == 1
 
@@ -63,11 +63,11 @@ def test_retired_provider_warns_only_once(store, monkeypatch, caplog):
 def test_unavailable_but_known_provider_keeps_preference(store, monkeypatch):
     """插件依赖没装 → 回退可用源, 但不覆盖用户的显式选择。"""
     _write(store, {"minute_data_provider": "fuyao"})
-    monkeypatch.setattr(preferences, "_allowed_data_providers", lambda: {"easytdx"})
-    monkeypatch.setattr(preferences, "_known_data_providers", lambda: {"easytdx", "fuyao"})
-    monkeypatch.setattr(preferences, "_default_provider", lambda: "easytdx")
+    monkeypatch.setattr(preferences, "_allowed_data_providers", lambda: {"eltdx"})
+    monkeypatch.setattr(preferences, "_known_data_providers", lambda: {"eltdx", "fuyao"})
+    monkeypatch.setattr(preferences, "_default_provider", lambda: "eltdx")
 
-    assert preferences.get_minute_data_provider() == "easytdx"
+    assert preferences.get_minute_data_provider() == "eltdx"
     assert _read(store)["minute_data_provider"] == "fuyao"
 
 
@@ -85,9 +85,9 @@ def test_no_available_source_does_not_warn(store, monkeypatch, caplog):
 
 def test_valid_provider_passes_through(store, monkeypatch):
     _write(store, {"minute_data_provider": "fuyao"})
-    monkeypatch.setattr(preferences, "_allowed_data_providers", lambda: {"easytdx", "fuyao"})
-    monkeypatch.setattr(preferences, "_known_data_providers", lambda: {"easytdx", "fuyao"})
-    monkeypatch.setattr(preferences, "_default_provider", lambda: "easytdx")
+    monkeypatch.setattr(preferences, "_allowed_data_providers", lambda: {"eltdx", "fuyao"})
+    monkeypatch.setattr(preferences, "_known_data_providers", lambda: {"eltdx", "fuyao"})
+    monkeypatch.setattr(preferences, "_default_provider", lambda: "eltdx")
 
     assert preferences.get_minute_data_provider() == "fuyao"
     assert _read(store)["minute_data_provider"] == "fuyao"

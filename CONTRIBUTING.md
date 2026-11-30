@@ -127,7 +127,7 @@ Data sources are already pluginized. Any general feature must access data throug
 - Supported datasets include but are not limited to `daily`, `adj_factor`, `minute`, `full_minute` (intraday full-market minute persistence), `realtime`, `depth5`, and `financial`. New datasets must first define a clear input/output contract.
 - Providers are responsible for converting vendor fields, units, dates, and symbol formats into the internal standard format.
 - Upper-layer services depend on standard fields and capability declarations, not on vendor response structures.
-- The built-in source is `easytdx` (registered in `backend/app/data_providers/registry.py`); its provider class is imported from the registry, never by importing the plugin module directly. `fuyao` is a plugin source and may supplement any capability it declares, but must not affect other providers.
+- The built-in source is `eltdx` (registered in `backend/app/data_providers/registry.py`); its provider class is imported from the registry, never by importing the plugin module directly. `fuyao` is a plugin source and may supplement any capability it declares, but must not affect other providers.
 - When a provider lacks a capability, the system must clearly indicate it, skip the feature, or fail closed. Silently switching to wrong data or wrong semantics is forbidden.
 - Plugin load failures, missing fields, and empty data must have isolation tests. They must not cause application startup failure or make other data sources unavailable.
 - New data source adapters must update the corresponding contract in `docs/custom-data-source.md` or `docs/plugin-development.md`.
@@ -561,7 +561,7 @@ The measure of following this guide is not how much documentation is written, bu
 - 支持的数据集包括但不限于 `daily`、`adj_factor`、`minute`、`full_minute`（盘中全市场分钟落盘）、`realtime`、`depth5`、`financial`；新增数据集应先定义清晰的输入输出契约。
 - provider 负责把供应商字段、单位、日期和代码格式转换为内部标准格式。
 - 上层服务依赖标准字段和能力声明，不依赖供应商响应结构。
-- 内置源是 `easytdx`（注册于 `backend/app/data_providers/registry.py`）；provider 类一律从注册表取，不得直接 import 插件模块。`fuyao` 是插件源，可补充它声明的任意能力，但不得影响其他 provider。
+- 内置源是 `eltdx`（注册于 `backend/app/data_providers/registry.py`）；provider 类一律从注册表取，不得直接 import 插件模块。`fuyao` 是插件源，可补充它声明的任意能力，但不得影响其他 provider。
 - provider 缺少某项能力时，应明确提示、跳过该功能或 fail-closed；禁止静默换用错误数据或错误口径。
 - 插件加载失败、字段缺失和空数据必须有隔离测试，不能导致应用启动失败或其他数据源不可用。
 - 新增数据源适配应同步更新 `docs/custom-data-source.md` 或 `docs/plugin-development.md` 中对应契约。

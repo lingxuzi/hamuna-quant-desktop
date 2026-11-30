@@ -1,7 +1,7 @@
 import type { CapabilityRoute, ProviderField } from '@/lib/api'
 
 /** 内置数据源: id 是内部路由键, 展示名对外只叫「内部数据源」(不暴露实现库名)。 */
-export const BUILTIN_PROVIDER = 'easytdx'
+export const BUILTIN_PROVIDER = 'eltdx'
 export const BUILTIN_PROVIDER_LABEL = '内部数据源'
 
 /** 全部可路由偏好字段的默认生效源。

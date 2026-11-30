@@ -347,7 +347,7 @@ def is_custom_provider(name: str) -> bool:
 def provider_has_dataset(name: str, dataset: str) -> bool:
     """判断某个 custom 源是否配置了指定数据集。
 
-    用于主流程分流: 生效源没提供某数据集时, 该数据集回退默认源 (内置 easytdx)。
+    用于主流程分流: 生效源没提供某数据集时, 该数据集回退默认源 (内置 eltdx)。
     """
     provider = _PROVIDERS.get((name or "").lower())
     if provider is None:
@@ -358,7 +358,7 @@ def provider_has_dataset(name: str, dataset: str) -> bool:
 def resolve_provider(name: str, dataset: str) -> tuple[object | None, str]:
     """生效源 → (provider 实例, 源名); 生效源不提供该数据集时回退默认源。
 
-    回退链只有一跳: 该数据集的默认源 (内置 easytdx)。默认源也拿不到 →
+    回退链只有一跳: 该数据集的默认源 (内置 eltdx)。默认源也拿不到 →
     (None, 生效源名), 调用方按「能力不可用」处理, 不静默换源。
     """
     from app.data_providers.capabilities import default_provider_for

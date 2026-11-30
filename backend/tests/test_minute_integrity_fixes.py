@@ -78,15 +78,17 @@ def test_service_write_holds_repo_write_lock(tmp_path, monkeypatch):
 
     seen: dict[str, object] = {}
 
-    def spy_write(frame, minute_dir):
-        seen["locked"] = lock.locked()
+    def spy_write(frame, minute_dir, *, write_lock=None):
+        # 锁已下沉到 _write_minute_partition 内部 (锁外读合并, 锁内只替换),
+        # 服务层职责是把它传下去 —— 这里断言传递, 不在此处持锁。
+        seen["lock"] = write_lock
         return frame.height
 
     monkeypatch.setattr(kline_sync, "_write_minute_partition", spy_write)
 
     svc._run_round()
 
-    assert seen.get("locked") is True, "落盘时必须持有仓库写锁"
+    assert seen.get("lock") is lock, "落盘必须带上仓库写锁 (由写函数内部窄持锁)"
 
 
 def test_service_records_minute_basis_state(tmp_path, monkeypatch):
@@ -99,7 +101,7 @@ def test_service_records_minute_basis_state(tmp_path, monkeypatch):
     monkeypatch.setattr(
         kline_sync, "fetch_intraday_custom_latest", lambda provider, name: (_round_df(), 1)
     )
-    monkeypatch.setattr(kline_sync, "_write_minute_partition", lambda f, d: f.height)
+    monkeypatch.setattr(kline_sync, "_write_minute_partition", lambda f, d, **kw: f.height)
 
     warnings: list[str] = []
     from app.services import minute_refresh as mr

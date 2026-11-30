@@ -10,7 +10,7 @@
 A股动量/市场宽度/短线情绪直接读 market_overview_builder 的既有结果。
 
 取数优先级 (实测 2026-11-24):
-1. easytdx 扩展行情 0.15s —— 美股 3 大指数 / 纳指100 / 费半 / 中概金龙 / 期指 / 美债 / 龙头股
+1. 内置源(eltdx)扩展行情 0.15s —— 美股 3 大指数 / 纳指100 / 费半 / 中概金龙 / 期指 / 美债 / 龙头股
 2. 腾讯 https://qt.gtimg.cn/q=usINX,usIXIC,usDJI,hkHSI,usVGK  GBK  —— 兜底 + 恒生/欧洲
    [3]=现价 [4]=昨收 [30]=报价时间 [32]=涨跌%
 3. 新浪 https://hq.sinajs.cn/list=...  GBK, **必须带 Referer 否则 403** —— 跨资产兜底
@@ -19,8 +19,8 @@ A股动量/市场宽度/短线情绪直接读 market_overview_builder 的既有�
 4. FRED https://fred.stlouisfed.org/graph/fredgraph.csv?id=X&cosd=YYYY-MM-DD
    对 HTTP/2 偶发 INTERNAL_ERROR, 必须走 httpx 默认协议; curl --http1.1 会挂住。
 
-VIX 只有 FRED 有 (easytdx 的 INTL_INDEX / MACRO_INDICATOR 都没有), 日经 225 指数
-同理走 FRED —— easytdx 的 NK0Y 是**期指**不是指数, 不混用。
+VIX 只有 FRED 有 (eltdx 的 INTL_INDEX / MACRO_INDICATOR 都没有), 日经 225 指数
+同理走 FRED —— eltdx 的 NK0Y 是**期指**不是指数, 不混用。
 """
 from __future__ import annotations
 
@@ -46,8 +46,8 @@ _TTL_S = 180.0
 # 标的定义
 # ---------------------------------------------------------------------------
 
-# 腾讯: 只留 easytdx 给不了的两个, 其余作为 easytdx 挂掉时的兜底。
-# 每个源都写全 5 个, easytdx 成功时优先用自己的行, 失败的才回落到腾讯。
+# 腾讯: 只留内置源给不了的两个, 其余作为 内置源挂掉时的兜底。
+# 每个源都写全 5 个, 内置源成功时优先用自己的行, 失败的才回落到腾讯。
 TENCENT_MARKETS: tuple[tuple[str, str, str, str], ...] = (
     # (腾讯代码, 展示名, 地区, kind)
     ("usINX", "标普 500", "美国", "index"),
@@ -57,7 +57,7 @@ TENCENT_MARKETS: tuple[tuple[str, str, str, str], ...] = (
     ("usVGK", "欧洲股票 ETF", "欧洲（美股代理）", "ETF proxy"),
 )
 
-# easytdx 代码 → 本模块统一 key。沿用腾讯的 key 命名, 下游 _WATCH_KEYS /
+# 内置源代码 → 本模块统一 key。沿用腾讯的 key 命名, 下游 _WATCH_KEYS /
 # compute_risk / 测试都不必改; 新增的 NDX/SOX/HXC 只做展示, 不参与打分。
 EASYTDX_INDEX_KEYS: dict[str, str] = {
     "A_SPX": "usINX", "A_IXIC": "usIXIC", "A_DJI": "usDJI",
@@ -222,7 +222,7 @@ def _fetch_fred(client: httpx.Client, series: str) -> float | None:
 
 
 def _overnight_markets(over: dict) -> list[dict]:
-    """easytdx 结果 → markets 行。key 沿用腾讯命名, 状态标 easytdx。"""
+    """内置源结果 → markets 行。key 沿用腾讯命名, 状态标 eltdx。"""
     out: list[dict] = []
     for row in over.get("indices") or []:
         key = EASYTDX_INDEX_KEYS.get(row["code"])
@@ -246,15 +246,15 @@ def _overnight_markets(over: dict) -> list[dict]:
 
 
 def fetch_all() -> dict:
-    """easytdx 打头 (0.15s), 腾讯/新浪/FRED 兜底补齐。任一源失败 → 该组为空记 missing, 不抛。"""
+    """内置源打头 (0.15s), 腾讯/新浪/FRED 兜底补齐。任一源失败 → 该组为空记 missing, 不抛。"""
     cross: list[dict] = []
     macro: dict[str, float | None] = {"vix": None, "us10y": None}
     health = {
-        "easytdx": "missing", "tencent": "missing", "sina": "missing",
+        "eltdx": "missing", "tencent": "missing", "sina": "missing",
         "fred": "missing", "nikkei": "missing",
     }
 
-    # easytdx 是同步阻塞调用 (内部 RLock 串行), 但只有 0.15s, 直接在主线程取,
+    # eltdx 是同步阻塞调用 (内部 RLock 串行), 但只有 0.15s, 直接在主线程取,
     # 同时把腾讯/新浪/FRED 丢进线程池 —— 两者重叠, 总耗时 ≈ FRED 的 3s。
     with (
         httpx.Client(timeout=_TIMEOUT, follow_redirects=True) as client,
@@ -282,10 +282,10 @@ def fetch_all() -> dict:
                 logger.debug("盘前数据源 %s 拉取失败: %s", name, e)
                 results[name] = None
 
-    # 美股指数: easytdx 行优先, 缺的 key 用腾讯补
+    # 美股指数: 内置源行优先, 缺的 key 用腾讯补
     markets = _overnight_markets(over) if over else []
     if over:
-        health["easytdx"] = "fresh" if len(over.get("indices") or []) == len(us_overnight.US_INDICES) else "partial"
+        health["eltdx"] = "fresh" if len(over.get("indices") or []) == len(us_overnight.US_INDICES) else "partial"
     have = {m["key"] for m in markets}
     tencent_rows = results.get("tencent") or []
     missing = [m for m in tencent_rows if m["key"] not in have]
@@ -298,7 +298,7 @@ def fetch_all() -> dict:
         health["sina"] = "fresh" if len(cross) == len(SINA_ASSETS) else "partial"
 
     vix, us10y, n225 = results.get("vix"), results.get("us10y"), results.get("nikkei")
-    # 美债 10Y: easytdx 有就用它 (比 FRED 的日频快得多)
+    # 美债 10Y: 内置源有就用它 (比 FRED 的日频快得多)
     ez10y = (over or {}).get("us10y")
     macro["vix"], macro["us10y"], macro["nikkei225"] = vix, ez10y if ez10y is not None else us10y, n225
     if vix is not None and macro["us10y"] is not None:
@@ -469,7 +469,7 @@ def compute_risk(overview: dict, snap: dict, news: list[dict]) -> dict:
         "涨停扩散加分, 炸板率过高扣分")
 
     # 4. 外围股市 — 只算跨市场的 6 个 (美股三大/恒生/欧洲/日经)。
-    # easytdx 多给的 NDX/SOX/HXC 与 IXIC 高度重叠, 计进去等于给美股加权两次。
+    # eltdx 多给的 NDX/SOX/HXC 与 IXIC 高度重叠, 计进去等于给美股加权两次。
     eq = [m["pct"] for m in snap.get("markets") or []
           if m.get("pct") is not None and m.get("key") in _SCORED_MARKET_KEYS]
     global_sc = _clamp((sum(eq) / len(eq)) * 7, -20, 20) if eq else 0.0

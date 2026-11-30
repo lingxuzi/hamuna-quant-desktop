@@ -1,0 +1,120 @@
+"""任务表 —— 常驻进程 ``main.py`` 用它算「下一个该跑什么」。
+
+★ 为什么不用 APScheduler: 依赖 list 里少一个包, 而这里只需要「每个任务有
+一个下次执行时刻」这一件事。cron 型任务用 ``CronTrigger`` 的语义手写 5 行;
+interval 型任务在窗口内每秒轮询、窗口外等下一个窗口。
+
+★ 时间全部北京时间 (``clock.cn_now``)。服务器在 UTC 时区跑的, 直接取
+``datetime.now()`` 会让所有任务偏移 8 小时。
+
+  | 任务 | 时刻 | 类型 |
+  | --- | --- | --- |
+  | instruments | 工作日 09:10 | cron |
+  | daily_pipeline | 工作日 15:35 | cron |
+  | depth_finalize | 工作日 16:30 | cron |
+  | minute_intraday | 09:25–15:05 每 60s | interval |
+  | premarket | 每 60s (全天) | interval |
+  | us_overnight | 每 30s (全天) | interval |
+  | trading_calendar | 09:20–15:10 每 60s; 其余每 10min | interval |
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, time as dtime, timedelta
+
+from ingest.clock import CN_TZ, cn_now, is_weekend
+
+WEEKDAY_ONLY = "mon-fri"
+
+
+@dataclass
+class Task:
+    name: str
+    kind: str                 # "cron" | "interval"
+    at: dtime | None = None   # cron 型: 每日时刻
+    every_s: int = 0          # interval 型: 间隔
+    window: tuple[dtime, dtime] | None = None  # interval 型: 只在窗口内跑
+    weekday_only: bool = True
+
+
+TASKS: tuple[Task, ...] = (
+    Task("instruments", "cron", at=dtime(9, 10)),
+    Task("daily_pipeline", "cron", at=dtime(15, 35)),
+    Task("depth_finalize", "cron", at=dtime(16, 30)),
+    Task("minute_intraday", "interval", every_s=60,
+         window=(dtime(9, 25), dtime(15, 5))),
+    Task("trading_calendar", "interval", every_s=60,
+         window=(dtime(9, 20), dtime(15, 10))),
+    # 这两个不受交易日约束: 美股夜盘/外围数据在周末也会变
+    Task("premarket", "interval", every_s=60, weekday_only=False),
+    Task("us_overnight", "interval", every_s=30, weekday_only=False),
+)
+
+
+def next_fire(task: Task, now: datetime) -> datetime:
+    """任务下一次应该在什么时刻跑 (北京时区)。"""
+    if task.kind == "cron":
+        assert task.at is not None
+        t = datetime.combine(now.date(), task.at, tzinfo=CN_TZ)
+        if t <= now:
+            t += timedelta(days=1)
+        if task.weekday_only:
+            while is_weekend(t.date()):
+                t += timedelta(days=1)
+        return t
+
+    # interval: 从 now 起算下一个整点间隔 (对齐到整秒)
+    step = timedelta(seconds=task.every_s)
+    nxt = now + step
+    if task.weekday_only and is_weekend(nxt.date()):
+        # 周末不跑: 推到下一个工作日窗口起始
+        nxt = _next_weekday_window(nxt, task.window)
+    elif task.window is not None:
+        start, end = task.window
+        if nxt.time() > end or nxt.time() < start:
+            nxt = _next_weekday_window(nxt, task.window)
+    return nxt
+
+
+def _next_weekday_window(now: datetime, window: tuple[dtime, dtime] | None) -> datetime:
+    """跳到下一个工作日 (跨越周末时) 的窗口起点; 无窗口则跳到当日 00:00 次日。"""
+    d = now.date()
+    t = now.time()
+    if window is None:
+        if not is_weekend(d):
+            return now
+        d += timedelta(days=1)
+        while is_weekend(d):
+            d += timedelta(days=1)
+        return datetime.combine(d, dtime(0, 0), tzinfo=CN_TZ)
+    start, end = window
+    if not is_weekend(d) and t < start:
+        return datetime.combine(d, start, tzinfo=CN_TZ)
+    d += timedelta(days=1)
+    while is_weekend(d):
+        d += timedelta(days=1)
+    return datetime.combine(d, start, tzinfo=CN_TZ)
+
+
+def due_tasks(now: datetime | None = None) -> list[str]:
+    """当前时刻应该跑的任务 (精度到秒, 由 main 的 1s 循环驱动)。"""
+    n = now or cn_now()
+    out: list[str] = []
+    for task in TASKS:
+        if task.kind == "cron":
+            if n.weekday() >= 5 and task.weekday_only:
+                continue
+            if task.at is not None and n.hour == task.at.hour and n.minute == task.at.minute \
+                    and n.second < 30:  # 1s 循环里 30s 内只触发一次
+                out.append(task.name)
+        else:
+            if task.weekday_only and is_weekend(n.date()):
+                continue
+            if task.window is not None:
+                start, end = task.window
+                if not (start <= n.time() <= end):
+                    continue
+            if n.second % max(task.every_s, 1) == 0:
+                out.append(task.name)
+    return out

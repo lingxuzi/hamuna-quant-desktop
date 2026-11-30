@@ -1,9 +1,9 @@
 """内置数据源注册表 —— 内置 provider 类的唯一真相源。
 
-内置源 = 随应用分发、无需用户额外配置的行情源。当前唯一内置源是 easytdx
-(通达信 MAC 协议直连, 实现见 app/plugins/easytdx)。
+内置源 = 随应用分发、无需用户额外配置的行情源。当前内置源是 eltdx
+(通达信 7709 协议直连, 实现见 app/plugins/eltdx)。
 
-easytdx 同时保留 app/plugins/easytdx/plugin.yaml: 那份清单承载「安装依赖」
+eltdx 同时保留 app/plugins/eltdx/plugin.yaml: 那份清单承载「安装依赖」
 按钮所需的 runtime/requirements 与能力声明 (datasets/usage_notes), 但 provider
 类由本注册表提供 —— 加载器不再从插件清单里动态 import 它, 避免同一个类出现
 两个真相源。
@@ -14,10 +14,10 @@ easytdx 同时保留 app/plugins/easytdx/plugin.yaml: 那份清单承载「安�
 from __future__ import annotations
 
 from app.plugins.center.provider import CenterProvider
-from app.plugins.easytdx.provider import EasyTdxProvider
+from app.plugins.eltdx.provider import ElTdxProvider
 
 _PROVIDERS = {
-    "easytdx": EasyTdxProvider,
+    "eltdx": ElTdxProvider,
     "center": CenterProvider,
 }
 

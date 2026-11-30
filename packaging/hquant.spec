@@ -70,22 +70,23 @@ hiddenimports += collect_submodules("polars")
 # 注: 其他内置插件如需进桌面包, 仿照 fuyao 双声明添加。
 datas += [
     (str(ROOT / "backend" / "app" / "plugins" / "fuyao" / "plugin.yaml"), "app/plugins/fuyao"),
-    (str(ROOT / "backend" / "app" / "plugins" / "easytdx" / "plugin.yaml"), "app/plugins/easytdx"),
+    (str(ROOT / "backend" / "app" / "plugins" / "eltdx" / "plugin.yaml"), "app/plugins/eltdx"),
 ]
 hiddenimports += [
     "app.plugins.fuyao.provider",
     "app.plugins.fuyao.client",
-    "app.plugins.easytdx.provider",
+    "app.plugins.eltdx.provider",
 ]
 
-# ── 内置数据源的运行库 (easy_tdx) ─────────────────────────────────
-# app/plugins/easytdx/client.py 用 __import__("easy_tdx.mac.client") 动态加载,
-# 静态分析看不见 —— 不显式收集, 冻结包里就没有它, 桌面端内置数据源直接不可用,
-# 而冻结包内根本装不了依赖 (用户只会看到一个点了必失败的「安装依赖」按钮)。
-# easy-tdx-plus 是后端主依赖 (backend/pyproject.toml), 构建环境必然有。
+# ── 内置数据源的运行库 (eltdx) ───────────────────────────────────
+# app/plugins/eltdx/client.py / app/services/us_overnight.py 用 __import__("eltdx")
+# 与函数内 import 动态加载, 静态分析看不见 —— 不显式收集, 冻结包里就没有它,
+# 桌面端内置数据源直接不可用, 而冻结包内根本装不了依赖 (用户只会看到一个点了
+# 必失败的「安装依赖」按钮)。eltdx 是后端主依赖 (backend/pyproject.toml)。
 # include_py_files=False: 源码已进 PYZ, 不必再当数据文件重复塞一份。
-if find_spec("easy_tdx") is not None:
-    d, b, h = collect_all("easy_tdx", include_py_files=False)
+# binaries 必须收: eltdx 的 Rust 核心是 _native.*.so, collect_all 会一并带上。
+if find_spec("eltdx") is not None:
+    d, b, h = collect_all("eltdx", include_py_files=False)
     datas += d
     binaries += b
     hiddenimports += h
@@ -200,10 +201,10 @@ pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
 
 # 构建期硬断言: 内置数据源的运行库必须在 PYZ 里 (a.pure 条目 = (模块名, 源路径, 类型码))。
 # 收集声明被误删时在这里就炸, 而不是等用户装好客户端才发现内置源不可用。
-if not any(n == "easy_tdx" or n.startswith("easy_tdx.") for n in (e[0] for e in a.pure)):
+if not any(n == "eltdx" or n.startswith("eltdx.") for n in (e[0] for e in a.pure)):
     raise SystemExit(
-        "easy_tdx 未打进 PYZ —— 桌面端内置数据源将不可用。"
-        "检查 packaging/hquant.spec 的收集声明, 以及构建环境的 easy-tdx-plus 依赖。"
+        "eltdx 未打进 PYZ —— 桌面端内置数据源将不可用。"
+        "检查 packaging/hquant.spec 的收集声明, 以及构建环境的 eltdx 依赖。"
     )
 
 exe = EXE(

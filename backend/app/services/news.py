@@ -373,7 +373,8 @@ class NewsPoller:
         for item in items:
             hits = [s for s in (item.get("symbols") or []) if s.upper() in targets]
             fresh = [s for s in hits
-                     if now - self._cooldown.get(s.upper(), 0.0) > _NOTIFY_COOLDOWN_S]
+                     if (last := self._cooldown.get(s.upper())) is None
+                     or now - last > _NOTIFY_COOLDOWN_S]
             if not fresh:
                 continue
             for s in fresh:

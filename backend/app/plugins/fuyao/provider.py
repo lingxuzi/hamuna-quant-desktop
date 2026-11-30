@@ -758,7 +758,7 @@ class FuyaoProvider:
             if not closes:
                 logger.warning("扶摇除权因子: %s 原始日K为空, 跳过其 %d 个事件", sym, evs.height)
                 continue
-            # 公式与涨跌停自检走共享模块(与 easytdx 同一份涉钱计算)
+            # 公式与涨跌停自检走共享模块(与内置源同一份涉钱计算)
             out_rows.extend(
                 factor_rows(
                     sym,

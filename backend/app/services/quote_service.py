@@ -967,7 +967,7 @@ class QuoteService:
 
         # ---- 非交易日不落盘 ----
         # 实时快照协议只给 HHMMSS 无日期, provider 按「今日北京日期 + 该时刻」
-        # 拼 quote_ts (见 easytdx 的 _snapshot_ms)。周末/节假日服务端
+        # 拼 quote_ts (见内置源的 _snapshot_ms)。周末/节假日服务端
         # 返回的仍是上一交易日收盘时刻, 日期被填成今天 → _build_daily 的当日
         # 归属过滤放行, 把周五 K 线原样复制成周日分区 (实测 2026-11-08 周日
         # 全市场 5572 只 + 指数 9 只, 指数页读最新两根 → 涨跌幅恒为 0)。
@@ -2111,7 +2111,7 @@ class QuoteService:
                 hist_df = hist_df.filter(pl.col("date") >= window_start)
                 daily_ohlcv = daily_df.select([c for c in ohlcv_cols if c in daily_df.columns])
                 # 实时快照的换手率/前收盘等补充字段必须一起算: 全量路径的输入只取
-                # OHLCV 时, 换手率只能靠维表股本反算 —— 股本缺失的部署 (easytdx/
+                # OHLCV 时, 换手率只能靠维表股本反算 —— 股本缺失的部署 (内置源/
                 # fuyao 都不提供) 会让 turnover_rate 整列 null, 依赖换手率与市值的
                 # 策略直接筛不出任何标的。
                 if quote_extra is not None and not quote_extra.is_empty():

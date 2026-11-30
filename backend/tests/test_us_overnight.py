@@ -1,13 +1,20 @@
 """美股夜盘取数层单测。
 
-不联网, 用假 client 回放 easytdx 的返回形状。这里钉的是「代码 → key」的映射
-和失败回退口径 —— 上游 easytdx 换版本时这两处最容易悄悄坏掉。
+不联网, 用假 client 回放 eltdx.ex 的返回形状。这里钉的是「代码 → key」的
+映射和失败回退口径 —— 上游 eltdx.ex 换版本时这两处最容易悄悄坏掉。
 """
 from __future__ import annotations
 
-import pandas as pd
+from dataclasses import dataclass, field
 
 from app.services import premarket, us_overnight
+
+
+@dataclass
+class _QuoteField:
+    """回放 eltdx.ex.MacQuoteField: 报价在 .code + .fields 字典里。"""
+    code: str
+    fields: dict = field(default_factory=dict)
 
 
 class _FakeClient:
@@ -23,9 +30,9 @@ class _FakeClient:
         for mkt, code in stocks:
             row = self.rows.get((int(mkt), code))
             if row is not None:
-                out.append({"market": int(mkt), "code": code, "name": row.get("name", ""),
-                            **{k: v for k, v in row.items() if k != "name"}})
-        return pd.DataFrame(out)
+                payload = {k: v for k, v in row.items() if k != "name"}
+                out.append(_QuoteField(code=code, fields=payload))
+        return out
 
 
 def _quote(close, pre_close, name=""):
@@ -34,7 +41,7 @@ def _quote(close, pre_close, name=""):
 
 
 def test_fetch_overnight_maps_codes_to_display_names(monkeypatch):
-    from easy_tdx.mac.enums import ExMarket
+    from eltdx.ex.enums import ExMarket
 
     rows = {
         (int(ExMarket.INTL_INDEX), "A_SPX"): _quote(5000.0, 4800.0),
@@ -46,7 +53,7 @@ def test_fetch_overnight_maps_codes_to_display_names(monkeypatch):
     monkeypatch.setattr(us_overnight, "_get_client", lambda: _FakeClient(rows))
     out = us_overnight.fetch_overnight()
 
-    assert out is not None and out["source"] == "easytdx"
+    assert out is not None and out["source"] == "eltdx"
     by_code = {r["code"]: r for r in out["indices"]}
     assert by_code["A_SPX"]["name"] == "标普 500"
     assert by_code["A_SPX"]["region"] == "美国"
@@ -60,12 +67,12 @@ def test_fetch_overnight_maps_codes_to_display_names(monkeypatch):
 
 
 def test_zero_close_index_is_dropped_not_scored_as_minus_100(monkeypatch):
-    """easytdx 对未更新的指数回 close=0 但保留 pre_close —— 当价格算会得到 -100%。
+    """eltdx 对未更新的指数回 close=0 但保留 pre_close —— 当价格算会得到 -100%。
 
     实测 2026-11-24: A_IXIC/A_NDX/A_SOX/A_HXC 全是 close=0, 腾讯同期有真实值。
     这些 key 必须缺席, 让腾讯补位; 混进 -100% 会把「外围股市」评分直接打到底。
     """
-    from easy_tdx.mac.enums import ExMarket
+    from eltdx.ex.enums import ExMarket
 
     rows = {
         (int(ExMarket.INTL_INDEX), "A_SPX"): _quote(5000.0, 4800.0),
@@ -96,14 +103,14 @@ def test_fetch_overnight_returns_none_on_failure_and_drops_connection(monkeypatc
 
 
 def test_overnight_rows_merge_ahead_of_tencent_and_reuse_keys(monkeypatch):
-    """easytdx 成功的 key 不再被腾讯覆盖; 腾讯只补 easytdx 给不了的。"""
+    """内置源成功的 key 不再被腾讯覆盖; 腾讯只补内置源给不了的。"""
     over = {
         "indices": [{"code": "A_SPX", "name": "标普 500", "region": "美国",
                      "close": 5000.0, "previous_close": 4800.0, "pct": 4.17}],
         "futures": [{"code": "CNY0", "name": "富时中国 A50 期指",
                      "close": 12700.0, "previous_close": 12800.0, "pct": -0.78}],
         "leaders": [], "treasuries": [], "us10y": 4.92,
-        "as_of": "2026-11-24 08:00", "source": "easytdx",
+        "as_of": "2026-11-24 08:00", "source": "eltdx",
     }
     tencent = [
         {"key": "usINX", "name": "标普 500", "region": "美国", "kind": "index",
@@ -121,10 +128,10 @@ def test_overnight_rows_merge_ahead_of_tencent_and_reuse_keys(monkeypatch):
     assert by_key["future:CNY0"]["pct"] == -0.78
 
 
-def test_us10y_prefers_easytdx_over_fred(monkeypatch):
-    """FRED 是日频且要 3s; easytdx 有实时 10Y 就用它, 没有才回 FRED。"""
+def test_us10y_prefers_internal_over_fred(monkeypatch):
+    """FRED 是日频且要 3s; 内置源有实时 10Y 就用它, 没有才回 FRED。"""
     over = {"indices": [], "futures": [], "leaders": [], "treasuries": [],
-            "us10y": 4.92, "as_of": "2026-11-24 08:00", "source": "easytdx"}
+            "us10y": 4.92, "as_of": "2026-11-24 08:00", "source": "eltdx"}
     monkeypatch.setattr(us_overnight, "fetch_overnight", lambda: over)
     monkeypatch.setattr(premarket, "_get", lambda *a, **k: "")
     monkeypatch.setattr(premarket, "_fetch_fred", lambda _c, s: 4.88 if s == "DGS10" else None)

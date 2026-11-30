@@ -319,6 +319,9 @@ async def test_weekly_loop_waits_for_plan_day_no_catchup_on_off_day(monkeypatch)
         clock["now"] += timedelta(seconds=sec + 1)
 
     monkeypatch.setattr(ext_pull.asyncio, "sleep", fake_sleep)
+    # 6 天跨度若按生产步长 60s 轮询需 8000+ 次 I/O 迭代, 全量高负载下会顶到 10s 超时 (flaky)。
+    # 放大步长只影响推进粒度, 不影响「非计划日不补拉、睡到下周一 09:30」的语义。
+    monkeypatch.setattr(ext_pull, "_DAILY_POLL_SECONDS", 3600)
 
     sched = ext_pull.PullScheduler()
     sched._running = True

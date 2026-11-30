@@ -35,6 +35,20 @@ func (v *Vec[T]) Len() int {
 	return v.rows
 }
 
+// MaxDate 返回最新分区日期（分区升序，取最后一个非空分区）。
+// O(分区数)，不是 O(行数) —— 用来给「不传日期」的请求锚定当日。
+func (v *Vec[T]) MaxDate() int32 {
+	if v == nil {
+		return 0
+	}
+	for i := len(v.parts) - 1; i >= 0; i-- {
+		if len(v.parts[i].rows) > 0 {
+			return v.dateOf(&v.parts[i].rows[0])
+		}
+	}
+	return 0
+}
+
 // Walk 按「symbol 集合 × 日期区间」遍历，fn 返回 false 提前结束。
 // symbols 为空表示全市场；start/end 为 0 表示该端不限。
 //

@@ -4,7 +4,12 @@
 // 改这里 = 改契约，客户端插件 YAML 的 field_map 要同步。
 package store
 
-// 8 个数据集名 — 与客户端 GenericHTTPProvider 的 DATASETS 白名单对应。
+// 数据集名 — 与客户端 provider 契约对应。
+//
+// ★ 资产维度编码在数据集名里（daily_index 而不是 daily+asset 参数）：
+// Snapshot/Vec/Catalog 全是按「数据集字符串」寻址的，把资产拆成第二个维度会让
+// 每一层都多一个参数，而实际收益只是少 7 个常量。客户端侧照旧用
+// `/v1/daily?asset=index` 这种语义化 URL，由 handler 翻译成常量。
 const (
 	DatasetInstruments = "instruments"
 	DatasetDaily       = "daily"
@@ -14,7 +19,53 @@ const (
 	DatasetRealtime    = "realtime"
 	DatasetDepth5      = "depth5"
 	DatasetFinancial   = "financial"
+
+	// 资产维度（指数 / ETF）
+	DatasetDailyIndex      = "daily_index"
+	DatasetDailyETF        = "daily_etf"
+	DatasetAdjFactorETF    = "adj_factor_etf"
+	DatasetMinuteETF       = "minute_etf"
+	DatasetMinuteIndex     = "minute_index"     // 盘中瞬态 .index_minute
+	DatasetIntradayMinute  = "intraday_minute"  // 盘中瞬态 .intraday_minute
+	DatasetInstrumentsIdx  = "instruments_index"
+	DatasetInstrumentsETF  = "instruments_etf"
 )
+
+// MarketDatasets 是需要 asset 参数的历史数据集 → 各资产对应的内部数据集名。
+var MarketDatasets = map[string]map[string]string{
+	"daily":      {"stock": DatasetDaily, "index": DatasetDailyIndex, "etf": DatasetDailyETF},
+	"adj_factor": {"stock": DatasetAdjFactor, "etf": DatasetAdjFactorETF},
+	"minute":     {"stock": DatasetMinute, "index": DatasetMinuteIndex, "etf": DatasetMinuteETF},
+	"full_minute": {"stock": DatasetIntradayMinute, "index": DatasetMinuteIndex},
+	"instruments": {"stock": DatasetInstruments, "index": DatasetInstrumentsIdx, "etf": DatasetInstrumentsETF},
+}
+
+// ResolveDataset 把 (数据集, 资产) 翻译成内部数据集名。资产为空时取 stock。
+// 不支持的资产组合返回 false —— 调用方据此 400，不做静默降级。
+func ResolveDataset(dataset, asset string) (string, bool) {
+	if asset == "" {
+		asset = "stock"
+	}
+	byAsset, ok := MarketDatasets[dataset]
+	if !ok {
+		return "", false
+	}
+	name, ok := byAsset[asset]
+	return name, ok
+}
+
+// AssetsOf 返回某数据集支持的资产列表（用于错误信息）。
+func AssetsOf(dataset string) []string {
+	byAsset, ok := MarketDatasets[dataset]
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(byAsset))
+	for k := range byAsset {
+		out = append(out, k)
+	}
+	return out
+}
 
 // DailyRow 对应 data/kline_daily/date=*/part.parquet。
 // volume 单位是手（not 股），amount 是元。
@@ -64,6 +115,15 @@ type Depth5Row struct {
 	Bid1Vol    int64   `parquet:"bid1_vol" json:"bid1_vol"`
 	Status     string  `parquet:"status" json:"status"`
 	FetchedAt  float64 `parquet:"fetched_at" json:"fetched_at"`
+}
+
+// InstrumentsSlimRow 对应 data/instruments_index / instruments_etf 的 4 列窄表。
+// 与股票维表不同，这里没有 exchange/region/listing_date 等列 —— 源只给 4 列。
+type InstrumentsSlimRow struct {
+	Symbol    string `parquet:"symbol"`
+	Name      string `parquet:"name"`
+	Code      string `parquet:"code"`
+	AssetType string `parquet:"asset_type"`
 }
 
 // InstrumentRow 对应 data/instruments/instruments.parquet。

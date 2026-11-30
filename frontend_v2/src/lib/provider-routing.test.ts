@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { CapabilityRoute, ProviderField } from '@/lib/api'
-import { DEFAULT_ROUTING, buildProviderRouting } from '@/lib/provider-routing'
+import { BUILTIN_PROVIDER, DEFAULT_ROUTING, buildProviderRouting } from '@/lib/provider-routing'
 
 /** 与后端能力注册表同形的路由能力 (id = 数据集名, field = 偏好字段)。 */
 const CAPS: Pick<CapabilityRoute, 'id' | 'field'>[] = [
@@ -45,7 +45,7 @@ describe('buildProviderRouting', () => {
       ['realtime', 'depth5', 'daily', 'minute', 'full_minute'],
       CAPS,
     )
-    expect(routing.adj_factor_provider).toBe('easytdx')
+    expect(routing.adj_factor_provider).toBe(BUILTIN_PROVIDER)
     expect(routing.financial_data_provider).toBe('fuyao')
   })
 
@@ -81,11 +81,11 @@ describe('buildProviderRouting', () => {
     expect(Object.keys(routing).sort()).toEqual([...ALL_FIELDS].sort())
   })
 
-  it('默认路由覆盖全部字段: 行情跟 easytdx, 财务跟 fuyao', () => {
+  it('默认路由覆盖全部字段: 行情跟内置源, 财务跟 fuyao', () => {
     expect(Object.keys(DEFAULT_ROUTING).sort()).toEqual([...ALL_FIELDS].sort())
     expect(DEFAULT_ROUTING.financial_data_provider).toBe('fuyao')
     for (const field of ALL_FIELDS.filter(f => f !== 'financial_data_provider')) {
-      expect(DEFAULT_ROUTING[field], `field ${field}`).toBe('easytdx')
+      expect(DEFAULT_ROUTING[field], `field ${field}`).toBe(BUILTIN_PROVIDER)
     }
   })
 })

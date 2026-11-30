@@ -18,6 +18,21 @@ import (
 // 轮询间隔 — 5s 是「客户端几乎无感」与「服务端开销可忽略」的折中。
 const defaultInterval = 5 * time.Second
 
+// 分区型数据集（date=*）与单文件数据集。集中一处，seed 与 changed 共用，
+// 避免两份清单漂移 —— 曾经加数据集只改了一处，导致新数据永远不触发重建。
+var (
+	partitionDatasets = []string{
+		store.DatasetDaily, store.DatasetDailyIndex, store.DatasetDailyETF,
+		store.DatasetMinute, store.DatasetMinuteETF,
+		store.DatasetMinuteIndex, store.DatasetIntradayMinute,
+		store.DatasetDepth5,
+	}
+	singleDatasets = []string{
+		store.DatasetAdjFactor, store.DatasetAdjFactorETF,
+		store.DatasetInstruments, store.DatasetInstrumentsIdx, store.DatasetInstrumentsETF,
+	}
+)
+
 type Watcher struct {
 	snap     *snapshot.Snapshot
 	cat      *store.Catalog
@@ -63,50 +78,12 @@ func (w *Watcher) Run(ctx context.Context) {
 
 // seed 记录当前全部分区的 mtime，作为下一次比对的基线。
 func (w *Watcher) seed() {
-	m := make(map[string]time.Time)
-	for _, ds := range []string{
-		store.DatasetDaily, store.DatasetMinute, store.DatasetDepth5,
-	} {
-		parts, err := w.cat.Partitions(ds)
-		if err != nil {
-			continue
-		}
-		for _, p := range parts {
-			m[ds+"/"+p.Date] = p.MTime
-		}
-	}
-	for _, ds := range []string{store.DatasetAdjFactor, store.DatasetInstruments} {
-		if p, err := w.cat.SingleFile(ds); err == nil {
-			if info, err := statMTime(p); err == nil {
-				m[ds] = info
-			}
-		}
-	}
-	w.seen = m
+	w.seen = w.scan()
 }
 
 // changed 比对当前分区与基线：新分区、分区消失、mtime 变大都算变化。
 func (w *Watcher) changed() (bool, string) {
-	now := make(map[string]time.Time)
-	for _, ds := range []string{
-		store.DatasetDaily, store.DatasetMinute, store.DatasetDepth5,
-	} {
-		parts, err := w.cat.Partitions(ds)
-		if err != nil {
-			continue
-		}
-		for _, p := range parts {
-			now[ds+"/"+p.Date] = p.MTime
-		}
-	}
-	for _, ds := range []string{store.DatasetAdjFactor, store.DatasetInstruments} {
-		if p, err := w.cat.SingleFile(ds); err == nil {
-			if info, err := statMTime(p); err == nil {
-				now[ds] = info
-			}
-		}
-	}
-
+	now := w.scan()
 	for k, v := range now {
 		old, ok := w.seen[k]
 		if !ok {
@@ -122,6 +99,28 @@ func (w *Watcher) changed() (bool, string) {
 		}
 	}
 	return false, ""
+}
+
+// scan 扫出「数据集/日期（或单文件）→ mtime」的当前全量视图。
+func (w *Watcher) scan() map[string]time.Time {
+	m := make(map[string]time.Time)
+	for _, ds := range partitionDatasets {
+		parts, err := w.cat.Partitions(ds)
+		if err != nil {
+			continue
+		}
+		for _, p := range parts {
+			m[ds+"/"+p.Date] = p.MTime
+		}
+	}
+	for _, ds := range singleDatasets {
+		if p, err := w.cat.SingleFile(ds); err == nil {
+			if info, err := statMTime(p); err == nil {
+				m[ds] = info
+			}
+		}
+	}
+	return m
 }
 
 func statMTime(path string) (time.Time, error) {

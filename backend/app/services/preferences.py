@@ -440,21 +440,19 @@ def _validated_provider(raw: str, pref_key: str, default: str) -> str:
 
 
 def _default_provider() -> str:
-    """默认行情源: easytdx 已加载则 easytdx, 否则空串 (无可用源)。
+    """默认行情源 — 复用 capabilities.primary_provider() 的单一口径。
 
-    与 capabilities._default_provider() 同口径 —— 注册表是能力矩阵展示的
-    唯一真相源, 两处不一致会出现「默认列显示 easytdx 而实际路由空」。
+    切流由配置 ``CENTER_PRIMARY`` 控制, 代码不改: 打开且中心已配置 → center,
+    否则 eltdx。两处（这里与能力矩阵）共用同一函数, 永不漂移。
 
     先判可用性再给默认值, 不走 _validated_provider 的告警路径 —— 否则插件
     没装时每次 getter 调用都刷一条 warning。用户显式选过的源仍走校验。
     """
     try:
-        from app.data_providers import custom as custom_sources
-        if "easytdx" in custom_sources.names():
-            return "easytdx"
+        from app.data_providers.capabilities import primary_provider
+        return primary_provider()
     except Exception:  # noqa: BLE001
-        pass
-    return ""
+        return ""
 
 
 def get_daily_data_provider() -> str:
@@ -477,19 +475,16 @@ def get_minute_data_provider() -> str:
 
 
 def _default_full_minute_provider() -> str:
-    """全量分钟默认源: easytdx 已加载则 easytdx, 否则空串。
+    """全量分钟默认源 — 复用 capabilities.primary_provider()，与行情默认源同步切流。
 
-    与 capabilities._default_full_minute_provider() 同口径。easytdx 逐标的拉
-    当日 1m(全市场一轮约 13 分钟), 仅在盘中刷新开关打开时才跑, 不会因
-    默认值变化自动产生负载。
+    与 capabilities._default_full_minute_provider() 同口径。center 的
+    /v1/full_minute 已实现「瞬态优先、正式分区兜底」。
     """
     try:
-        from app.data_providers import custom as custom_sources
-        if "easytdx" in custom_sources.names():
-            return "easytdx"
+        from app.data_providers.capabilities import primary_provider
+        return primary_provider()
     except Exception:  # noqa: BLE001
-        pass
-    return ""
+        return ""
 
 
 def get_full_minute_data_provider() -> str:

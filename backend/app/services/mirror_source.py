@@ -31,7 +31,7 @@ _live_lock = threading.Lock()
 _live_cache: dict[str, tuple[float, Any]] = {}
 # key -> 正在回源的线程/标记。上游全市场快照实测要 55~60 秒, TTL 只有 3 秒:
 # 没有这个标记时每个请求都会起一次回源, 十几秒内就能把上游连接堆住
-# (当前生效源是 easytdx, 走 easy_tdx 的 MAC 通道)。
+# (当前生效源是内置 eltdx, 走通达信 MAC 通道)。
 _live_inflight: set[str] = set()
 
 def _cached_live(key: str, produce):
