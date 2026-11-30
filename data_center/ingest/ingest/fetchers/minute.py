@@ -28,7 +28,7 @@ from datetime import time as dtime
 
 import polars as pl
 
-from ingest import contract
+from ingest import contract, progress
 from ingest.client import ElTdxClient, ElTdxError
 from ingest.clock import cn_now, cn_today
 from ingest.normalize import minute_rows, symbol_to_eltdx
@@ -80,11 +80,12 @@ def sync_history(client: ElTdxClient, data_dir, symbols: list[str], *, days: int
     buf: list[pl.DataFrame] = []
     with ThreadPoolExecutor(max_workers=_WORKERS) as ex:
         futs = [ex.submit(_fetch_one, client, s, count, None, None) for s in symbols]
-        for fut in futs:
+        for i, fut in enumerate(futs, 1):
             buf.append(fut.result())
             if len(buf) >= 200:
                 total += _persist_history(data_dir, buf, table)
                 buf = []
+            progress.tick(i, len(symbols), f"分钟历史 {asset} {i}/{len(symbols)}")
     if buf:
         total += _persist_history(data_dir, buf, table)
     logger.info("%s 历史回补: %d 行 / %d 只", table, total, len(symbols))

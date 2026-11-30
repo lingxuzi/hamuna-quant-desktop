@@ -20,7 +20,7 @@ import time
 
 import polars as pl
 
-from ingest import fuyao
+from ingest import fuyao, progress
 from ingest.store import atomic_write_parquet
 
 logger = logging.getLogger(__name__)
@@ -242,9 +242,12 @@ def sync_financials(fuyao_client: fuyao.FuyaoClient, data_dir, symbols: list[str
     """全量财务同步一轮 (latest_only)。返回 {table: rows_written}。"""
     out: dict[str, int] = {}
     stats: dict[str, int] = {}
+    progress.plan(len(_STATEMENTS) + 1)
     for stmt in _STATEMENTS:
+        progress.step(f"财务 {stmt} ({len(symbols)} 只)")
         df = _latest_statements(fuyao_client, stmt, symbols)
         stats[stmt] = _merge_write(data_dir, stmt, df)
+    progress.step(f"财务指标 ({len(symbols)} 只)")
     metrics = _latest_metrics(fuyao_client, symbols)
     stats["metrics"] = _merge_write(data_dir, "metrics", metrics)
     # shares 扶摇无接口, 不写 (客户端保留存量)

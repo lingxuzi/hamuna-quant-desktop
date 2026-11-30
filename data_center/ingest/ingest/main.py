@@ -5,8 +5,9 @@
     uv run python -m ingest --data ../data --once daily_pipeline
     uv run python -m ingest --data ../data --selfcheck   # 只验证契约, 不取数
 
-★ 单线程串行: 取数任务是慢活 (全市场日K约 2~3 分钟), 并发跑只会让上游限流。
-1s 循环里按 schedule 判定该跑什么, 同一任务同分钟只触发一次。
+★ 调度循环单线程串行: 取数任务是慢活 (全市场日K约 2~3 分钟), 并发跑只会让上游
+限流。1s 循环里按 schedule 判定该跑什么, 同一任务同分钟只触发一次。
+管理员手动任务走独立通道 (见 ``_CHANNEL``), 与调度循环互不阻塞。
 
 ★ 失败不退出: 单个任务失败记日志 + 记 last_error, 下一轮照跑。常驻进程被一个
 上游超时打死会让中心数据整体断更, 比单日缺数据严重得多。
@@ -26,7 +27,7 @@ from pathlib import Path
 
 import polars as pl
 
-from ingest import contract, fuyao, schedule, store
+from ingest import contract, fuyao, progress, schedule, store
 from ingest.client import ElTdxClient, ElTdxError
 from ingest.clock import cn_now, cn_today, is_weekend
 from ingest.fetchers import adj_factor, daily, depth5, financial, instruments, minute, special
@@ -69,6 +70,7 @@ def universe(data_dir: Path) -> dict[str, list[str]]:
 
 def task_instruments(client: ElTdxClient, data_dir: Path) -> dict:
     """维表同步。股票 / 指数 / ETF 三张表。"""
+    progress.plan(3)
     return {
         "stock": instruments.sync_stock_instruments(client, data_dir),
         "index": instruments.sync_index_instruments(client, data_dir),
@@ -84,13 +86,24 @@ def task_daily_pipeline(client: ElTdxClient, data_dir: Path) -> dict:
       2. **除权因子先拉** —— 客户端 ``indicators.pipeline`` 用这份因子链算前复权,
          因子比日K晚到一天, 客户端那天的复权价就是错的;
       3. 日K —— 股票放最后, 因为它最慢, 前面失败也不阻塞指数/ETF 的可读性。
+
+    进度步数在这里统一 plan: 维表(可能跳过) + 除权 + 日K 每个非空资产各一步,
+    fetcher 只负责报「我走到第几步」。
     """
     out: dict = {}
     u = universe(data_dir)
-    if not u["stock"]:
+    # 步数与实际会走的步对齐 —— 少算进度走不满, 多算走满早于 100%。
+    # plan() 只增不减: task_instruments 自己的 plan(3) 不会把这里算的总数改小。
+    need_inst = not u["stock"]
+    n_assets = sum(1 for a in ("index", "etf", "stock") if u[a])
+    progress.plan(3 * int(need_inst) + 1 + n_assets)
+
+    if need_inst:
+        progress.step("维表")
         out["instruments"] = task_instruments(client, data_dir)
         u = universe(data_dir)
 
+    progress.step("除权因子")
     out["adj_factor"] = adj_factor.sync_adj_factor(
         client, data_dir, {"stock": u["stock"], "etf": u["etf"]})
     out["daily"] = daily.sync_daily(client, data_dir, {
@@ -112,12 +125,19 @@ def task_minute_intraday(client: ElTdxClient, data_dir: Path) -> dict:
 
 
 def task_minute_history(client: ElTdxClient, data_dir: Path) -> dict:
-    """分钟历史回补: 股票 + ETF 各一张正式分区表 (空仓首次补齐用)。"""
+    """分钟历史回补: 股票 + ETF 各一张正式分区表 (空仓首次补齐用)。
+
+    股票/ETF 串行 —— 两者共用同一个 eltdx 连接池 (16 路), 同时跑只会在池上排队,
+    却把内存峰值翻倍 (90 天 × 5000 只的 DataFrame 缓冲)。
+    """
     u = universe(data_dir)
-    return {
-        "stock": minute.sync_history(client, data_dir, u["stock"]),
-        "etf": minute.sync_history(client, data_dir, u["etf"], asset="etf"),
-    }
+    out: dict[str, int] = {}
+    todo = [(a, s) for a, s in (("stock", u["stock"]), ("etf", u["etf"])) if s]
+    progress.plan(len(todo) or 1)
+    for asset, symbols in todo:
+        progress.step(f"分钟历史 {asset} ({len(symbols)} 只)")
+        out[asset] = minute.sync_history(client, data_dir, symbols, asset=asset)
+    return out
 
 
 def task_trading_calendar(client: ElTdxClient, data_dir: Path) -> dict:
@@ -261,7 +281,23 @@ def loop(client: ElTdxClient, data_dir: Path, days: int) -> None:
 
 
 # 后台任务句柄: 管理员在控制台触发的手动任务走这里, 不占调度循环。
-# 同一任务同时只允许一个在跑 (重复点按钮只会排队, 不会叠加上游压力)。
+#
+# ★ 并发按客户端同构: 客户端是「任务内部按标的批次并发 (12 路)」, 任务之间串行。
+#   这里同样 —— 任务内部并发不变, 任务之间按数据源分通道排队:
+#     eltdx 通道容量 1: 日K/分钟/维表/除权四个全市场任务共用同一个 eltdx 连接池,
+#       同时跑只会在池上排队, 却把内存峰值翻倍 (服务器 7.7G + swap 已满);
+#     fuyao 通道容量 2: 扶摇是 HTTP, 财务逐票 0.12s 节流本来就是瓶颈, 并行两路
+#       不会叠加限频;
+#     http  通道容量 3: 盘前/美股夜盘/交易日历都是单次外部 HTTP 小请求。
+_CHANNEL = {
+    "daily_pipeline": "eltdx", "instruments": "eltdx", "minute_history": "eltdx",
+    "depth_finalize": "eltdx",
+    "financial": "fuyao", "dragon_tiger": "fuyao",
+    "auction_benchmark": "fuyao", "board_membership": "fuyao",
+    "premarket": "http", "us_overnight": "http", "trading_calendar": "http",
+}
+_CHANNEL_CAP = {"eltdx": 1, "fuyao": 2, "http": 3}
+
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
 _MANUAL_ALLOWED = frozenset(TASKS) - {"minute_intraday"}
@@ -271,24 +307,63 @@ def _run_job(name: str, client: ElTdxClient, data_dir: Path) -> None:
     t0 = time.monotonic()
     with _jobs_lock:
         job = _jobs[name]
-        job["state"] = "running"
-        job["started_at"] = cn_now().strftime("%Y-%m-%d %H:%M:%S")
+        job.update(state="running", progress=0, step=0, steps=0, stage_pct=0,
+                   stage="", started_at=cn_now().strftime("%Y-%m-%d %H:%M:%S"))
+
+    def emit(step_no: int, steps: int, pct: int, stage_pct: int, msg: str) -> None:
+        with _jobs_lock:
+            job.update(progress=pct, step=step_no, steps=steps,
+                       stage_pct=stage_pct, stage=msg or job["stage"])
+
+    progress.bind(emit)
+    progress.plan(1)  # 不报进度的小任务: 停在 0%, 完成时直接 100%
     try:
         result = TASKS[name](client, data_dir)
         state, message = "succeeded", _job_message(result)
     except Exception as e:  # noqa: BLE001 — 后台任务失败只记状态, 不杀进程
         logger.error("手动任务 %s 失败:\n%s", name, traceback.format_exc())
         state, message = "failed", str(e)[:500]
+    finally:
+        progress.unbind()
     with _jobs_lock:
         job.update(state=state, message=message,
+                   progress=100 if state == "succeeded" else job["progress"],
                    finished_at=cn_now().strftime("%Y-%m-%d %H:%M:%S"),
                    seconds=round(time.monotonic() - t0, 1))
+        _dispatch(job["channel"], client, data_dir)  # 让出通道给排队任务
 
 
 def _job_message(result: object) -> str:
     if isinstance(result, dict):
         return json.dumps(result, ensure_ascii=False)[:500]
     return str(result)[:500]
+
+
+def _channel_free(channel: str) -> bool:
+    # starting 也要算占位: 线程已起但还没拿到锁那一刻不能算空位
+    busy = sum(1 for j in _jobs.values() if j.get("channel") == channel
+               and j.get("state") in ("starting", "running"))
+    return busy < _CHANNEL_CAP.get(channel, 1)
+
+
+def _dispatch(channel: str, client: ElTdxClient, data_dir: Path) -> None:
+    """按排队顺序把该通道的空位填满。调用方必须持 ``_jobs_lock``。
+
+    先来的先跑 (按 requested_at), 保证点一串任务时顺序可预期。
+    """
+    if not _channel_free(channel):
+        return
+    queued = sorted((k for k, j in _jobs.items()
+                     if j.get("channel") == channel and j.get("state") == "queued"),
+                    key=lambda k: _jobs[k]["requested_at"])
+    for task in queued:
+        if not _channel_free(channel):
+            return
+        _jobs[task]["state"] = "starting"  # 占位, 防止重复派发
+        threading.Thread(
+            target=_run_job, args=(task, client, data_dir),
+            name=f"manual-{task}", daemon=True,
+        ).start()
 
 
 def job_status() -> dict:
@@ -305,21 +380,22 @@ def start_job(name: str, client: ElTdxClient, data_dir: Path) -> tuple[bool, str
     """起一个手动任务。返回 (是否受理, 说明)。
 
     写后即返回 —— 日K/分钟全量要几分钟到几十分钟, 不能让 HTTP 请求一直挂着。
+    通道满了就排队 (state=queued), 不拒绝: 用户点了一串任务, 期望是它们依次跑完。
     """
     if name not in _MANUAL_ALLOWED:
         return False, f"不支持手动触发: {name!r}"
     with _jobs_lock:
         job = _jobs.get(name)
-        if job is not None and job["state"] == "running":
+        if job is not None and job["state"] in ("queued", "starting", "running"):
             return False, f"{name} 正在运行中, 请等它结束"
         _jobs[name] = {"state": "queued", "message": "", "seconds": None,
+                       "progress": 0, "step": 0, "steps": 0, "stage_pct": 0,
+                       "stage": "", "channel": _CHANNEL.get(name, "http"),
                        "started_at": None, "finished_at": None,
                        "requested_at": cn_now().strftime("%Y-%m-%d %H:%M:%S")}
-    threading.Thread(
-        target=_run_job, args=(name, client, data_dir),
-        name=f"manual-{name}", daemon=True,
-    ).start()
-    return True, "已受理"
+        _dispatch(_jobs[name]["channel"], client, data_dir)
+        state = _jobs[name]["state"]
+    return True, "已受理" if state != "queued" else "已排队 (同通道有任务在跑)"
 
 
 def unlock_check(data_dir: Path) -> None:

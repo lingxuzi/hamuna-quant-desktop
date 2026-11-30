@@ -44,14 +44,15 @@ def fake_tasks(monkeypatch):
 def test_start_job_runs_in_background_and_records_result(fake_tasks):
     ok, message = ingest_main.start_job("daily_pipeline", None, None)
     assert ok, message
-    assert ingest_main.job_status()["jobs"]["daily_pipeline"]["state"] in ("queued", "running")
+    assert ingest_main.job_status()["jobs"]["daily_pipeline"]["state"] in (
+        "queued", "starting", "running")
 
     assert fake_tasks["started"].wait(5), "后台线程没起来"
     fake_tasks["gate"].set()
 
     for _ in range(100):
         job = ingest_main.job_status()["jobs"]["daily_pipeline"]
-        if job["state"] != "running":
+        if job["state"] in ("succeeded", "failed"):
             break
         time.sleep(0.02)
     assert job["state"] == "succeeded"
@@ -76,7 +77,7 @@ def test_failed_task_is_recorded_not_raised(monkeypatch):
     assert ingest_main.start_job("financial", None, None)[0]
     for _ in range(100):
         job = ingest_main.job_status()["jobs"]["financial"]
-        if job["state"] != "running":
+        if job["state"] in ("succeeded", "failed"):
             break
         time.sleep(0.02)
     assert job["state"] == "failed" and "上游挂了" in job["message"]
@@ -87,6 +88,84 @@ def test_unknown_or_intraday_task_rejected():
     assert not ok and "不支持手动触发" in message
     ok, message = ingest_main.start_job("no_such_task", None, None)
     assert not ok and "不支持手动触发" in message
+
+
+def _drain_jobs(seconds: float = 5) -> None:
+    """等后台线程落地再结束用例。
+
+    不等的话 monkeypatch 先把 TASKS 还原, 线程才去取 TASKS[name] —— 拿到真任务
+    配 data_dir=None, 在别的用例的 setup 里炸成 UnhandledThreadException。
+    """
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not any(j["state"] in ("queued", "starting", "running")
+                   for j in ingest_main.job_status()["jobs"].values()):
+            return
+        time.sleep(0.02)
+
+
+def test_same_channel_queues_instead_of_running_concurrently(monkeypatch):
+    """eltdx 通道容量 1: 第二个全市场任务排队, 不叠加内存峰值。
+
+    两个任务共用同一个 eltdx 连接池, 同时跑只会在池上排队, 内存却翻倍 ——
+    服务器 7.7G + swap 已满, 这是必须守住的约束。
+    """
+    gate = threading.Event()
+    running: list[str] = []
+
+    def slow(tag):
+        def run(client, data_dir):
+            running.append(tag)
+            gate.wait(5)
+            return {"tag": tag}
+        return run
+
+    monkeypatch.setattr(ingest_main, "_jobs", {})
+    monkeypatch.setitem(ingest_main.TASKS, "daily_pipeline", slow("daily"))
+    monkeypatch.setitem(ingest_main.TASKS, "instruments", slow("inst"))
+
+    assert ingest_main.start_job("daily_pipeline", None, None)[0]
+    for _ in range(200):
+        if running:
+            break
+        time.sleep(0.01)
+    assert running == ["daily"]
+
+    ok, message = ingest_main.start_job("instruments", None, None)
+    assert ok and "排队" in message, message
+    time.sleep(0.1)
+    assert running == ["daily"], "同通道的第二个任务不该立刻开跑"
+
+    gate.set()
+    for _ in range(200):
+        if not any(j["state"] in ("queued", "starting", "running")
+                   for j in ingest_main.job_status()["jobs"].values()):
+            break
+        time.sleep(0.02)
+    assert running == ["daily", "inst"], "前一个结束后排队任务要接着跑"
+    _drain_jobs()
+
+
+def test_different_channels_run_in_parallel(monkeypatch):
+    """fuyao 是 HTTP 源, 与 eltdx 任务分开排队。"""
+    gate = threading.Event()
+    started = threading.Event()
+
+    def hold(client, data_dir):
+        started.set()
+        gate.wait(5)
+
+    monkeypatch.setattr(ingest_main, "_jobs", {})
+    monkeypatch.setitem(ingest_main.TASKS, "daily_pipeline", hold)
+    monkeypatch.setitem(ingest_main.TASKS, "trading_calendar", hold)
+
+    assert ingest_main.start_job("daily_pipeline", None, None)[0]
+    ok, _ = ingest_main.start_job("trading_calendar", None, None)
+    assert ok
+    job = ingest_main.job_status()["jobs"]["trading_calendar"]
+    assert job["state"] != "queued", "不同通道不该互相排队"
+    gate.set()
+    _drain_jobs()
 
 
 def test_job_status_lists_allowed_tasks():

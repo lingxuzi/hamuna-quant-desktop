@@ -15,7 +15,7 @@ import logging
 
 import polars as pl
 
-from ingest import contract
+from ingest import contract, progress
 from ingest.client import ElTdxClient
 from ingest.clock import cn_today
 from ingest.normalize import to_float
@@ -39,6 +39,7 @@ def sync_stock_instruments(client: ElTdxClient, data_dir) -> int:
     """
     rows: list[dict] = []
     seen: set[str] = set()
+    progress.step(f"股票维表 ({len(client.all_stocks())} 只待取)")
     for rec in client.rank_snapshot():
         sym = symbol_from_eltdx(getattr(rec, "full_code", "") or "")
         if sym is None or sym in seen:
@@ -71,6 +72,7 @@ def _stock_row(symbol: str, name: str | None) -> dict:
 
 def sync_index_instruments(client: ElTdxClient, data_dir) -> int:
     """指数维表 4 列。代码表无名称 → 名称留 null, 客户端合并时保留旧值。"""
+    progress.step("指数维表")
     rows = [_slim_row(sym, None, "index") for sym in _dedupe(client.index_codes())]
     has = {r["symbol"] for r in rows}
     for sym, name in _CORE_INDEX_NAMES.items():
@@ -80,6 +82,7 @@ def sync_index_instruments(client: ElTdxClient, data_dir) -> int:
 
 
 def sync_etf_instruments(client: ElTdxClient, data_dir) -> int:
+    progress.step("ETF 维表")
     return _write_slim(
         data_dir, "instruments_etf",
         [_slim_row(s, None, "etf") for s in _dedupe(client.etf_codes())],

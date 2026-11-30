@@ -16,7 +16,7 @@ from datetime import date, timedelta
 
 import polars as pl
 
-from ingest import contract
+from ingest import contract, progress
 from ingest.client import ElTdxClient, ElTdxError
 from ingest.clock import cn_today
 from ingest.normalize import daily_frame, daily_rows, symbol_to_eltdx
@@ -62,14 +62,10 @@ def sync_daily(
     count = _bars_for_window(span)
     written: dict[str, int] = {}
 
-    for asset, symbols in universe.items():
-        table = TABLE.get(asset)
-        if table is None or not symbols:
-            continue
-        if asset == "index":
-            # 指数没有停牌语义, filter_halt_days 会把「零成交额」的指数行误删
-            # (部分指数某日确实零成交)。指数走不过滤的路径。
-            pass
+    todo = [(a, s) for a, s in universe.items() if TABLE.get(a) and s]
+    for asset, symbols in todo:
+        table = TABLE[asset]
+        progress.step(f"日K {asset} ({len(symbols)} 只)")
         buf: list[pl.DataFrame] = []
         total = 0
         with ThreadPoolExecutor(max_workers=_WORKERS) as ex:
@@ -82,7 +78,7 @@ def sync_daily(
                 if len(buf) >= _FRAME_SYMBOLS:
                     total += _persist(data_dir, table, buf, start, end_d, asset)
                     buf = []
-                    logger.info("daily %s: %d/%d 只", asset, i, len(symbols))
+                progress.tick(i, len(symbols), f"日K {asset} {i}/{len(symbols)}")
         if buf:
             total += _persist(data_dir, table, buf, start, end_d, asset)
         written[table] = total
