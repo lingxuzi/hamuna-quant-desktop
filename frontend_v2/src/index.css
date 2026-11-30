@@ -1309,6 +1309,9 @@ nav :focus-visible { outline-offset: -2px; }
   .auth-card > p { font-size: 11px; color: var(--ink-3); margin: 0; }
   .auth-form { text-align: left; margin-top: 24px; border-top: 1px solid var(--rule-strong); padding-top: 14px; }
   .auth-form label { display: block; font-size: 10px; color: var(--ink-2); margin-bottom: 5px; }
+  /* center 模式「登录/注册」tab: 两个等宽胶囊并排, 高一致, 选中态高对比 */
+  .auth-tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 18px; }
+  .auth-tabs .ctl-btn { height: 32px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   /* 密码框的显隐钮: 贴在输入框右缘内 */
   .auth-pw { position: relative; }
   .auth-pw input { padding-right: 30px; }

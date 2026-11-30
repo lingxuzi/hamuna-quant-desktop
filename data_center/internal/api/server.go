@@ -18,15 +18,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hmcz/hquant-data-center/internal/account"
 	"github.com/hmcz/hquant-data-center/internal/snapshot"
 	"github.com/hmcz/hquant-data-center/internal/store"
 )
 
 // Options 是服务配置。
 type Options struct {
-	Token       string        // 空 = 不鉴权（仅限内网自用）
-	RealtimeURL string        // Python ingest 的实时端点基址，如 http://127.0.0.1:3019
-	DepthTTL    time.Duration // depth5 缓存 TTL，默认 3s
+	Token       string         // 全局令牌（admin）；空 = 该通道关闭
+	Accounts    *account.Store // nil = 账号面关闭（登录/注册 503）
+	RealtimeURL string         // Python ingest 的实时端点基址，如 http://127.0.0.1:3019
+	DepthTTL    time.Duration  // depth5 缓存 TTL，默认 3s
 }
 
 type Server struct {
@@ -35,6 +37,11 @@ type Server struct {
 	root string
 	opt  Options
 	rt   *realtimeCache
+
+	stats        *clientStats
+	loginLimiter *rateLimiter  // 5 次失败 / 5 分（按 IP）
+	regLimiter   *rateLimiter  // 5 次 / 小时（按 IP）
+	bcryptSem    chan struct{} // 限 bcrypt 并发，防登录风暴打满 CPU
 }
 
 func New(snap *snapshot.Snapshot, root string, opt Options) *Server {
@@ -42,18 +49,28 @@ func New(snap *snapshot.Snapshot, root string, opt Options) *Server {
 		opt.DepthTTL = 3 * time.Second
 	}
 	return &Server{
-		snap: snap,
-		cat:  store.NewCatalog(root),
-		root: root,
-		opt:  opt,
-		rt:   newRealtimeCache(opt.RealtimeURL, opt.DepthTTL),
+		snap:         snap,
+		cat:          store.NewCatalog(root),
+		root:         root,
+		opt:          opt,
+		rt:           newRealtimeCache(opt.RealtimeURL, opt.DepthTTL),
+		stats:        newClientStats(),
+		loginLimiter: newRateLimiter(5*time.Minute, 5),
+		regLimiter:   newRateLimiter(time.Hour, 5),
+		bcryptSem:    make(chan struct{}, 4),
 	}
 }
 
 // Handler 返回注册好全部端点的 mux。
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	// 公开：探活、账号自助、控制台页面本身（页面内自带 token 输入）。
 	mux.HandleFunc("GET /healthz", s.healthz)
+	mux.HandleFunc("GET /console", s.consolePage)
+	mux.HandleFunc("POST /v1/account/register", s.register)
+	mux.HandleFunc("POST /v1/account/login", s.login)
+
+	// 数据面：全局 token 或账号 key 任一通过。
 	mux.HandleFunc("GET /v1/partitions", s.guard(s.partitions))
 	mux.HandleFunc("GET /v1/instruments", s.guard(s.instruments))
 	mux.HandleFunc("GET /v1/daily", s.guard(s.daily))
@@ -67,22 +84,84 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/trading_calendar", s.guard(s.tradingCalendar))
 	mux.HandleFunc("GET /v1/premarket", s.guard(s.premarket))
 	mux.HandleFunc("GET /v1/us_overnight", s.guard(s.usOvernight))
-	mux.HandleFunc("POST /v1/admin/reload", s.guard(s.reload))
+
+	// 管理面：只认全局 token。账号 key 拉数可以，管不了数据和账号。
+	mux.HandleFunc("POST /v1/admin/reload", s.adminGuard(s.reload))
+	mux.HandleFunc("GET /v1/admin/accounts", s.adminGuard(s.listAccounts))
+	mux.HandleFunc("POST /v1/admin/accounts/{name}/revoke", s.adminGuard(s.revokeAccount))
+	mux.HandleFunc("POST /v1/admin/accounts/{name}/delete", s.adminGuard(s.deleteAccount))
+	mux.HandleFunc("GET /v1/console/summary", s.adminGuard(s.consoleSummary))
+
 	return gzipMiddleware(mux)
 }
 
-// guard 包一层鉴权：配置了 Token 就必须带对。
+// identity 是一次鉴权通过后的身份。Open 为真表示本服务根本没开鉴权。
+type identity struct {
+	Role   string // "admin" | "user" | "open"
+	User   string // 全局 token / open 为空
+	Key    string // 出示的凭证，仅用于指纹统计，不外传
+	KeyRef string // 脱敏展示
+}
+
+// identify 解析请求身份。返回 false 表示鉴权失败，调用方直接 401。
+//
+// 两通道并行：全局 CENTER_TOKEN 是 admin；账号 hqc_ key 是 user。
+// Token 与 Accounts 都未配置 = 内网自用，视为 open，不拦。
+func (s *Server) identify(r *http.Request) (identity, bool) {
+	if s.opt.Token == "" && s.opt.Accounts == nil {
+		return identity{Role: "open"}, true
+	}
+	key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if key == "" {
+		return identity{}, false
+	}
+	if s.opt.Token != "" && subtle.ConstantTimeCompare([]byte(key), []byte(s.opt.Token)) == 1 {
+		return identity{Role: "admin", Key: key, KeyRef: account.MaskKey(key)}, true
+	}
+	if s.opt.Accounts != nil {
+		if name, ok := s.opt.Accounts.VerifyKey(key); ok {
+			return identity{Role: "user", User: name, Key: key, KeyRef: account.MaskKey(key)}, true
+		}
+	}
+	return identity{}, false
+}
+
+// guard 包一层鉴权并记一笔客户端统计。
 func (s *Server) guard(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.opt.Token != "" {
-			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if subtle.ConstantTimeCompare([]byte(got), []byte(s.opt.Token)) != 1 {
-				writeErr(w, http.StatusUnauthorized, "令牌无效")
-				return
-			}
+		id, ok := s.identify(r)
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, "令牌无效")
+			return
 		}
+		s.recordClient(id, r)
 		h(w, r)
 	}
+}
+
+// adminGuard 只放行全局 token；账号 key 一律 403。
+func (s *Server) adminGuard(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := s.identify(r)
+		if !ok {
+			writeErr(w, http.StatusUnauthorized, "令牌无效")
+			return
+		}
+		if id.Role == "user" {
+			writeErr(w, http.StatusForbidden, "该操作需要管理令牌")
+			return
+		}
+		s.recordClient(id, r)
+		h(w, r)
+	}
+}
+
+// recordClient 在 guard 通过后登记一次访问。open 模式没有凭证，不记。
+func (s *Server) recordClient(id identity, r *http.Request) {
+	if id.Key == "" {
+		return
+	}
+	s.stats.record(id.Key, id.Role, id.User, id.KeyRef, clientIP(r), time.Now())
 }
 
 func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {

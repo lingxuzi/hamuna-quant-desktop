@@ -3,9 +3,12 @@
 > 状态：**已实施并端到端跑通**（2026-11-26）。Go 中心 `data_center/`、客户端 provider
 > `backend/app/plugins/center/`、ingest 侧 `/api/internal/*` 均已落地；8 个数据集的
 > 客户端拉取 + 落盘逐列核对通过。本文保留为设计依据与后续变更的参照。
-> 未实现项：账号体系（`internal/account/store.go` 未接入）、`revised` 字段、ETag/304。
+> 未实现项：`revised` 字段、ETag/304。
 > 2026-11-26 补充：新增 `GET /v1/index_realtime` —— 全市场快照不含指数，缺这条
 > 链路时客户端指数缓存恒空（盘中侧栏指数退化成上一交易日收盘，指数监控与偏离值失效）。
+> 2026-11-30 补充：**账号体系已接入**（`internal/account/store.go` → `/v1/account/*`
+> 注册/登录、双通道鉴权、`/v1/admin/accounts` 管理端点），并新增内嵌控制台 `GET /console`
+> + `GET /v1/console/summary`；客户端登录改为委托中心账号认证（`CENTER_URL` 未配时降级本地密码）。
 > 目标：一台服务器统一取数，多台客户端只拉增量，不再各自打通达信上游。
 
 ## 1. 结论

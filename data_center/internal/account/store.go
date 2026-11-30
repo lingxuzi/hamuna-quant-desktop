@@ -56,8 +56,10 @@ var (
 
 // Account 是一个账号。APIKey 明文存储, 见包注释。
 type Account struct {
-	Username  string    `json:"username"`
-	Password  string    `json:"password_hash"`
+	Username string `json:"username"`
+	// omitempty 只为 List() 的对外副本: 那份不填哈希, 不该出现空字段;
+	// 落盘文件里的哈希永不为空, 照常序列化。
+	Password  string    `json:"password_hash,omitempty"`
 	APIKey    string    `json:"api_key"`
 	CreatedAt time.Time `json:"created_at"`
 	Revoked   bool      `json:"revoked"`
@@ -116,33 +118,34 @@ func (s *Store) Len() int {
 	return len(s.byName)
 }
 
-// Register 创建账号并返回其 API Key。
-func (s *Store) Register(username, password, inviteCode string) (*Account, error) {
+// Register 创建账号并返回其 API Key。返回副本 —— 调用方拿到后不代表库里那份，
+// 否则与 Revoke 的写锁相撞成 data race。
+func (s *Store) Register(username, password, inviteCode string) (Account, error) {
 	if s.InviteCode != "" && subtle.ConstantTimeCompare(
 		[]byte(inviteCode), []byte(s.InviteCode),
 	) != 1 {
-		return nil, ErrInviteCode
+		return Account{}, ErrInviteCode
 	}
 	if !nameRE.MatchString(username) {
-		return nil, ErrBadUsername
+		return Account{}, ErrBadUsername
 	}
 	if n := len(password); n < minPasswordLen || n > maxPasswordLen {
-		return nil, ErrBadPassword
+		return Account{}, ErrBadPassword
 	}
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcryptCost)
 	if err != nil {
-		return nil, err
+		return Account{}, err
 	}
 	key, err := newKey()
 	if err != nil {
-		return nil, err
+		return Account{}, err
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, ok := s.byName[username]; ok {
-		return nil, ErrExists
+		return Account{}, ErrExists
 	}
 	a := &Account{
 		Username:  username,
@@ -155,15 +158,22 @@ func (s *Store) Register(username, password, inviteCode string) (*Account, error
 	if err := s.saveLocked(); err != nil {
 		delete(s.byName, username)
 		delete(s.byKey, key)
-		return nil, err
+		return Account{}, err
 	}
-	return a, nil
+	return *a, nil
 }
 
-// Login 校验密码并返回账号 (含可下发的 API Key)。
-func (s *Store) Login(username, password string) (*Account, error) {
+// Login 校验密码并返回账号副本 (含可下发的 API Key)。
+//
+// 副本而非指针: 库里的 *Account 会被 Revoke 在写锁下改 Revoked, 而这里若在
+// 读锁外读它, 就是 data race。哈希/吊销状态都在锁内一次取齐。
+func (s *Store) Login(username, password string) (Account, error) {
 	s.mu.RLock()
 	a := s.byName[username]
+	var snap Account
+	if a != nil {
+		snap = *a
+	}
 	s.mu.RUnlock()
 	if a == nil {
 		// 走一次假的 bcrypt 比对, 让「账号不存在」与「密码错误」耗时一致,
@@ -172,29 +182,30 @@ func (s *Store) Login(username, password string) (*Account, error) {
 			[]byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"),
 			[]byte(password),
 		)
-		return nil, ErrNoAccount
+		return Account{}, ErrNoAccount
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(a.Password), []byte(password)); err != nil {
-		return nil, ErrNoAccount
+	if err := bcrypt.CompareHashAndPassword([]byte(snap.Password), []byte(password)); err != nil {
+		return Account{}, ErrNoAccount
 	}
-	if a.Revoked {
-		return nil, ErrRevoked
+	if snap.Revoked {
+		return Account{}, ErrRevoked
 	}
-	return a, nil
+	return snap, nil
 }
 
-// VerifyKey 按 API Key 找账号。吊销的账号视为无效 —— 吊销要立刻生效。
-func (s *Store) VerifyKey(key string) (*Account, bool) {
+// VerifyKey 按 API Key 找账号名。吊销的账号视为无效 —— 吊销要立刻生效。
+// 只返回名: guard 需要的就这一个字段, 不把可下发凭证往外递。
+func (s *Store) VerifyKey(key string) (string, bool) {
 	if key == "" {
-		return nil, false
+		return "", false
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	a := s.byKey[key]
 	if a == nil || a.Revoked {
-		return nil, false
+		return "", false
 	}
-	return a, true
+	return a.Username, true
 }
 
 // Revoke 吊销账号 (可恢复)。吊销即失效, 不需要客户端重新登录。
@@ -240,7 +251,7 @@ func (s *Store) List() []Account {
 	for _, a := range s.byName {
 		out = append(out, Account{
 			Username: a.Username, CreatedAt: a.CreatedAt, Revoked: a.Revoked,
-			APIKey: maskKey(a.APIKey),
+			APIKey: MaskKey(a.APIKey),
 		})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
@@ -296,8 +307,8 @@ func newKey() (string, error) {
 	return "hqc_" + base64.RawURLEncoding.EncodeToString(buf), nil
 }
 
-// maskKey 脱敏: 保留前缀与末 4 位, 供管理面展示。
-func maskKey(key string) string {
+// MaskKey 脱敏: 保留前缀与末 4 位, 供管理面/统计展示。
+func MaskKey(key string) string {
 	if len(key) <= 12 {
 		return strings.Repeat("*", len(key))
 	}

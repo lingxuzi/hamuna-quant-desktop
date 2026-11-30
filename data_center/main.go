@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hmcz/hquant-data-center/internal/account"
 	"github.com/hmcz/hquant-data-center/internal/api"
 	"github.com/hmcz/hquant-data-center/internal/snapshot"
 	"github.com/hmcz/hquant-data-center/internal/watcher"
@@ -26,6 +27,10 @@ func main() {
 		token       = flag.String("token", os.Getenv("CENTER_TOKEN"), "鉴权令牌，空=不鉴权")
 		realtimeURL = flag.String("realtime-url", os.Getenv("CENTER_REALTIME_URL"),
 			"Python ingest 实时端点基址，如 http://127.0.0.1:3019")
+		accountsPath = flag.String("accounts", os.Getenv("CENTER_ACCOUNTS"),
+			"账号文件路径；空=账号功能关闭")
+		inviteCode = flag.String("invite-code", os.Getenv("CENTER_INVITE_CODE"),
+			"注册邀请码；空=开放注册")
 	)
 	flag.Parse()
 
@@ -38,8 +43,21 @@ func main() {
 		slog.Error("数据目录不可用", "dir", *dataDir, "err", err)
 		os.Exit(1)
 	}
+	var accts *account.Store
+	if *accountsPath != "" {
+		accts, err = account.Open(*accountsPath)
+		if err != nil {
+			// 账号面开着却加载不了 = 部署错误。静默降级成「无账号」会让所有人
+			// 拉不到数却看不出原因, 直接退出更快定位。
+			slog.Error("账号文件加载失败", "path", *accountsPath, "err", err)
+			os.Exit(1)
+		}
+		accts.InviteCode = *inviteCode
+	}
+
 	slog.Info("启动中心数据服务", "data", abs, "addr", *addr,
-		"鉴权", *token != "", "实时上游", *realtimeURL != "")
+		"鉴权", *token != "", "实时上游", *realtimeURL != "",
+		"账号", *accountsPath != "", "邀请码", *inviteCode != "")
 
 	snap := snapshot.New(abs)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -50,6 +68,7 @@ func main() {
 
 	srv := api.New(snap, abs, api.Options{
 		Token:       *token,
+		Accounts:    accts,
 		RealtimeURL: *realtimeURL,
 		DepthTTL:    3 * time.Second,
 	})

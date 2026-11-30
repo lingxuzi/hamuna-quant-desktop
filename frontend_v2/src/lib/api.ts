@@ -3005,17 +3005,26 @@ export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
 
   // ===== Auth (访问认证) =====
+  // mode: 'center' = 账号由 team 数据中心管理; 'local' = 本地密码
   authStatus: () =>
-    request<{ configured: boolean; authenticated: boolean }>('/api/auth/status'),
+    request<{ mode: 'center' | 'local'; configured: boolean; authenticated: boolean }>(
+      '/api/auth/status',
+    ),
   authSetup: (password: string) =>
     request<{ ok: boolean }>('/api/auth/setup', {
       method: 'POST',
       body: JSON.stringify({ password }),
     }),
-  authLogin: (password: string) =>
+  // center 模式传账号+密码, local 模式只用密码 (username 可空)
+  authLogin: (password: string, username = '') =>
     request<{ ok: boolean }>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ password }),
+      body: JSON.stringify({ username, password }),
+    }),
+  authRegister: (username: string, password: string, inviteCode = '') =>
+    request<{ ok: boolean; username?: string }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username, password, invite_code: inviteCode }),
     }),
   authLogout: () =>
     request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),

@@ -21,12 +21,18 @@ services:
     environment:
       # 实时快照回源到 ingest 容器 (容器网络内固定地址, 不受 .env.center 旧值影响)
       - CENTER_REALTIME_URL=http://ingest:3019
+      # 账号库文件 (唯一写入口: 注册/吊销); 空 = 账号功能关闭
+      - CENTER_ACCOUNTS=${CENTER_ACCOUNTS:-/state/accounts.json}
+      # 注册邀请码 (可选); 空 = 开放注册 (仍受客户端本机/内网门禁限制)
+      - CENTER_INVITE_CODE=${CENTER_INVITE_CODE:-}
     depends_on:
       ingest:
         condition: service_started
     volumes:
-      # 只读: serve 永不写盘, 写入由 ingest 负责
+      # 只读数据: serve 永不写 parquet, 写入由 ingest 负责
       - ${DATA_DIR:?DATA_DIR 未设置}:/data:ro
+      # 可写状态卷: 只放账号库 (0600)。与 data/ 分离, 免得只读挂载冲突。
+      - ${CENTER_STATE_DIR:?CENTER_STATE_DIR 未设置}:/state
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3020/healthz"]

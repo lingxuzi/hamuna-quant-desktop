@@ -120,3 +120,5 @@ relicensing/
 # 本地代码索引器状态 (config 指向别的仓库路径 + 176MB 索引库,不入库)
 .tokensave/
 data_center/.env.center
+# 账号库与状态卷 (运行时数据, 含凭证)
+data_center/state/

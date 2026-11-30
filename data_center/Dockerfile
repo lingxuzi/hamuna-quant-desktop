@@ -21,8 +21,11 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/center .
 FROM alpine:3.21
 # 静态二进制不需要 glibc；alpine 只是为了有 /etc/passwd 可切非 root。
 RUN adduser -D -H -u 10001 center
+# 账号库落 /state (可写卷); 预建并属主给 center, 免得首次注册写 0600 文件时
+# 因宿主机卷默认属主 root 而失败。
+RUN mkdir -p /state && chown 10001:10001 /state
 COPY --from=build /out/center /center
 USER center
 EXPOSE 3020
-# data/ 只读；healthz 供编排探活
+# data/ 只读；/state 可写 (账号库); healthz 供编排探活
 ENTRYPOINT ["/center", "-data", "/data", "-addr", ":3020"]

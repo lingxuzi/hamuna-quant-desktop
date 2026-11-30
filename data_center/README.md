@@ -87,13 +87,19 @@ docker build -t hquant-center:0.1.0 .
 docker run -d --name hquant-center \
   -p 3020:3020 \
   -v /srv/hquant/data:/data:ro \
+  -v /srv/hquant/center-state:/state \
   -e CENTER_TOKEN=<随机长串> \
+  -e CENTER_ACCOUNTS=/state/accounts.json \
+  -e CENTER_INVITE_CODE=<可选邀请码> \
   -e CENTER_REALTIME_URL=http://127.0.0.1:3019 \
   --restart unless-stopped \
   hquant-center:0.1.0
 
 curl localhost:3020/healthz
 ```
+
+> `/state` 卷的属主必须是运行用户 uid 10001（`chown -R 10001:10001 /state`），
+> 否则首次注册写账号库会失败。`deploy.sh` 会自动处理。
 
 `docker-compose.yml` 里 `CENTER_REALTIME_URL` 默认指向
 `http://host.docker.internal:3018`——即宿主机上跑着的 H-Quant 后端（它才是
@@ -104,10 +110,42 @@ realtime / index_realtime / depth5 三个端点会恒返回空。
 
 | 环境变量 | 默认 | 说明 |
 | --- | --- | --- |
-| `CENTER_TOKEN` | 空=不鉴权 | 客户端用 `Authorization: Bearer <token>` |
+| `CENTER_TOKEN` | 空 | 全局管理令牌：拉数 + 管理面/控制台。空=不鉴权（仅限内网自用） |
 | `CENTER_REALTIME_URL` | 空 | Python ingest 实时端点，如 `http://127.0.0.1:3019` |
+| `CENTER_ACCOUNTS` | 空=账号功能关闭 | 账号库路径（JSON, 0600）。须落在可写卷（如 `/state/accounts.json`） |
+| `CENTER_INVITE_CODE` | 空=开放注册 | 非空时注册必须带该邀请码 |
 
-命令行参数 `-addr` / `-data` / `-token` / `-realtime-url` 优先于环境变量。
+命令行参数 `-addr` / `-data` / `-token` / `-realtime-url` / `-accounts` / `-invite-code`
+优先于环境变量。
+
+### 账号与控制台
+
+中心可以自己签发账号，客户端登录即用中心账号认证（不再手工填共享令牌）：
+
+```bash
+# 注册（开放时免邀请码）→ 返回明文 api_key，仅此一次
+curl -X POST localhost:3020/v1/account/register \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"secret123","invite_code":"<可选>"}'
+
+# 登录 → 返回同一把 api_key
+curl -X POST localhost:3020/v1/account/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"alice","password":"secret123"}'
+
+# 用账号 key 拉数（与全局令牌等价的数据面权限）
+curl -H "Authorization: Bearer hqc_..." 'localhost:3020/v1/daily?symbols=600519.SH&limit=1'
+```
+
+双通道鉴权：全局 `CENTER_TOKEN` = 管理员（数据面 + 管理面）；账号 `hqc_` key =
+普通用户（**仅数据面**，访问 `/v1/admin/*`、`/v1/console/summary` 一律 403）。
+
+内嵌控制台 `GET /console`（公开页面，自身带令牌输入）：输入全局令牌后可看本地
+parquet 数据、内存快照、客户端活跃情况和注册账号。管理端点还有
+`GET /v1/admin/accounts`（脱敏列表）、`POST /v1/admin/accounts/{name}/revoke|delete`。
+
+限流：登录 5 次失败/5 分钟、注册 5 次/小时，按来源 IP。只有来自回环/内网的请求
+才采信 `X-Forwarded-For`。
 
 ### 本地开发
 
@@ -125,4 +163,7 @@ go run ./stress -url 'http://127.0.0.1:3020/v1/daily?start=2026-11-25&end=2026-1
 
 ## 合规红线
 
-`data/` 是运行时数据，不进 Git。本服务只做**内网分发**，不对公网开放、不收费、不接券商下单——上游数据源（eltdx 等）的授权条款由部署方自行确保，本项目不承担再分发责任。管理面（数据同步 / 表结构 / 设置）永不出现在本服务里。
+`data/` 是运行时数据，不进 Git。本服务只做**内网分发**，不对公网开放、不收费、不接券商下单——上游数据源（eltdx 等）的授权条款由部署方自行确保，本项目不承担再分发责任。
+
+服务内唯一的**写入口**是账号库（`/state/accounts.json`，注册/吊销）与内嵌只读控制台页面；
+**数据同步 / 表结构 / 设置**这些写操作仍由 Python ingest 负责，不出现本服务里。

@@ -145,6 +145,34 @@ func (c *Catalog) FinancialPath(table string) (string, error) {
 	return p, nil
 }
 
+// CountRows 只读 parquet footer 拿行数, 不解码数据 —— 控制台概览一次扫几百个
+// 文件, 解码列代价不可接受 (全市场分钟表 39 分区 × 60 万行)。
+func CountRows(path string) (int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	pf, err := parquet.OpenFile(f, info.Size())
+	if err != nil {
+		return 0, err
+	}
+	return pf.NumRows(), nil
+}
+
+// Stat 返回文件的字节数与修改时间。
+func Stat(path string) (int64, time.Time, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	return info.Size(), info.ModTime(), nil
+}
+
 // ReadRows 用泛型 struct 读取一个 parquet 文件的全部行。
 func ReadRows[T any](path string) ([]T, error) {
 	f, err := os.Open(path)

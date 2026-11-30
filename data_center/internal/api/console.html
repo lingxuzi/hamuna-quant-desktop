@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>数据中心控制台</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #262b36;
+    --fg: #e6e9ef; --dim: #98a0ae; --accent: #4c8dff; --ok: #3fbf7f; --warn: #e0a33a; --err: #e5674f;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px; background: var(--bg); color: var(--fg);
+    font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  h1 { font-size: 18px; margin: 0 0 4px; font-weight: 600; }
+  .hint { color: var(--dim); font-size: 12px; margin: 0 0 16px; }
+  .bar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 16px; }
+  input {
+    background: var(--panel); border: 1px solid var(--line); color: var(--fg);
+    border-radius: 6px; padding: 8px 10px; font: inherit; min-width: 260px;
+  }
+  input:focus { outline: none; border-color: var(--accent); }
+  button {
+    background: var(--accent); color: #fff; border: 0; border-radius: 6px;
+    padding: 8px 14px; font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap;
+  }
+  button.ghost { background: transparent; border: 1px solid var(--line); color: var(--fg); font-weight: 500; }
+  button:disabled { opacity: .5; cursor: default; }
+  .stamp { color: var(--dim); font-size: 12px; margin-left: auto; white-space: nowrap; }
+  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0; }
+  .card .k { color: var(--dim); font-size: 12px; }
+  .card .v { font-size: 20px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .card .s { color: var(--dim); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; margin-bottom: 16px; overflow: hidden; }
+  section > h2 { font-size: 14px; margin: 0; padding: 12px 16px; border-bottom: 1px solid var(--line); font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th, td { padding: 8px 16px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th { color: var(--dim); font-weight: 500; font-size: 12px; }
+  tr:last-child td { border-bottom: 0; }
+  td.num { text-align: right; }
+  .err { color: var(--err); }
+  .ok { color: var(--ok); }
+  .warn { color: var(--warn); }
+  .empty { color: var(--dim); padding: 16px; font-size: 12px; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 11px; background: var(--line); color: var(--fg); }
+  .tag.admin { background: #24405f; color: #a9cdff; }
+  .tag.user { background: #23503d; color: #9fe6c0; }
+  .tag.revoked { background: #5a2a24; color: #ffb3a5; }
+</style>
+</head>
+<body>
+<h1>数据中心控制台</h1>
+<p class="hint">本页只读取运行状态；数据同步与表结构管理不在此服务。</p>
+
+<div class="bar">
+  <input id="token" type="password" placeholder="管理令牌 (全局 CENTER_TOKEN)" autocomplete="off">
+  <button id="load">加载</button>
+  <button id="refresh" class="ghost">刷新</button>
+  <span class="stamp" id="stamp"></span>
+</div>
+
+<div class="cards" id="cards"></div>
+<section><h2>本地数据</h2><div id="datasets"></div></section>
+<section><h2>内存快照</h2><div id="snapshot"></div></section>
+<section><h2>客户端</h2><div id="clients"></div></section>
+<section><h2>账号</h2><div id="users"></div></section>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var KEY = 'hq-center-token';
+  var tokenEl = $('token');
+  tokenEl.value = localStorage.getItem(KEY) || '';
+
+  function fmtBytes(n) {
+    if (!n) return '0';
+    var u = ['B', 'KB', 'MB', 'GB', 'TB'], i = 0, v = n;
+    while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+    return v.toFixed(i === 0 ? 0 : 1) + ' ' + u[i];
+  }
+  function fmtNum(n) {
+    if (n == null) return '-';
+    return Number(n).toLocaleString('zh-CN');
+  }
+  function fmtTime(iso) {
+    if (!iso || iso.indexOf('0001') === 0) return '-';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    function p(x) { return String(x).padStart(2, '0'); }
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) +
+      ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+  }
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"]/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c];
+    });
+  }
+  function table(headers, rows, emptyText) {
+    if (!rows.length) return '<div class="empty">' + esc(emptyText) + '</div>';
+    var h = '<table><thead><tr>';
+    headers.forEach(function (c) { h += '<th' + (c.num ? ' class="num"' : '') + '>' + esc(c.t) + '</th>'; });
+    h += '</tr></thead><tbody>';
+    rows.forEach(function (r) { h += '<tr>' + r + '</tr>'; });
+    return h + '</tbody></table>';
+  }
+  function cell(v, num, cls) {
+    return '<td' + (num ? ' class="num"' : '') + (cls ? ' class="' + cls + '"' : '') + '>' + v + '</td>';
+  }
+
+  function renderCards(d) {
+    var rows = d.snapshot.rows;
+    var totalRows = 0;
+    Object.keys(rows).forEach(function (k) { totalRows += rows[k]; });
+    var mem = d.snapshot.memory;
+    var dataBytes = 0, dataFiles = 0;
+    d.data.datasets.forEach(function (x) { dataBytes += x.bytes; dataFiles += x.files; });
+    var cards = [
+      ['本地 parquet', fmtBytes(dataBytes), dataFiles + ' 个文件'],
+      ['内存快照行数', fmtNum(totalRows), '已构建 ' + d.snapshot.builds + ' 次'],
+      ['堆占用', fmtBytes(mem.heap_inuse_bytes), 'GC ' + mem.num_gc + ' 次 · 协程 ' + mem.goroutines],
+      ['活跃客户端', d.clients.active_5m, '累计 ' + d.clients.seen_total + ' 个凭证'],
+      ['注册账号', d.users.total, d.users.revoked ? d.users.revoked + ' 个已吊销' : '无吊销'],
+    ];
+    $('cards').innerHTML = cards.map(function (c) {
+      return '<div class="card"><div class="k">' + esc(c[0]) + '</div>' +
+        '<div class="v" title="' + esc(c[1]) + '">' + esc(c[1]) + '</div>' +
+        '<div class="s" title="' + esc(c[2]) + '">' + esc(c[2]) + '</div></div>';
+    }).join('');
+  }
+
+  function renderDatasets(d) {
+    var rows = d.data.datasets.map(function (x) {
+      var span = x.first ? x.first + ' → ' + x.last : '-';
+      var name = esc(x.name) + (x.error ? ' <span class="tag revoked">异常</span>' : '');
+      return cell(name) + cell(esc(x.asset || '-')) +
+        cell(fmtNum(x.files), true) + cell(fmtNum(x.rows), true) +
+        cell(fmtBytes(x.bytes), true) + cell(esc(span)) +
+        cell(fmtTime(x.modified)) + cell(esc(x.error || ''), false, x.error ? 'err' : null);
+    });
+    var html = table([{ t: '数据集' }, { t: '资产' }, { t: '文件', num: 1 }, { t: '行数', num: 1 },
+      { t: '体积', num: 1 }, { t: '日期跨度' }, { t: '最后修改' }, { t: '错误' }], rows, '暂无本地数据');
+    if (d.data.errors && d.data.errors.length) {
+      html += '<div class="empty err">' + d.data.errors.map(esc).join('<br>') + '</div>';
+    }
+    $('datasets').innerHTML = html;
+  }
+
+  function renderSnapshot(d) {
+    var s = d.snapshot, rows = s.rows;
+    var tableRows = Object.keys(rows).map(function (k) {
+      return cell(esc(k)) + cell(fmtNum(rows[k]), true);
+    });
+    var html = table([{ t: '数据集' }, { t: '行数', num: 1 }], tableRows, '快照为空');
+    var meta = [
+      ['载入时间', fmtTime(s.loaded_at)],
+      ['构建次数', s.builds],
+      ['日K 日期', s.dates.daily_min + ' → ' + s.dates.daily_max],
+      ['分钟日期', s.dates.minute_min + ' → ' + s.dates.minute_max],
+      ['堆分配', fmtBytes(s.memory.heap_alloc_bytes)],
+      ['系统内存', fmtBytes(s.memory.sys_bytes)],
+    ];
+    html += '<div class="empty">' + meta.map(function (m) {
+      return esc(m[0]) + ': ' + esc(m[1]);
+    }).join(' · ');
+    if (s.last_error) html += '<br><span class="err">最近错误: ' + esc(s.last_error) + '</span>';
+    $('snapshot').innerHTML = html + '</div>';
+  }
+
+  function renderClients(d) {
+    var rows = d.clients.items.map(function (c) {
+      var role = c.role === 'admin' ? '<span class="tag admin">管理</span>' : '<span class="tag user">账号</span>';
+      return cell(role) + cell(esc(c.user || '-')) + cell(esc(c.key_mask)) +
+        cell(esc(c.last_ip || '-')) + cell(fmtNum(c.requests), true) +
+        cell(fmtTime(c.first_seen)) + cell(fmtTime(c.last_seen));
+    });
+    $('clients').innerHTML = table([{ t: '角色' }, { t: '账号' }, { t: '凭证' }, { t: '来源 IP' },
+      { t: '请求数', num: 1 }, { t: '首次' }, { t: '最后' }], rows, '最近 5 分钟无客户端请求');
+  }
+
+  function renderUsers(d) {
+    var rows = d.users.items.map(function (u) {
+      var state = u.revoked ? '<span class="tag revoked">已吊销</span>' : '<span class="tag ok">正常</span>';
+      return cell(esc(u.username)) + cell(esc(u.api_key)) + cell(esc(u.created_at ? fmtTime(u.created_at) : '-')) + cell(state);
+    });
+    var html = table([{ t: '账号' }, { t: '凭证' }, { t: '创建时间' }, { t: '状态' }], rows,
+      d.accounts_enabled ? '暂无注册账号' : '账号功能未启用');
+    $('users').innerHTML = html;
+  }
+
+  var loading = false;
+  function load() {
+    if (loading) return;
+    var token = tokenEl.value.trim();
+    if (!token) { $('stamp').textContent = '请先输入管理令牌'; return; }
+    localStorage.setItem(KEY, token);
+    loading = true;
+    $('load').disabled = $('refresh').disabled = true;
+    $('stamp').textContent = '加载中…';
+    fetch('/v1/console/summary', { headers: { 'Authorization': 'Bearer ' + token } })
+      .then(function (res) {
+        if (!res.ok) {
+          if (res.status === 401 || res.status === 403) throw new Error('管理令牌无效');
+          throw new Error('加载失败 (HTTP ' + res.status + ')');
+        }
+        return res.json();
+      })
+      .then(function (d) {
+        renderCards(d); renderDatasets(d); renderSnapshot(d); renderClients(d); renderUsers(d);
+        $('stamp').textContent = '更新于 ' + fmtTime(d.generated_at);
+      })
+      .catch(function (e) { $('stamp').textContent = e.message; })
+      .finally(function () { loading = false; $('load').disabled = $('refresh').disabled = false; });
+  }
+
+  $('load').addEventListener('click', load);
+  $('refresh').addEventListener('click', load);
+  tokenEl.addEventListener('keydown', function (e) { if (e.key === 'Enter') load(); });
+  if (tokenEl.value) load();
+})();
+</script>
+</body>
+</html>

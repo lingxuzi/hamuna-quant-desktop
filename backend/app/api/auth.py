@@ -1,15 +1,20 @@
 """访问认证 API。
 
+两套模式 (见 services/auth.mode()):
+  - center: 登录/注册委托 data_center 账号体系; 登录成功把中心 API Key 落盘。
+  - local: 本地单用户密码 (未配 CENTER_URL 时降级)。
+
 端点:
-  GET  /api/auth/status        — 是否已设密码、当前会话是否有效
-  POST /api/auth/setup         — 首次设置密码(仅限本机/内网, 防公网抢占)
-  POST /api/auth/login         — 登录(密码 → 会话 token, 含限流)
-  POST /api/auth/logout        — 注销当前会话
-  POST /api/auth/change-password — 改密码(需已登录)
+  GET  /api/auth/status        — 模式、是否已配置、当前会话是否有效
+  POST /api/auth/setup         — 首次设置本地密码(仅 center 之外的 local 模式)
+  POST /api/auth/register      — 注册(仅 center 模式, 仅本机/内网)
+  POST /api/auth/login         — 登录(center: 账号密码 / local: 密码, 含限流)
+  POST /api/auth/logout        — 注销当前会话(center 模式同时清中心 Key)
+  POST /api/auth/change-password — 改本地密码(local 模式; center 模式 400)
 
 安全:
-  - setup 端点只接受本机/内网请求(request.client.host), 公网请求 403。
-    否则黑客可比用户更早扫到域名, 抢先设密码, 反客为主。
+  - setup/register 端点只接受本机/内网请求, 公网请求 403。
+    否则黑客可比用户更早扫到域名, 抢注账号/抢占密码。
   - login 限流: 同一来源 IP 连续失败 5 次, 锁 5 分钟(内存计数)。
   - 会话 token 通过 HttpOnly cookie 下发, 前端无需手动管理。
 """
@@ -23,6 +28,9 @@ from threading import Lock
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
+from app.plugins.center import account_client
+from app.plugins.center.account_client import CenterAuthError
+from app.secrets_store import clear as _secrets_clear
 from app.services import auth
 from app.services.api_gateway import is_local_network as _is_local_network
 
@@ -32,6 +40,15 @@ router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 COOKIE_NAME = "tf_session"
 _COOKIE_MAX_AGE = 30 * 24 * 3600  # 与 SESSION_TTL 一致
+
+# CenterAuthError.kind → HTTP 状态码。语义直接透传给前端, 不暴露中心内部细节。
+_CENTER_ERR_STATUS = {
+    account_client.KIND_UNAUTHORIZED: 401,
+    account_client.KIND_REVOKED: 403,
+    account_client.KIND_RATE_LIMITED: 429,
+    account_client.KIND_UNAVAILABLE: 502,
+    account_client.KIND_BAD_RESPONSE: 502,
+}
 
 # 限流: { ip: (fail_count, lock_until_ts) }
 _fail_counter: dict[str, tuple[int, float]] = defaultdict(lambda: (0, 0.0))
@@ -102,7 +119,16 @@ class PasswordIn(BaseModel):
 
 
 class LoginIn(BaseModel):
+    # local 模式只用 password; center 模式用 username + password。两模式共用一个模型,
+    # 各自校验自己需要的字段 (center 缺 username 时明确报错)。
+    username: str = Field(default="", max_length=64)
     password: str = Field(min_length=1, max_length=128)
+
+
+class RegisterIn(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=6, max_length=128)
+    invite_code: str = Field(default="", max_length=128)
 
 
 class ChangePasswordIn(BaseModel):
@@ -112,9 +138,10 @@ class ChangePasswordIn(BaseModel):
 
 @router.get("/status")
 def auth_status(request: Request) -> dict:
-    """认证状态: 是否已设密码 + 当前请求是否已登录。"""
+    """认证状态: 模式 + 是否已配置 + 当前请求是否已登录。"""
     token = request.cookies.get(COOKIE_NAME)
     return {
+        "mode": auth.mode(),
         "configured": auth.is_configured(),
         "authenticated": bool(token and auth.is_valid_session(token)),
     }
@@ -122,10 +149,14 @@ def auth_status(request: Request) -> dict:
 
 @router.post("/setup")
 def setup_password(req: PasswordIn, request: Request) -> dict:
-    """首次设置访问密码。仅限本机/内网请求(防公网抢占)。
+    """首次设置本地访问密码。仅限本机/内网请求(防公网抢占)。
 
-    若已设置过密码, 返回 409(改密码走 /change-password)。
+    center 模式 410: 账号由中心管理, 本机不设密码。
+    local 模式下若已设置过密码, 返回 409(改密码走 /change-password)。
     """
+    if auth.mode() == "center":
+        raise HTTPException(status_code=410, detail="账号由团队数据中心管理, 无需设置本地密码")
+
     # 关键: 限制只有服务器主人(本机/内网)能设密码
     client_ip = _client_ip(request)
     if not _is_local_network(client_ip):
@@ -145,7 +176,14 @@ def setup_password(req: PasswordIn, request: Request) -> dict:
 
 @router.post("/login")
 def login(req: LoginIn, request: Request, response: Response) -> dict:
-    """登录: 密码 → 会话 token(写 HttpOnly cookie)。含失败限流。"""
+    """登录: 校验 → 会话 token(写 HttpOnly cookie)。含失败限流。
+
+    center 模式: 委托中心账号; 成功把中心 API Key 落盘 (provider 自动使用)。
+    local 模式: 本地密码校验。
+    """
+    if auth.mode() == "center":
+        return _login_center(req, request, response)
+
     ip = _client_ip(request)
     _check_login_rate_limit(ip)
 
@@ -158,6 +196,65 @@ def login(req: LoginIn, request: Request, response: Response) -> dict:
         raise HTTPException(status_code=401, detail="密码错误")
 
     _clear_login_fails(ip)
+    _set_session_cookie(response, token)
+    return {"ok": True, "authenticated": True}
+
+
+def _login_center(req: LoginIn, request: Request, response: Response) -> dict:
+    ip = _client_ip(request)
+    _check_login_rate_limit(ip)
+    username = (req.username or "").strip()
+    if not username:
+        raise HTTPException(status_code=422, detail="请输入账号名")
+
+    try:
+        token = auth.login_with_center(username, req.password)
+    except CenterAuthError as e:
+        # 只有「凭证错」计入本地失败限流; 中心不可达不该锁用户
+        if e.kind in (account_client.KIND_UNAUTHORIZED, account_client.KIND_REVOKED):
+            _record_login_fail(ip)
+        status = _CENTER_ERR_STATUS.get(e.kind, 502)
+        raise HTTPException(status_code=status, detail=e.message) from e
+
+    _clear_login_fails(ip)
+    _set_session_cookie(response, token)
+    return {"ok": True, "authenticated": True, "mode": "center"}
+
+
+@router.post("/register")
+def register(req: RegisterIn, request: Request, response: Response) -> dict:
+    """注册中心账号 (仅 center 模式; 仅本机/内网, 防公网滥用注册)。
+
+    注册成功即登录: 中心下发 API Key → 落盘 → 建本地会话。
+    """
+    if auth.mode() != "center":
+        raise HTTPException(status_code=410, detail="当前为本地密码模式, 不支持注册")
+
+    ip = _client_ip(request)
+    if not _is_local_network(ip):
+        logger.warning("register rejected from non-local ip: %s", ip)
+        raise HTTPException(
+            status_code=403,
+            detail="注册仅允许本机或内网访问,请通过 SSH/本地浏览器操作",
+        )
+    _check_login_rate_limit(ip)
+
+    try:
+        acct = account_client.register(req.username, req.password, req.invite_code)
+    except CenterAuthError as e:
+        status = _CENTER_ERR_STATUS.get(e.kind, 502)
+        raise HTTPException(status_code=status, detail=e.message) from e
+
+    from app.secrets_store import save as _secrets_save
+
+    _secrets_save({"center_api_key": acct.api_key})
+    _clear_login_fails(ip)
+    logger.info("center register ok: %s", acct.username)
+    _set_session_cookie(response, auth.create_session())
+    return {"ok": True, "authenticated": True, "mode": "center", "username": acct.username}
+
+
+def _set_session_cookie(response: Response, token: str) -> None:
     # HttpOnly: 防 XSS 窃取; SameSite=Lax: 防 CSRF; Path=/: 全站生效
     response.set_cookie(
         key=COOKIE_NAME,
@@ -168,15 +265,19 @@ def login(req: LoginIn, request: Request, response: Response) -> dict:
         path="/",
         secure=False,  # 自托管可能无 HTTPS, 不强制 secure(建议反代加 HTTPS)
     )
-    return {"ok": True, "authenticated": True}
 
 
 @router.post("/logout")
 def logout(request: Request, response: Response) -> dict:
-    """注销当前会话。"""
+    """注销当前会话。center 模式额外清掉中心 Key (本地数据保留)。
+
+    登出不吊销中心 Key: 后台无人值守同步要继续用同一把 key 拉数, 吊销会连累它。
+    """
     token = request.cookies.get(COOKIE_NAME)
     if token:
         auth.revoke_session(token)
+    if auth.mode() == "center":
+        _secrets_clear("center_api_key")
     response.delete_cookie(key=COOKIE_NAME, path="/")
     return {"ok": True}
 
@@ -184,6 +285,9 @@ def logout(request: Request, response: Response) -> dict:
 @router.post("/change-password")
 def change_password(req: ChangePasswordIn, request: Request) -> dict:
     """修改密码: 需验证旧密码, 成功后所有会话失效(含当前, 需重新登录)。"""
+    if auth.mode() == "center":
+        raise HTTPException(status_code=400, detail="密码由团队数据中心管理, 请到数据中心修改")
+
     token = request.cookies.get(COOKIE_NAME)
     if not (token and auth.is_valid_session(token)):
         raise HTTPException(status_code=401, detail="请先登录")

@@ -1,15 +1,20 @@
-"""访问密码认证 — 单用户, 自托管场景。
+"""访问认证 — 两套模式。
 
-设计:
-  - 密码用 PBKDF2-HMAC-SHA256 哈希(标准库 hashlib, 无新依赖), 加随机 salt。
-    即使 auth.json 泄露, 也无法逆向出明文密码。
+模式由是否配置数据中心地址 (CENTER_URL) 决定:
+
+  - ``center``: 登录委托 data_center 账号体系 (集中认证)。用户名 + 密码 → 中心
+    下发的 API Key 落盘到 secrets.json, 同时建本地会话。本地数据目录不受影响。
+  - ``local``: 未配中心地址时降级回本地单用户密码 (保护离线/桌面部署不砖化)。
+
+会话机制两模式共用:
+  - 本地密码用 PBKDF2-HMAC-SHA256 哈希(标准库 hashlib, 无新依赖) + 随机 salt。
   - 会话用随机 token(token_urlsafe), 内存 + 文件双存(支持多进程/重启不丢失)。
   - 存储: data/user_data/auth.json (chmod 0600), 仿 secrets_store 模式。
 
 安全要点:
-  - 设密码接口必须限制本机/内网(见 auth router), 防黑客抢占域名抢先设密码。
+  - 设密码/注册接口必须限制本机/内网(见 auth router), 防黑客抢占域名。
   - 登录限流: 错5次锁5分钟(见 auth router 内存计数)。
-  - 单密码, 不做多用户(避免重构全项目数据层)。
+  - 不做多租户/数据隔离: 一只客户端只服务一个用户, 账号只决定「谁在登录」。
 """
 from __future__ import annotations
 
@@ -101,12 +106,25 @@ def invalidate_runtime_caches() -> None:
     _restore_sessions()
 
 
+def mode() -> str:
+    """认证模式: "center" (委托数据中心) | "local" (本地密码)。
+
+    只看 CENTER_URL 是否配了 —— 判据与 provider 的 center_url() 同源, 避免两处
+    对「是否在用中心」判断不一致。
+    """
+    from app.plugins.center.provider import center_url
+
+    return "center" if center_url() else "local"
+
+
 def is_configured() -> bool:
     """是否已设置访问密码 (带缓存)。
 
-    热路径 (auth_middleware 每请求调用): 命中缓存则不碰磁盘, 不阻塞事件循环。
-    首次或 set_password 失效后, 懒加载重读一次 auth.json, 保证返回最新真值。
+    center 模式恒 True: 账号由中心管理, 本机无需先设本地密码, 否则前端会误判成
+    「首次部署」而逼用户设一个永远用不上的本地密码。
     """
+    if mode() == "center":
+        return True
     global _configured_cache
     if _configured_cache is None:
         d = _load()
@@ -144,6 +162,10 @@ def bootstrap_from_env() -> bool:
     """
     from app.config import _ENV_FILE, settings
 
+    if mode() == "center":
+        # 集中认证模式下 AUTH_PASSWORD 无意义 (本地密码被中心账号取代), 跳过。
+        return False
+
     pwd = (settings.auth_password or "").strip()
     # Compose 会对 env_file 中未加单引号的 $VAR 做插值。Docker 部署时同时
     # 只读挂载原始 .env,首次初始化密码直接按 dotenv 语义读取,避免特殊字符被截断。
@@ -168,19 +190,46 @@ def bootstrap_from_env() -> bool:
         return False
 
 
-def verify_and_create_session(password: str) -> str | None:
-    """验证密码, 成功则创建会话并返回 token, 失败返回 None。"""
-    d = _load()
-    if not d.get("password_hash"):
-        return None
-    if not _verify_password(password, d.get("password_salt", ""), d["password_hash"]):
-        return None
+def create_session() -> str:
+    """只生成并持久化一个会话 token, 不做任何密码/账号校验。
+
+    给已通过外部认证 (中心登录) 的路径复用 —— 认证怎么做的由调用方负责,
+    会话生命周期由这里统一管理。
+    """
     token = _secrets.token_urlsafe(_TOKEN_BYTES)
     expire = time.time() + SESSION_TTL
     with _lock:
         _sessions[token] = expire
         _persist_sessions_locked()
     return token
+
+
+def verify_and_create_session(password: str) -> str | None:
+    """验证本地密码, 成功则创建会话并返回 token, 失败返回 None。"""
+    d = _load()
+    if not d.get("password_hash"):
+        return None
+    if not _verify_password(password, d.get("password_salt", ""), d["password_hash"]):
+        return None
+    return create_session()
+
+
+def login_with_center(username: str, password: str) -> str:
+    """用数据中心账号登录: 校验通过 → 把 API Key 落盘 → 返回本地会话 token。
+
+    写 secrets.json 的 center_api_key 后, provider.center_token() 自动改用它拉数
+    (secrets.json 优先于 CENTER_TOKEN 环境变量), 所以无需改动 provider。
+
+    失败抛 CenterAuthError (由 api 层映射状态码)。日志不记录密码/Key。
+    """
+    from app.plugins.center import account_client
+    from app.secrets_store import save
+
+    acct = account_client.login(username, password)
+    # 先落盘 Key 再建会话: Key 写失败时不能给用户一个「登录成功但拉不到数」的会话
+    save({"center_api_key": acct.api_key})
+    logger.info("center login ok: %s", acct.username)
+    return create_session()
 
 
 def revoke_session(token: str) -> None:

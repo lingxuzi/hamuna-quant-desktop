@@ -26,6 +26,18 @@ DATA_DIR="${DATA_DIR:-$ROOT/data}"
 # 空目录是合法的: ingest 容器启动会首次回补。只要求路径存在 (不存在就建)。
 [[ -d "$DATA_DIR" ]] || { info "创建数据目录: $DATA_DIR"; mkdir -p "$DATA_DIR"; }
 
+# 账号库落这个目录 (落盘 0600)。serve 以 uid 10001 运行, 宿主机卷默认属主是
+# root —— 必须 chown, 否则首次注册写不进 /state。
+CENTER_STATE_DIR="${CENTER_STATE_DIR:-$ROOT/data_center/state}"
+[[ -d "$CENTER_STATE_DIR" ]] || { info "创建状态目录: $CENTER_STATE_DIR"; mkdir -p "$CENTER_STATE_DIR"; }
+if docker run --rm -v "$CENTER_STATE_DIR:/s" alpine:3.21 \
+     sh -c '[ "$(stat -c %u /s)" = 10001 ]' >/dev/null 2>&1; then
+  : # 属主已是 10001
+else
+  info "调整状态目录属主为 10001 (容器运行用户)"
+  docker run --rm -v "$CENTER_STATE_DIR:/s" alpine:3.21 chown -R 10001:10001 /s
+fi
+
 # ── 2. 生成 .env.center (只在缺失时; 现有文件不覆盖) ──────
 ENV_FILE="$HERE/.env.center"
 if [[ ! -f "$ENV_FILE" ]]; then
@@ -35,6 +47,8 @@ if [[ ! -f "$ENV_FILE" ]]; then
 CENTER_TOKEN=$TOKEN
 CENTER_PORT=${CENTER_PORT:-3020}
 CENTER_REALTIME_URL=${CENTER_REALTIME_URL:-http://host.docker.internal:3018}
+CENTER_ACCOUNTS=/state/accounts.json
+CENTER_INVITE_CODE=
 EOF
   chmod 600 "$ENV_FILE"
   info "已生成 .env.center (含随机令牌)"
@@ -49,6 +63,9 @@ if ! grep -qxF 'data_center/.env.center' "$ROOT/.gitignore" 2>/dev/null; then
 fi
 
 export DATA_DIR
+export CENTER_STATE_DIR
+export CENTER_ACCOUNTS="$(grep -E '^CENTER_ACCOUNTS=' "$ENV_FILE" | cut -d= -f2-)"
+export CENTER_INVITE_CODE="$(grep -E '^CENTER_INVITE_CODE=' "$ENV_FILE" | cut -d= -f2-)"
 export CENTER_PORT="$(grep -E '^CENTER_PORT=' "$ENV_FILE" | cut -d= -f2-)"
 export CENTER_REALTIME_URL="$(grep -E '^CENTER_REALTIME_URL=' "$ENV_FILE" | cut -d= -f2-)"
 TOKEN="$(grep -E '^CENTER_TOKEN=' "$ENV_FILE" | cut -d= -f2-)"
@@ -93,9 +110,12 @@ if ! compgen -G "$DATA_DIR/kline_daily/date=*/part.parquet" > /dev/null; then
   info "数据目录为空 —— ingest 正在首次回补 (维表→除权→日K→分钟, 约 5~10 分钟)。"
   info "回补完成后 serve 会自动装载快照; 用 './deploy.sh status' / './deploy.sh logs' 看进度。"
   echo
+  echo "控制台: http://<中心内网IP>:$PORT/console  (输入管理令牌)"
+  echo "  管理令牌: $TOKEN"
+  echo
   echo "客户端 .env 配置 (回补完成后即可用):"
   echo "  CENTER_URL=http://<中心内网IP>:$PORT"
-  echo "  CENTER_TOKEN=$TOKEN"
+  echo "  首次登录用数据中心账号注册/登录, 自动取得数据凭证"
   echo
   exit 0
 fi
@@ -110,12 +130,15 @@ for _ in $(seq 1 180); do
       info "中心已就绪: http://<本机内网IP>:$PORT"
       info "快照: $body"
       echo
+      echo "控制台: http://<中心内网IP>:$PORT/console  (输入管理令牌)"
+      echo "  管理令牌: $TOKEN"
+      echo
       echo "客户端 .env 配置:"
       echo "  CENTER_URL=http://<中心内网IP>:$PORT"
-      echo "  CENTER_TOKEN=$TOKEN"
+      echo "  首次登录用数据中心账号注册/登录, 自动取得数据凭证"
       echo
       echo "配好后到「设置 → 数据源」把 daily/adj_factor/realtime/minute/depth5"
-      echo "切到「团队数据服务」; 未切之前客户端仍用内置 eltdx 直连。"
+      echo "切到「团队数据服务」。"
       exit 0
       ;;
   esac
