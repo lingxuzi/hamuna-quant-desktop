@@ -20,6 +20,8 @@
 | daily | `data/kline_daily/date=*/part.parquet` | 按日 |
 | adj_factor | `data/adj_factor/all.parquet` | 单文件 |
 | minute / full_minute | `data/kline_minute/date=*/part.parquet` | 按日 |
+| minute?asset=etf | `data/kline_etf_minute/date=*/part.parquet` | 按日 |
+| 盘中瞬态分钟 | `data/.intraday_minute/` `.index_minute/` `.etf_intraday_minute/` | 收盘清理 |
 | depth5 | `data/depth5/date=*/part.parquet` | 按日（日终定版） |
 | financial | `data/financials/<table>/part.parquet` | 按表 |
 
@@ -40,13 +42,15 @@
 | `GET /v1/instruments` | `asset_type`, `limit`, `offset` | 全部标的 |
 | `GET /v1/daily` | `symbols`, `start`, `end`, `limit`, `offset` | K 线 |
 | `GET /v1/adj_factor` | `symbols`, `start`, `end`, `limit`, `offset` | 除权因子 |
-| `GET /v1/minute` | `symbols`, `start`, `end`, `limit`, `offset` | 分钟线 |
-| `GET /v1/full_minute` | `symbols`, `date`（或 `start`/`end`）, `limit`, `offset` | 当日全量修复轮；不传日期取最新分区 |
+| `GET /v1/minute` | `symbols`, `start`, `end`, `asset`, `limit`, `offset` | 分钟线；`asset=stock\|etf\|index` |
+| `GET /v1/full_minute` | `symbols`, `date`（或 `start`/`end`）, `asset`, `limit`, `offset` | 当日全量修复轮；不传日期取最新分区 |
 | `GET /v1/financial` | `table`, `symbols`, `limit`, `offset` | 财务表 |
 | `GET /v1/depth5` | `symbols` | 反向代理到 Python 实时端点 |
 | `GET /v1/realtime` | — | 全市场快照反向代理 |
 | `GET /v1/index_realtime` | `symbols` | 指数快照反向代理（全市场快照不含指数） |
 | `POST /v1/admin/reload` | — | 立即重建内存快照 |
+| `GET /v1/admin/jobs` | — | 手动同步任务的可用清单与状态 |
+| `POST /v1/admin/jobs/{task}` | — | 立即触发一次同步（任务在 ingest 进程后台跑） |
 
 ### 分页契约
 
@@ -62,6 +66,10 @@ offset 分页的客户端永远拿到同一页 —— 表现为同步卡死或�
 
 `/v1/full_minute` 必须锚到单日：不传 `date` 时取最新分区，绝不退化成全历史
 （1240 万行）。它服务的是「当日修复轮」，一次只该拿一天。
+
+`/v1/full_minute?asset=stock|etf` 走「当日瞬态优先、正式分区兜底」：盘中 ingest
+把当日分钟写进 `.intraday_minute` / `.etf_intraday_minute`，收盘清理；正式分区
+永远到昨天为止。`asset=index` 没有两段式（瞬态目录就是全部）。
 
 `/v1/instruments` 只输出 parquet 里真实存在的列。`limit_up` / `limit_down` 在
 Python 侧是未填充的 NULL 列，不输出 —— 免得客户端把「中心没算」当成「中心算过、值为空」。
@@ -114,6 +122,7 @@ realtime / index_realtime / depth5 三个端点会恒返回空。
 | `CENTER_REALTIME_URL` | 空 | Python ingest 实时端点，如 `http://127.0.0.1:3019` |
 | `CENTER_ACCOUNTS` | 空=账号功能关闭 | 账号库路径（JSON, 0600）。须落在可写卷（如 `/state/accounts.json`） |
 | `CENTER_INVITE_CODE` | 空=开放注册 | 非空时注册必须带该邀请码 |
+| `CENTER_FUYAO_KEY`（ingest） | 空 | 特色数据源密钥（财务/龙虎榜/竞价/概念行业/交易日历）。空=这些任务跳过，行情类不受影响 |
 
 命令行参数 `-addr` / `-data` / `-token` / `-realtime-url` / `-accounts` / `-invite-code`
 优先于环境变量。
@@ -141,8 +150,34 @@ curl -H "Authorization: Bearer hqc_..." 'localhost:3020/v1/daily?symbols=600519.
 普通用户（**仅数据面**，访问 `/v1/admin/*`、`/v1/console/summary` 一律 403）。
 
 内嵌控制台 `GET /console`（公开页面，自身带令牌输入）：输入全局令牌后可看本地
-parquet 数据、内存快照、客户端活跃情况和注册账号。管理端点还有
+parquet 数据、内存快照、客户端活跃情况、注册账号，并**手动触发一次同步**。管理端点还有
 `GET /v1/admin/accounts`（脱敏列表）、`POST /v1/admin/accounts/{name}/revoke|delete`。
+
+### 手动同步
+
+数据同步正常由 ingest 的调度表按时刻自动跑（盘后日K、盘中分钟、盘后榜单…）。
+控制台上的「手动同步」按钮和下面的接口是补这个口子：上游晚到、想立刻补一轮时不用等下一班。
+
+```bash
+# 看有哪些任务、各自什么状态
+curl -H 'Authorization: Bearer <CENTER_TOKEN>' localhost:3020/v1/admin/jobs
+# {"allowed":["daily_pipeline","minute_history",...],"jobs":{"daily_pipeline":{"state":"succeeded",...}}}
+
+# 立即触发（202 已受理，409 同一任务已在跑）
+curl -X POST -H 'Authorization: Bearer <CENTER_TOKEN>' localhost:3020/v1/admin/jobs/minute_history
+```
+
+- 任务在 ingest 进程里后台线程跑，HTTP 立即返回；状态轮询 `GET /v1/admin/jobs`。
+- 同一任务同时只允许一个在跑（重复点只是被拒，不会叠加上游压力），任务之间可并行。
+- 只认全局 `CENTER_TOKEN`（账号 key 403）。`minute_intraday` 不在手动清单里 ——
+  它依赖盘中窗口，全天任何时刻点都会拿到半截数据。
+- 可用任务：`instruments` `daily_pipeline` `depth_finalize` `minute_history`
+  `trading_calendar` `premarket` `us_overnight` `financial` `dragon_tiger`
+  `auction_benchmark` `board_membership`。
+
+**全量同步 = `instruments` → `daily_pipeline` → `minute_history`**。`minute_history`
+一次补股票 + ETF 两条分钟表（`kline_minute` / `kline_etf_minute`），受上游深度限制
+约 97 个交易日。空仓首次启动 ingest 会自动跑这套 bootstrap，不用手点。
 
 限流：登录 5 次失败/5 分钟、注册 5 次/小时，按来源 IP。只有来自回环/内网的请求
 才采信 `X-Forwarded-For`。
@@ -165,5 +200,6 @@ go run ./stress -url 'http://127.0.0.1:3020/v1/daily?start=2026-11-25&end=2026-1
 
 `data/` 是运行时数据，不进 Git。本服务只做**内网分发**，不对公网开放、不收费、不接券商下单——上游数据源（eltdx 等）的授权条款由部署方自行确保，本项目不承担再分发责任。
 
-服务内唯一的**写入口**是账号库（`/state/accounts.json`，注册/吊销）与内嵌只读控制台页面；
-**数据同步 / 表结构 / 设置**这些写操作仍由 Python ingest 负责，不出现本服务里。
+服务内的写入口只有三类：账号库（`/state/accounts.json`，注册/吊销）、内嵌控制台页面、
+以及「触发一次 ingest 同步」的管理端点（只转发命令，真正的取数与落盘仍在 Python ingest 进程）。
+**表结构 / 设置 / 调度时刻**这些仍由 ingest 自己的调度表决定，本服务改不了。

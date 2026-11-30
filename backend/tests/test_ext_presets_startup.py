@@ -1,6 +1,6 @@
 """内置概念/行业 preset 启动契约。
 
-出厂即带【完整可用的拉取配方】(URL / 鉴权 / 两级请求 fanout), 不是空壳 —
+出厂即带【完整可用的拉取配方】(中心 /v1/ext_board + Bearer Key), 不是空壳 —
 「数据」页展开表 → 拉取 就能看到一份真实可跑的配方, 供接入自有源照抄。
 
 ensure_builtin_presets 的契约:
@@ -29,27 +29,21 @@ _PRESET_IDS = ("ext_gn_ths", "ext_hy_ths")
 
 
 def test_builtin_presets_ship_with_complete_pull() -> None:
-    """出厂 preset 自带完整拉取配方: URL / 鉴权 / 两级请求一应俱全。"""
+    """出厂 preset 自带完整拉取配方: 中心 /v1/ext_board + Bearer 中心 Key, 单次请求。"""
     for preset in (_concept_preset(), _industry_preset()):
         pull = preset.pull
         assert pull is not None, f"{preset.id} 出厂未带拉取配方"
-        assert pull.url.startswith("https://"), f"{preset.id} 缺少第一级 URL"
-        assert pull.response_path, f"{preset.id} 缺少响应路径"
-        assert pull.auth and pull.auth.get("type") == "header", f"{preset.id} 缺少鉴权配置"
-        # 凭据复用 fuyao 行情插件, 用户只需在一处填 Key
-        assert pull.auth.get("key_ref") == "fuyao_api_key", f"{preset.id} 未复用 fuyao 凭据"
-
-        fanout = pull.fanout
-        assert fanout, f"{preset.id} 缺少两级拉取配方"
-        assert fanout["url"].startswith("https://"), f"{preset.id} fanout 缺少第二级 URL"
-        for key in ("param", "id_field", "member_id_field",
-                    "symbol_col", "name_col", "value_col"):
-            assert fanout.get(key), f"{preset.id} fanout 缺少 {key}"
-        assert fanout.get("separator"), f"{preset.id} fanout 缺少拼接符"
+        assert pull.url.endswith(f"/v1/ext_board?id={preset.id}"), f"{preset.id} 未指向中心"
+        assert pull.response_path == "", f"{preset.id} 中心响应是裸数组, response_path 应为空"
+        assert pull.auth and pull.auth.get("type") == "bearer", f"{preset.id} 缺少鉴权配置"
+        # 凭据复用客户端登录拿到的中心 API Key
+        assert pull.auth.get("key_ref") == "center_api_key", f"{preset.id} 未复用中心凭据"
+        # 反向聚合已在中心完成, 客户端不再逐板块 fanout
+        assert not pull.fanout, f"{preset.id} 不应再有 fanout"
 
 
 def test_ensure_builtin_presets_writes_complete_configs(tmp_path: Path) -> None:
-    """全新数据目录: 启动即落完整配方, 两张表都带 fanout。"""
+    """全新数据目录: 启动即落完整配方, 两张表都指向中心。"""
     asyncio.run(ensure_builtin_presets(tmp_path))
 
     store = ExtConfigStore(tmp_path)
@@ -57,8 +51,7 @@ def test_ensure_builtin_presets_writes_complete_configs(tmp_path: Path) -> None:
         config = store.get(cid)
         assert config is not None, f"{cid} 配置未创建"
         assert config.pull is not None, f"{cid} 出厂配方未写入"
-        assert config.pull.url, f"{cid} 第一级 URL 为空"
-        assert config.pull.fanout, f"{cid} 两级配方未写入"
+        assert config.pull.url.endswith(f"/v1/ext_board?id={cid}"), f"{cid} 未指向中心"
 
 
 # ------------------------------------------------------- 只播种一次 (不复活)
@@ -114,7 +107,7 @@ def test_ensure_builtin_presets_fills_empty_shell(tmp_path: Path) -> None:
 
     refreshed = ExtConfigStore(tmp_path).get("ext_gn_ths")
     assert refreshed is not None and refreshed.pull is not None
-    assert refreshed.pull.fanout, "空壳配置未被补齐为完整配方"
+    assert refreshed.pull.url.endswith("/v1/ext_board?id=ext_gn_ths"), "空壳配置未被补齐为完整配方"
 
 
 def test_ensure_builtin_presets_keeps_custom_user_pull(tmp_path: Path) -> None:
@@ -138,7 +131,7 @@ def test_ensure_builtin_presets_keeps_custom_user_pull(tmp_path: Path) -> None:
 
 
 def test_ensure_builtin_presets_replaces_retired_factory_pulls(tmp_path: Path) -> None:
-    """pull.url 命中历代废弃出厂值 → 替换为带 fanout 的当前配方。"""
+    """pull.url 命中历代废弃出厂值 / fuyao 域名 → 替换为中心当前配方。"""
     asyncio.run(ensure_builtin_presets(tmp_path))
     store = ExtConfigStore(tmp_path)
 
@@ -153,10 +146,30 @@ def test_ensure_builtin_presets_replaces_retired_factory_pulls(tmp_path: Path) -
 
             refreshed = ExtConfigStore(tmp_path).get(cid)
             assert refreshed is not None and refreshed.pull is not None
-            assert refreshed.pull.fanout, (
-                f"{cid} 旧出厂配方 {retired['url']} 未替换为带 fanout 的当前配方"
+            assert refreshed.pull.url.endswith(f"/v1/ext_board?id={cid}"), (
+                f"{cid} 旧出厂配方 {retired['url']} 未替换为中心配方"
             )
 
+
+def test_ensure_builtin_presets_replaces_fuyao_fanout_pull(tmp_path: Path) -> None:
+    """带 fanout 的 fuyao 两级配方也是出厂值 → 整体替换 (不能因有 fanout 就放过)。"""
+    asyncio.run(ensure_builtin_presets(tmp_path))
+    store = ExtConfigStore(tmp_path)
+    config = store.get("ext_gn_ths")
+    assert config is not None
+    config.pull = PullConfig(
+        url="https://fuyao.aicubes.cn/api/a-share-index/catalog/ths-index-list?tag=cn_concept",
+        enabled=True,
+        fanout={"url": "https://fuyao.aicubes.cn/api/a-share-index/constituents/ths-stock-list"},
+    )
+    store.upsert(config)
+
+    asyncio.run(ensure_builtin_presets(tmp_path))
+
+    refreshed = ExtConfigStore(tmp_path).get("ext_gn_ths")
+    assert refreshed is not None and refreshed.pull is not None
+    assert refreshed.pull.url.endswith("/v1/ext_board?id=ext_gn_ths")
+    assert not refreshed.pull.fanout
 
 def test_ensure_builtin_presets_syncs_retired_factory_description(tmp_path: Path) -> None:
     """description 命中出厂前缀 → 同步为当前文案; 用户自定义描述不动。"""

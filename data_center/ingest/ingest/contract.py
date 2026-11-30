@@ -80,7 +80,7 @@ SCHEMAS: dict[str, dict[str, pl.DataType]] = {
 
 # 瞬态数据集 (点目录): 盘中写, 收盘清理。不进 SCHEMAS 的分区契约,
 # 但列结构与正式表一致 —— 中心按同一 struct 解码。
-INTRADAY_DATASETS = ("index_minute", "intraday_minute")
+INTRADAY_DATASETS = ("index_minute", "intraday_minute", "etf_intraday_minute")
 
 
 def conform(df: pl.DataFrame, schema: dict[str, pl.DataType]) -> pl.DataFrame:

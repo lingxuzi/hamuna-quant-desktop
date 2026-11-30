@@ -62,34 +62,17 @@ for pkg in ("_polars_runtime_32", "_polars_runtime_compat"):
 # Polars 新 ABI 运行时由加载器选择，需显式收集子模块。
 hiddenimports += collect_submodules("polars")
 
-# ── 内置可选插件 (app/plugins/*) ─────────────────────────────────────
-# loader._load_builtin_plugins() 在文件系统扫 <_internal>/app/plugins/*/plugin.yaml,
-# entry 又是 importlib 字符串动态导入 — 两条链路静态分析都看不见, 必须双声明:
-# datas 把清单 yaml 落盘 (frozen 下 plugins_dir() 恰好解析到 _internal/app/plugins),
-# hiddenimports 把 provider/client 塞进 PYZ。
-# 注: 其他内置插件如需进桌面包, 仿照 fuyao 双声明添加。
+# ── 内置插件清单 (app/plugins/*/plugin.yaml) ─────────────────────────
+# loader._load_builtin_plugins() 是扫磁盘目录 + 读 plugin.yaml 来发现内置源的,
+# 对 PyInstaller 静态分析完全不可见。center 的 provider 走 registry 静态导入
+# (无需 hiddenimports), 但**清单文件必须落盘** —— 少了它 frozen 包里
+# plugins_dir() 扫不到任何子目录, 内置源不会注册, 客户端取不到数。
 datas += [
-    (str(ROOT / "backend" / "app" / "plugins" / "fuyao" / "plugin.yaml"), "app/plugins/fuyao"),
-    (str(ROOT / "backend" / "app" / "plugins" / "eltdx" / "plugin.yaml"), "app/plugins/eltdx"),
-]
-hiddenimports += [
-    "app.plugins.fuyao.provider",
-    "app.plugins.fuyao.client",
-    "app.plugins.eltdx.provider",
+    (str(ROOT / "backend" / "app" / "plugins" / "center" / "plugin.yaml"), "app/plugins/center"),
 ]
 
-# ── 内置数据源的运行库 (eltdx) ───────────────────────────────────
-# app/plugins/eltdx/client.py / app/services/us_overnight.py 用 __import__("eltdx")
-# 与函数内 import 动态加载, 静态分析看不见 —— 不显式收集, 冻结包里就没有它,
-# 桌面端内置数据源直接不可用, 而冻结包内根本装不了依赖 (用户只会看到一个点了
-# 必失败的「安装依赖」按钮)。eltdx 是后端主依赖 (backend/pyproject.toml)。
-# include_py_files=False: 源码已进 PYZ, 不必再当数据文件重复塞一份。
-# binaries 必须收: eltdx 的 Rust 核心是 _native.*.so, collect_all 会一并带上。
-if find_spec("eltdx") is not None:
-    d, b, h = collect_all("eltdx", include_py_files=False)
-    datas += d
-    binaries += b
-    hiddenimports += h
+# 其他按清单动态加载的插件 (entry 是 importlib 字符串) 须在此双声明:
+# datas 落 yaml + hiddenimports 落 provider/client。
 
 # ── 后端源码扩展 (app/custom/*) ──────────────────────────────────────
 # extensions/loader.py 运行时用 importlib.import_module + pkgutil.iter_modules
@@ -198,14 +181,6 @@ a = Analysis(
 )
 
 pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
-
-# 构建期硬断言: 内置数据源的运行库必须在 PYZ 里 (a.pure 条目 = (模块名, 源路径, 类型码))。
-# 收集声明被误删时在这里就炸, 而不是等用户装好客户端才发现内置源不可用。
-if not any(n == "eltdx" or n.startswith("eltdx.") for n in (e[0] for e in a.pure)):
-    raise SystemExit(
-        "eltdx 未打进 PYZ —— 桌面端内置数据源将不可用。"
-        "检查 packaging/hquant.spec 的收集声明, 以及构建环境的 eltdx 依赖。"
-    )
 
 exe = EXE(
     pyz,

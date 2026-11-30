@@ -946,7 +946,7 @@ export interface AiReviewReport {
   created_at: string
 }
 
-// ===== 龙虎榜 (fuyao 专有, 复盘页) =====
+// ===== 龙虎榜 (中心数据服务, 复盘页) =====
 export interface DragonTigerStockItem {
   /** 后端已归一 (缺失时由 ticker 推导); 旧缓存/异常数据源可能为 null, 消费方需兜底 */
   thscode: string | null
@@ -984,7 +984,7 @@ export interface DragonTigerPayload {
   hot_money?: { trade_date?: string | null; count?: number | null; hot_money_items?: DragonTigerHotMoney[] }
 }
 
-// ===== 盘前风向标 (fuyao 专有, 复盘页) =====
+// ===== 盘前风向标 (中心数据服务, 复盘页) =====
 export interface AuctionBenchmarkItem {
   thscode: string
   ticker?: string | null
@@ -4739,13 +4739,13 @@ export const api = {
   reviewReportsList: () =>
     request<{ reports: AiReviewReport[] }>('/api/market-recap/reports'),
 
-  /** 龙虎榜三榜 (fuyao 专有; 历史日按服务端缓存, 当日未发布自动回退上一期) */
+  /** 龙虎榜三榜 (中心数据服务; 历史日按服务端缓存, 当日未发布自动回退上一期) */
   dragonTiger: (date?: string) =>
     request<DragonTigerPayload>(
       `/api/market-recap/dragon-tiger${date ? `?date=${encodeURIComponent(date)}` : ''}`,
     ),
 
-  /** 盘前风向标 (fuyao 专有; 同花顺竞价筛选名单, 含当日/次日真实收益) */
+  /** 盘前风向标 (中心数据服务; 竞价筛选名单, 含当日/次日真实收益) */
   auctionBenchmark: (date?: string) =>
     request<AuctionBenchmarkPayload>(
       `/api/market-recap/auction-benchmark${date ? `?date=${encodeURIComponent(date)}` : ''}`,
@@ -5353,7 +5353,7 @@ export interface ExtPullAuth {
   param?: string
   /**
    * 复用已有凭据而非本表专属 Key: 值为 secrets.json 的字段名
-   * (如 "fuyao_api_key")。UI 不暴露, 但保存时必须原样带回, 否则会把
+   * (如数据源自己的 key_ref)。UI 不暴露, 但保存时必须原样带回, 否则会把
    * 出厂配方里的凭据引用抹掉。
    */
   key_ref?: string

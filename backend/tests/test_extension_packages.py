@@ -286,6 +286,9 @@ def test_full_app_registers_managed_packages_before_quote_service_starts(tmp_pat
     script = """
 from fastapi.testclient import TestClient
 from app.main import app, QuoteService
+# 本用例只关心扩展包注册时序; center 模式下未登录会 401, 关掉面板鉴权
+from app.services import auth as auth_service
+auth_service.is_configured = lambda: False
 original = QuoteService.boot_check
 def check_ready(self):
     assert app.state.extension_registry.frozen
@@ -302,6 +305,8 @@ with TestClient(app, base_url="http://localhost", client=("127.0.0.1", 12345)) a
     (tmp_path / ".env").write_text("")
     env = {**os.environ, "DATA_DIR": str(tmp_path), "STATIC_DIR": str(static_dir), "TICKFLOW_ENV_FILE": str(tmp_path / ".env"),
            "TICKFLOW_API_KEY": "", "AI_API_KEY": "",
+           # 客户端以中心为唯一行情源, CENTER_URL 必需 (启动期硬校验非空)。
+           "CENTER_URL": "http://center.test",
            "AUTH_PASSWORD": "", "WATCHDOG_ENABLED": "false", "BACKTEST_MATRIX_CACHE_PREWARM": "false"}
     result = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr[-3000:]

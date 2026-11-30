@@ -1,7 +1,7 @@
 """盘前风向标服务测试 (不依赖真实网络)。
 
 覆盖: 交易日回退、历史日 JSON 缓存命中与落盘、收益 enrich 数学 (当日oc/全天/次日)、
-fuyao 未配置降级、目标日失败 fallback_prev、彻底失败 no_data、AI 复盘摘要段。
+中心未配置降级、目标日失败 fallback_prev、彻底失败 no_data、AI 复盘摘要段。
 日期用 2026-08-26/27/28 (写作时为过去交易日), 与仓库既有绝对日期测试风格一致。
 """
 
@@ -14,7 +14,7 @@ from pathlib import Path
 import polars as pl
 import pytest
 
-from app.plugins.fuyao.client import FuyaoError
+from app.data_providers.base import ProviderRequestError as FuyaoError
 from app.services import auction_benchmark as ab
 
 
@@ -42,7 +42,7 @@ def data_dir(tmp_path: Path) -> Path:
 
 
 class _FakeProvider:
-    """记录调用; fail_dates 中的日期抛 FuyaoError。"""
+    """记录调用; fail_dates 中的日期抛 ProviderRequestError。"""
 
     def __init__(self, fail_dates: set[str] | None = None):
         self.calls: list[str | None] = []
@@ -78,7 +78,7 @@ def test_resolve_rolls_back_non_trading_day(data_dir):
 
 # ---- 状态与缓存 ----
 
-def test_source_unavailable_without_fuyao(data_dir, monkeypatch):
+def test_source_unavailable_without_center(data_dir, monkeypatch):
     monkeypatch.setattr(ab, "_provider", lambda: None)
     out = ab.get_auction_benchmark(data_dir, None)
     assert out["state"] == "source_unavailable"

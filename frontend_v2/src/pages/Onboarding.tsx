@@ -196,9 +196,8 @@ function WelcomeStep({ onNext, onSkip }: { onNext: () => void; onSkip: () => voi
 }
 
 // ===== Step 2: 配置数据源 =====
-// 两个条目行 = 各数据源的全部信息聚合 (名称 / 数据集 / 说明 / 操作):
-// 内置源装好依赖即可用 (免 Key), 第三方源 fuyao 填好密钥后启用。
-// 每项能力最终用哪个源, 由「设置 → 数据源」逐项选择, 本步只负责把源接通。
+// 内置行情源只有团队数据中心一台 (连接在客户端安装时配置好, 无需在此填写)。
+// 第三方源 (数据源插件) 在「设置 → 数据源」里添加; 本步只展示内置源能力。
 
 /** datasets 标签的中文名 (与能力注册表口径一致) */
 const DATASET_LABELS: Record<string, string> = {
@@ -212,63 +211,20 @@ const DATASET_LABELS: Record<string, string> = {
 }
 
 function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => void }) {
-  const qc = useQueryClient()
   const sources = useQuery({
     queryKey: QK.dataSources,
     queryFn: api.dataSources,
     staleTime: 60_000,
   })
 
-  const plugins = sources.data?.plugins ?? []
-  const easyPlugin = plugins.find(p => p.name === 'eltdx')
-  const fyPlugin = plugins.find(p => p.name === 'fuyao')
-
-  // 装依赖 (eltdx): 后端按插件声明的运行方式自动安装, 装完刷新插件清单
-  const [installMsg, setInstallMsg] = useState<string | null>(null)
-  const install = useMutation({
-    mutationFn: () => api.installPlugin('eltdx'),
-    onSuccess: (data) => {
-      qc.invalidateQueries({ queryKey: QK.dataSources })
-      qc.invalidateQueries({ queryKey: QK.capabilityMatrix })
-      qc.invalidateQueries({ queryKey: QK.capabilities })
-      setInstallMsg(data.install_ok
-        ? '依赖已装好，行情数据可用'
-        : (data.install_message || '安装未完成，请重试'))
-    },
-    onError: (e: Error) => setInstallMsg(`安装失败：${e.message}`),
-  })
-
-  // fuyao Key 配置 (先探后存): 验证通过才落盘
-  const [fyKey, setFyKey] = useState('')
-  const [fyExpanded, setFyExpanded] = useState(false)
-  const [fyError, setFyError] = useState<string | null>(null)
-  const [fyMsg, setFyMsg] = useState<string | null>(null)
-  const saveKey = useMutation({
-    mutationFn: (key: string) => api.savePluginKey('fuyao', key),
-    onSuccess: (data) => {
-      qc.invalidateQueries({ queryKey: QK.dataSources })
-      qc.invalidateQueries({ queryKey: QK.capabilityMatrix })
-      qc.invalidateQueries({ queryKey: QK.capabilities })
-      if (!data.ok) {
-        setFyError(data.error || (data.reason === 'invalid' ? '密钥验证失败，请检查后重试' : '保存失败，请重试'))
-        return
-      }
-      setFyKey('')
-      setFyExpanded(false)
-      setFyError(null)
-      setFyMsg('同花顺接口密钥已保存，财务能力默认使用同花顺接口；其他能力可在数据源页单独选择来源')
-    },
-    onError: (e: Error) => setFyError(`保存失败：${e.message}`),
-  })
-
-  const easyReady = !!easyPlugin?.available
-  const fyConfigured = !!fyPlugin?.api_key_masked
+  const builtin = sources.data?.builtin?.find(b => b.name === 'center')
+  const ready = !!builtin
 
   return (
     <div>
       <section className="thesis">
-        <h1>数据源与 <em>密钥</em></h1>
-        <p>内置源装好依赖即可用，第三方源填好密钥后启用。所有密钥仅存本机，保存前会先验证。</p>
+        <h1>数据源</h1>
+        <p>行情数据来自团队数据中心，已随客户端配置好，无需额外设置。</p>
       </section>
 
       {sources.isLoading ? (
@@ -278,84 +234,22 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
         </p>
       ) : (
         <div className="rowset mt-6">
-          {/* 内置源 (内部数据源): 装依赖即用 */}
           <div className="r">
             <div className="lab">
               <b>
-                内部数据源
+                团队数据中心
                 <span className="ml-1.5 text-[10px] font-normal text-muted/60">内置</span>
               </b>
               <div className="tag-row mt-1.5">
-                {(easyPlugin?.datasets ?? []).map(ds => <span key={ds}>{DATASET_LABELS[ds] ?? ds}</span>)}
+                {(builtin?.datasets ?? []).map(ds => <span key={ds}>{DATASET_LABELS[ds] ?? ds}</span>)}
               </div>
               <small>
-                内置直连行情源，提供日K、除权因子、实时行情、分钟K、五档盘口与全量分钟，无需密钥与计费。
+                团队统一取数的行情源，提供日K、除权因子、实时行情、分钟K、五档盘口、全量分钟、财务与标的维表。
               </small>
-              {!easyReady && <small>依赖尚未就绪，点「安装依赖」自动补齐（需几分钟）。</small>}
-              {installMsg && <p className="mt-1 text-[10.5px] text-bear">{installMsg}</p>}
+              {!ready && <small>未连接到数据中心，请检查客户端配置的服务器地址。</small>}
             </div>
             <div className="ctl">
-              <span className={cn('tb-chip', !easyReady && 'warn')}>{easyReady ? '已就绪' : '待安装依赖'}</span>
-              {!easyReady && (
-                <button type="button" className="ctl-btn ctl-sm pri" disabled={install.isPending} onClick={() => install.mutate()}>
-                  {install.isPending ? '安装中…' : '安装依赖'}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {/* 第三方源 (同花顺接口): 填密钥启用 */}
-          <div className="r">
-            <div className="lab">
-              <b>
-                同花顺接口
-                <span className="ml-1.5 text-[10px] font-normal text-muted/60">第三方</span>
-              </b>
-              <div className="tag-row mt-1.5">
-                {(fyPlugin?.datasets ?? []).map(ds => <span key={ds}>{DATASET_LABELS[ds] ?? ds}</span>)}
-              </div>
-              <small>
-                同花顺金融数据 API，补充财务数据。
-                {' · '}
-                <a href="https://fuyao.aicubes.cn" target="_blank" rel="noreferrer" className="text-accent hover:underline">
-                  前往官网申请密钥 ↗
-                </a>
-              </small>
-              {fyError && <p className="mt-1 text-[10.5px] text-danger">{fyError}</p>}
-              {fyMsg && <p className="mt-1 text-[10.5px] text-bear">{fyMsg}</p>}
-            </div>
-            <div className="ctl">
-              <span className={cn('tb-chip', !fyConfigured && 'warn')}>{fyConfigured ? '已配置' : '未配置'}</span>
-              {fyConfigured && !fyExpanded ? (
-                <>
-                  <code className="v">{fyPlugin?.api_key_masked}</code>
-                  <button type="button" className="ctl-btn ctl-sm" onClick={() => setFyExpanded(true)}>替换密钥</button>
-                </>
-              ) : (
-                <form
-                  className="flex items-center gap-2"
-                  onSubmit={e => {
-                    e.preventDefault()
-                    if (fyKey.trim() && !saveKey.isPending) saveKey.mutate(fyKey.trim())
-                  }}
-                >
-                  <input
-                    type="password"
-                    value={fyKey}
-                    onChange={e => { setFyKey(e.target.value); setFyError(null) }}
-                    placeholder="粘贴同花顺接口密钥"
-                    autoComplete="off"
-                    aria-label="同花顺接口密钥"
-                    className="ctl ctl-sm ctl-input min-w-0 flex-1"
-                  />
-                  <button type="submit" className="ctl-btn ctl-sm pri" disabled={!fyKey.trim() || saveKey.isPending}>
-                    {saveKey.isPending ? '验证中…' : '验证并保存'}
-                  </button>
-                  {fyConfigured && (
-                    <button type="button" className="ctl-btn ctl-sm ctl-ghost" onClick={() => setFyExpanded(false)}>取消</button>
-                  )}
-                </form>
-              )}
+              <span className={cn('tb-chip', !ready && 'warn')}>{ready ? '已就绪' : '未连接'}</span>
             </div>
           </div>
         </div>
@@ -363,7 +257,7 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
 
       <p className="mt-3 flex items-start gap-2 text-[10.5px] leading-[1.75] text-muted">
         <Puzzle aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0 text-accent/70" />
-        <span>内部数据源覆盖行情，同花顺接口补充财务数据；每个能力可在数据源页单独选择来源。</span>
+        <span>更多数据源可在「设置 → 数据源」以插件形式添加。</span>
       </p>
 
       <div className="foot">
@@ -378,7 +272,7 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
 // ===== Step 3: 能力路由检测结果 =====
 // 以能力路由矩阵呈现: 每个标准化数据集一行, 展示当前生效源与可用性,
 // 不再以单一数据源为中心 —— 各能力独立路由, 矩阵即真相。
-// 路由由后端按能力给出默认值 (行情类走内置源 eltdx, 财务走 fuyao),
+// 路由由后端按能力给出默认值 (行情类走内置的数据中心),
 // 本步只做展示: 哪个能力由哪个源提供、当前是否可用。想改来源去「设置 → 数据源」。
 
 function ResultStep({ onNext, onBack }: { onNext: () => void; onBack: () => void }) {
@@ -396,7 +290,7 @@ function ResultStep({ onNext, onBack }: { onNext: () => void; onBack: () => void
       <section className="thesis">
         <h1>能力路由 <em>检测</em></h1>
         <p>
-          下方是每项能力当前由哪个数据源提供、是否可用。默认行情类能力走内置源、财务走同花顺接口；后续可随时在「设置 → 数据源」按能力单独改选。
+          下方是每项能力当前由哪个数据源提供、是否可用。默认走内置的团队数据中心；后续可随时在「设置 → 数据源」按能力单独改选。
         </p>
       </section>
 

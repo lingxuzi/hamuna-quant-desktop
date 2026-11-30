@@ -397,7 +397,7 @@ export function ReviewPage() {
                   {/* ===== 涨 跌 分 布 · 8 档 (design/v2/22 的 .dist) ===== */}
                   <DistributionFig rows={data.distribution} />
 
-                  {/* ===== 龙虎榜 (fuyao 专有, 资金动向上下文; 复盘日联动) ===== */}
+                  {/* ===== 龙虎榜 (中心数据服务, 资金动向上下文; 复盘日联动) ===== */}
                   <DragonTigerCard date={dtDate} onOpenStock={setPreviewSymbol} />
 
                   {/* ===== 连 板 梯 队 (design/v2/22) ===== */}
@@ -1253,11 +1253,11 @@ function HistoryPanel({
 }
 
 // ================================================================
-// 龙虎榜卡片 (fuyao 专有) —— 资金动向上下文, 市场摘要条之下
+// 龙虎榜卡片 —— 资金动向上下文, 市场摘要条之下
 // 视觉对齐 MarketSummaryBar: 8x8 徽章 + rounded-card + surface 底。
 // 收起态: 奖杯徽章头部 + 净买/机构 Top3 排名药丸;
 // 展开态: 分段式三榜 tab, 股票表净买额带比例条, 游资席位带奖牌。
-// 状态: 当日未发布自动显示上一期 (fallback_prev); fuyao 未配置降级提示。
+// 状态: 当日未发布自动显示上一期 (fallback_prev); 中心未连通降级提示。
 // ================================================================
 type _DtTabKey = 'all' | 'org' | 'hot_money'
 const _DT_TABS: { key: _DtTabKey; label: string }[] = [
@@ -1523,16 +1523,16 @@ export function DragonTigerCard({ date, onOpenStock }: {
     )
   }
 
-  // fuyao 未配置:显式降级提示 (不用死区块, 给配置入口)
+  // 中心特色数据不可用:显式降级提示 (不用死区块, 给数据源入口)
   if (d?.state === 'source_unavailable') {
     return (
       <div className="flex items-center gap-3 border border-dashed border-border bg-surface/50 px-4 py-3">
         <span className="grid h-[28px] w-[28px] shrink-0 place-items-center border border-border bg-elevated/60">
           <Trophy className="h-3.5 w-3.5 text-muted/50" />
         </span>
-        <span className="text-[11px] text-muted">龙虎榜需要同花顺接口 (同花顺特色数据)</span>
+        <span className="text-[11px] text-muted">龙虎榜来自团队数据中心, 当前暂不可用</span>
         <Link to="/settings?tab=data-sources" className="ml-auto inline-flex items-center gap-0.5 text-[10px] text-accent hover:underline">
-          前往配置 <ChevronRight className="h-[12px] w-[12px]" />
+          查看数据源 <ChevronRight className="h-[12px] w-[12px]" />
         </Link>
       </div>
     )

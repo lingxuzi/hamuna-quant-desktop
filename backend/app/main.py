@@ -100,6 +100,16 @@ async def _application_lifespan(app: FastAPI):
         __version__,
     )
 
+    # 硬校验: 团队数据中心是客户端唯一内置行情源 (eltdx 已移除), CENTER_URL
+    # 是必需项。未配置直接退出, 不做「无中心也能开机但不取数」的温和降级 ——
+    # 那会让用户以为在用本地源, 实际全市场取数失败却不易察觉。
+    if not (settings.center_url or "").strip():
+        logger.error(
+            "CENTER_URL 未配置: 本客户端以团队数据中心为唯一行情源, 必须在 "
+            ".env 或环境变量中设置 CENTER_URL (如 http://10.126.126.18:3020)。",
+        )
+        raise SystemExit(2)
+
     # 同步路由线程池容量: Starlette 默认 40, 本地多标签页/自动刷新与长计算
     # 路由并存时容易排队。调大只影响空闲线程上限 (按需创建), 无常驻代价。
     try:

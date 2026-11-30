@@ -25,6 +25,7 @@ var (
 		store.DatasetDaily, store.DatasetDailyIndex, store.DatasetDailyETF,
 		store.DatasetMinute, store.DatasetMinuteETF,
 		store.DatasetMinuteIndex, store.DatasetIntradayMinute,
+		store.DatasetETFIntradayMin,
 		store.DatasetDepth5,
 	}
 	singleDatasets = []string{

@@ -411,7 +411,7 @@ export function ConceptAnalysis() {
           />
           <PresetFetchState
             title="暂无概念数据"
-            hint="从同花顺获取概念分类数据后即可使用概念板块"
+            hint="从团队数据中心获取概念分类数据后即可使用概念板块"
             isLoading={fetchMutation.isPending}
             error={fetchMutation.error}
             onFetch={() => fetchMutation.mutate()}
@@ -524,7 +524,7 @@ export function ConceptAnalysis() {
           ) : needsConceptFetch ? (
             <PresetFetchState
               title="未获取概念数据"
-              hint="内置概念数据源已就绪，点击下方按钮从同花顺获取概念分类数据"
+              hint="点击下方按钮从团队数据中心获取概念分类数据"
               isLoading={fetchMutation.isPending}
               error={fetchMutation.error}
               onFetch={() => fetchMutation.mutate()}
@@ -576,7 +576,7 @@ function ConceptBand({
       <div>
         <span className="k">概 念 总 数</span>
         <span className="v">{total}</span>
-        <small>同花顺概念 · 一只股票可属多个</small>
+        <small>概念分类 · 一只股票可属多个</small>
       </div>
       <div>
         <span className="k">前 五 概 念</span>

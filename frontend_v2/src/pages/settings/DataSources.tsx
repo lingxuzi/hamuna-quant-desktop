@@ -791,7 +791,7 @@ export function SettingsDataSourcesPanel({ highlight }: { highlight?: string } =
                   <div className="ml-auto flex shrink-0 items-center gap-1">
                     {pluginUnavailable ? (
                       // 安装/卸载按钮只对"纯依赖型"插件(runtime≠none 且无 api_key_env)显示;
-                      // 带 Key 配置的插件不可用时, 卡片本身可点击进详情配 Key(如 fuyao 缺 Key 时)。
+                      // 带 Key 配置的插件不可用时, 卡片本身可点击进详情配 Key。
                       plugin?.origin !== 'external' && plugin?.runtime !== 'none' && !plugin?.api_key_env && (
                         installing ? (
                           <span className="inline-flex items-center gap-1 text-[10px] text-accent">

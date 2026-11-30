@@ -46,7 +46,7 @@ describe('buildProviderRouting', () => {
       CAPS,
     )
     expect(routing.adj_factor_provider).toBe(BUILTIN_PROVIDER)
-    expect(routing.financial_data_provider).toBe('fuyao')
+    expect(routing.financial_data_provider).toBe(BUILTIN_PROVIDER)
   })
 
   it('每个可路由字段都被覆盖 (防止再漏能力)', () => {
@@ -64,7 +64,7 @@ describe('buildProviderRouting', () => {
       CAPS,
     )
     expect(routing.adj_factor_provider).toBe(DEMO)
-    expect(routing.financial_data_provider).toBe('fuyao')
+    expect(routing.financial_data_provider).toBe(BUILTIN_PROVIDER)
     expect(Object.keys(routing).sort()).toEqual([...ALL_FIELDS].sort())
   })
 
@@ -81,10 +81,9 @@ describe('buildProviderRouting', () => {
     expect(Object.keys(routing).sort()).toEqual([...ALL_FIELDS].sort())
   })
 
-  it('默认路由覆盖全部字段: 行情跟内置源, 财务跟 fuyao', () => {
+  it('默认路由覆盖全部字段: 全部跟随内置源', () => {
     expect(Object.keys(DEFAULT_ROUTING).sort()).toEqual([...ALL_FIELDS].sort())
-    expect(DEFAULT_ROUTING.financial_data_provider).toBe('fuyao')
-    for (const field of ALL_FIELDS.filter(f => f !== 'financial_data_provider')) {
+    for (const field of ALL_FIELDS) {
       expect(DEFAULT_ROUTING[field], `field ${field}`).toBe(BUILTIN_PROVIDER)
     }
   })

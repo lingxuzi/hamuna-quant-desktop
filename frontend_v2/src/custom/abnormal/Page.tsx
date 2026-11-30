@@ -195,20 +195,20 @@ function AuctionView({ onOpenStock }: {
     retry: 1,
   })
 
-  // fuyao 未配置: 整个 tab 的统一引导态 (风向标与全市场扫描都依赖 fuyao),
+  // 中心特色数据不可用: 整个 tab 的统一引导态 (风向标与全市场扫描都依赖它),
   // 不再展示零散的降级卡/占位卡 — 与偏移 tab「监控未开启」空态同款式
   if (q.data?.state === 'source_unavailable') {
     return (
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="m-auto max-w-md border border-border bg-surface p-8 text-center">
           <Compass className="mx-auto h-[20px] w-[20px] text-accent" />
-          <div className="mt-3 font-serif text-[16px] font-medium text-foreground">竞价数据源未配置</div>
+          <div className="mt-3 font-serif text-[16px] font-medium text-foreground">竞价数据暂不可用</div>
           <p className="mx-auto mt-2 max-w-[38ch] text-[11.5px] leading-[1.75] text-secondary">
-            竞价异动 (同花顺盘前风向标与全市场竞价扫描) 依赖同花顺接口,
-            复盘页的龙虎榜同样来自该数据源。在「设置 → 数据源」配置同花顺接口密钥后即可使用。
+            竞价异动 (盘前风向标与全市场竞价扫描) 与复盘页的龙虎榜都来自团队数据中心。
+            请确认已登录数据中心, 且中心已完成当日的盘后同步。
           </p>
           <Link to="/settings?tab=data-sources" className="ctl-btn ctl-sm pri mt-4">
-            前往配置数据源
+            查看数据源
             <ChevronRight className="h-3.5 w-3.5" />
           </Link>
         </div>
@@ -269,7 +269,7 @@ function BenchmarkCard({ q, onOpenStock }: {
     )
   }
 
-  // source_unavailable (fuyao 未配置) 由 AuctionView 统一引导态处理, 此处不再分支
+  // source_unavailable (中心未连通) 由 AuctionView 统一引导态处理, 此处不再分支
 
   if (!d || d.state === 'no_data') {
     return (

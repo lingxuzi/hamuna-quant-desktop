@@ -1,23 +1,18 @@
 """内置数据源注册表 —— 内置 provider 类的唯一真相源。
 
-内置源 = 随应用分发、无需用户额外配置的行情源。当前内置源是 eltdx
-(通达信 7709 协议直连, 实现见 app/plugins/eltdx)。
-
-eltdx 同时保留 app/plugins/eltdx/plugin.yaml: 那份清单承载「安装依赖」
-按钮所需的 runtime/requirements 与能力声明 (datasets/usage_notes), 但 provider
-类由本注册表提供 —— 加载器不再从插件清单里动态 import 它, 避免同一个类出现
-两个真相源。
+内置源 = 随应用分发、无需用户额外配置的行情源。当前唯一内置源是 center
+(团队数据中心插件, 实现见 app/plugins/center)。eltdx 内置源已移除: 客户端
+以数据中心为唯一行情来源, CENTER_URL 是必需项 (启动期硬校验)。
 
 实例仍由 app.data_providers.custom.loader 持有 (ManagedProvider 负责热替换与
-在途请求保护); 本模块只回答「哪个名字对应哪个类」。
+在途请求保护); 本模块只回答「哪个名字对应哪个类」。数据源插件 (tdxquant/
+自定义) 机制不变, 它们仍通过插件清单动态加载。
 """
 from __future__ import annotations
 
 from app.plugins.center.provider import CenterProvider
-from app.plugins.eltdx.provider import ElTdxProvider
 
 _PROVIDERS = {
-    "eltdx": ElTdxProvider,
     "center": CenterProvider,
 }
 

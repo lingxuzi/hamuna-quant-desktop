@@ -28,6 +28,7 @@ import logging
 from datetime import datetime, time as dtime
 from pathlib import Path
 
+from ingest import fuyao
 from ingest.client import ElTdxClient, ElTdxError
 from ingest.clock import CN_TZ, cn_now, cn_today, is_weekend
 from ingest.normalize import symbol_to_eltdx
@@ -103,7 +104,40 @@ def _next_weekday_open(now: datetime) -> str:
     return f"{d.isoformat()} 09:30"
 
 
+# 整年日历 (客户端 ``data_integrity`` 要「任意历史日」的判定, 当日 is_trading_day
+# 不够用)。扶摇日历很稀疏, 6 小时复取一次即可; 拿不到就沿用上次 (stale-while-error)。
+_DAYS_CACHE: tuple[float, list[str]] = (0.0, [])
+_DAYS_REFRESH_S = 6 * 3600.0
+
+
+def trading_days() -> list[str]:
+    """近一年交易日 ``["YYYY-MM-DD", ...]``; 未配扶摇 key / 取数失败 → []。"""
+    import time as _time
+
+    global _DAYS_CACHE
+    fetched_at, cached = _DAYS_CACHE
+    if cached and _time.monotonic() - fetched_at < _DAYS_REFRESH_S:
+        return cached
+    if not fuyao.configured():
+        return cached
+    try:
+        with fuyao.FuyaoClient() as client:
+            items = client._get("/api/a-share/calendar/trading-days", {}).get("item") or []
+    except fuyao.FuyaoError as e:
+        logger.warning("交易日历拉取失败, 沿用上次: %s", e)
+        return cached
+    days = []
+    for it in items:
+        raw = str(it.get("date") or "")
+        if len(raw) == 8 and raw.isdigit():
+            days.append(f"{raw[:4]}-{raw[4:6]}-{raw[6:]}")
+    if days:
+        _DAYS_CACHE = (_time.monotonic(), days)
+    return days
+
+
 def run_once(data_dir: Path, client: ElTdxClient) -> dict:
     payload = verdict(client)
+    payload["days"] = trading_days()
     write_json(payload, data_dir / "trading_calendar.json")
     return payload

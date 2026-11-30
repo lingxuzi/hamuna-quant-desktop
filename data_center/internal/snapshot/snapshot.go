@@ -27,12 +27,13 @@ type Data struct {
 
 	// 资产维度（指数 / ETF）。指数日K 563 只 × 258 天 ≈ 5.8 万行，ETF 65 天
 	// ≈ 11 万行 —— 相比股票日K 562 万行可以忽略，但单独成 Vec 才能按资产路由。
-	DailyIndex     *Vec[store.DailyRow]
-	DailyETF       *Vec[store.DailyRow]
-	MinuteETF      *Vec[store.MinuteRow]
-	MinuteIndex    *Vec[store.MinuteRow] // 盘中瞬态；收盘后为空
-	IntradayMinute *Vec[store.MinuteRow] // 盘中瞬态；收盘后为空
-	AdjETF         []store.AdjFactorRow
+	DailyIndex        *Vec[store.DailyRow]
+	DailyETF          *Vec[store.DailyRow]
+	MinuteETF         *Vec[store.MinuteRow]
+	MinuteIndex       *Vec[store.MinuteRow] // 盘中瞬态；收盘后为空
+	IntradayMinute    *Vec[store.MinuteRow] // 盘中瞬态；收盘后为空
+	IntradayMinuteETF *Vec[store.MinuteRow] // ETF 盘中瞬态；收盘后为空
+	AdjETF            []store.AdjFactorRow
 
 	// 小表也放进快照。以前 instruments/financial 每个请求现读 parquet:
 	// 维表 12.8ms、metrics 23.6ms —— 6s 轮询下等于每分钟几十次无谓解码,
@@ -59,18 +60,19 @@ type Snapshot struct {
 	lastErr atomic.Pointer[error]
 
 	// 分区级缓存：只重读 mtime 变了的分区。只在 mu 保护下访问。
-	dailyParts       *partStore[store.DailyRow]
-	dailyIndexParts  *partStore[store.DailyRow]
-	dailyETFParts    *partStore[store.DailyRow]
-	minuteParts      *partStore[store.MinuteRow]
-	minuteETFParts   *partStore[store.MinuteRow]
-	minuteIndexParts *partStore[store.MinuteRow]
-	intradayMinParts *partStore[store.MinuteRow]
-	depth5Parts      *partStore[store.Depth5Row]
-	adjMTime         time.Time
-	adjRows          []store.AdjFactorRow
-	adjETFMTime      time.Time
-	adjETFRows       []store.AdjFactorRow
+	dailyParts          *partStore[store.DailyRow]
+	dailyIndexParts     *partStore[store.DailyRow]
+	dailyETFParts       *partStore[store.DailyRow]
+	minuteParts         *partStore[store.MinuteRow]
+	minuteETFParts      *partStore[store.MinuteRow]
+	minuteIndexParts    *partStore[store.MinuteRow]
+	intradayMinParts    *partStore[store.MinuteRow]
+	intradayETFMinParts *partStore[store.MinuteRow]
+	depth5Parts         *partStore[store.Depth5Row]
+	adjMTime            time.Time
+	adjRows             []store.AdjFactorRow
+	adjETFMTime         time.Time
+	adjETFRows          []store.AdjFactorRow
 
 	// 单文件小表：按 mtime 判断要不要重读。
 	instrumentsMTime    time.Time
@@ -85,18 +87,19 @@ type Snapshot struct {
 
 func New(root string) *Snapshot {
 	s := &Snapshot{
-		root:             root,
-		cat:              store.NewCatalog(root),
-		dailyParts:       newPartStore[store.DailyRow](),
-		dailyIndexParts:  newPartStore[store.DailyRow](),
-		dailyETFParts:    newPartStore[store.DailyRow](),
-		minuteParts:      newPartStore[store.MinuteRow](),
-		minuteETFParts:   newPartStore[store.MinuteRow](),
-		minuteIndexParts: newPartStore[store.MinuteRow](),
-		intradayMinParts: newPartStore[store.MinuteRow](),
-		depth5Parts:      newPartStore[store.Depth5Row](),
-		financialMTime:   make(map[string]time.Time),
-		financial:        make(map[string][]map[string]any),
+		root:                root,
+		cat:                 store.NewCatalog(root),
+		dailyParts:          newPartStore[store.DailyRow](),
+		dailyIndexParts:     newPartStore[store.DailyRow](),
+		dailyETFParts:       newPartStore[store.DailyRow](),
+		minuteParts:         newPartStore[store.MinuteRow](),
+		minuteETFParts:      newPartStore[store.MinuteRow](),
+		minuteIndexParts:    newPartStore[store.MinuteRow](),
+		intradayMinParts:    newPartStore[store.MinuteRow](),
+		intradayETFMinParts: newPartStore[store.MinuteRow](),
+		depth5Parts:         newPartStore[store.Depth5Row](),
+		financialMTime:      make(map[string]time.Time),
+		financial:           make(map[string][]map[string]any),
 	}
 	s.ptr.Store(&Data{LoadedAt: time.Now()})
 	return s
@@ -131,6 +134,14 @@ func NewTestSnapshotWithFinancial(tables map[string][]map[string]any) *Snapshot 
 func NewTestSnapshotDated(stock, index *Vec[store.DailyRow]) *Snapshot {
 	s := New("")
 	s.ptr.Store(&Data{Daily: stock, DailyIndex: index, LoadedAt: time.Now()})
+	return s
+}
+
+// NewTestSnapshotETF 仅供测试：塞入 ETF 正式分钟与 ETF 盘中瞬态两条向量，
+// 验证 /v1/full_minute?asset=etf 的「瞬态优先、正式兜底」路由。
+func NewTestSnapshotETF(formal, intraday *Vec[store.MinuteRow]) *Snapshot {
+	s := New("")
+	s.ptr.Store(&Data{MinuteETF: formal, IntradayMinuteETF: intraday, LoadedAt: time.Now()})
 	return s
 }
 
@@ -219,6 +230,14 @@ func (s *Snapshot) load() (*Data, error) {
 	if tparts, perr := s.intradayMinParts.build(s.cat, store.DatasetIntradayMinute, true,
 		func(r *store.MinuteRow) string { return r.Symbol }); perr == nil {
 		d.IntradayMinute = newVec(tparts, func(r *store.MinuteRow) int32 {
+			return int32(r.Datetime / microsPerDay)
+		})
+	}
+
+	// ETF 当日瞬态分钟：/v1/full_minute?asset=etf 优先读它
+	if tparts, perr := s.intradayETFMinParts.build(s.cat, store.DatasetETFIntradayMin, true,
+		func(r *store.MinuteRow) string { return r.Symbol }); perr == nil {
+		d.IntradayMinuteETF = newVec(tparts, func(r *store.MinuteRow) int32 {
 			return int32(r.Datetime / microsPerDay)
 		})
 	}

@@ -287,7 +287,7 @@ def _build_user_prompt(overview: dict, news: list[dict], focus: str, lhb_context
         _build_sector_block(overview.get("industry_rank"), "行业"),
     ]
 
-    # 龙虎榜资金动向 (fuyao 数据源, 摘要自带数据日期; 无数据源/失败时为空不占段)
+    # 龙虎榜资金动向 (数据中心抓取, 摘要自带数据日期; 无数据源/失败时为空不占段)
     if lhb_context:
         parts.extend([
             "",
@@ -295,7 +295,7 @@ def _build_user_prompt(overview: dict, news: list[dict], focus: str, lhb_context
             lhb_context,
         ])
 
-    # 盘前风向标 (fuyao 竞价筛选名单 + 当日实际表现对照; 失败为空不占段)
+    # 盘前风向标 (数据中心竞价名单 + 当日实际表现对照; 失败为空不占段)
     if bench_context:
         parts.extend([
             "",
@@ -405,12 +405,12 @@ async def recap_market_stream(
     try:
         from app.services.ai_provider import stream_ai_text
 
-        # 龙虎榜摘要 (fuyao 专有): 拉取失败/未配置 → 空串, 复盘主流程不受影响
+        # 龙虎榜摘要 (数据中心抓取): 拉取失败/未配置 → 空串, 复盘主流程不受影响
         from app.services import dragon_tiger as dragon_tiger_svc
 
         lhb_ctx = dragon_tiger_svc.build_recap_context(repo.store.data_dir)
 
-        # 盘前风向标摘要 (fuyao 专有): 失败/未配置 → 空串
+        # 盘前风向标摘要 (数据中心抓取): 失败/未配置 → 空串
         from app.services import auction_benchmark as auction_benchmark_svc
 
         bench_ctx = auction_benchmark_svc.build_recap_context(repo.store.data_dir)

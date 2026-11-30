@@ -18,12 +18,10 @@
     用户自己调过频率的不碰。
   - 拉取失败只记 warning, 不阻断启动 (保持「没数据也能跑」)。
 
-数据来源 (概念/行业共用 fuyao 同花顺指数接口):
-  - 板块清单: /api/a-share-index/catalog/ths-index-list (tag=cn_concept / industry)
-  - 板块成分: /api/a-share-index/constituents/ths-stock-list (单板块一次)
-  接口方向为「板块→股票」, fanout 反转为「股票→板块名清单」。
-  鉴权复用 fuyao 行情插件同一凭据 (auth.key_ref = fuyao_api_key), 用户只需
-  在一处填 Key。全量约 390+320 次成分股调用, 8 并发可承受。
+数据来源 (概念/行业共用): 团队数据中心 ``/v1/ext_board?id=<表 id>``。
+  反向聚合 (板块→股票 → 股票→板块清单) 由中心 ingest 完成, 客户端一次
+  GET 拿回全市场扁平表, 不再逐板块调 710 次上游。
+  鉴权复用客户端登录拿到的中心 API Key (auth.key_ref = center_api_key)。
 
 接入点: app.main.lifespan → ensure_builtin_presets(store.data_dir)
 """
@@ -42,18 +40,14 @@ from app.services.fs_utils import atomic_write_text
 
 logger = logging.getLogger(__name__)
 
-# fuyao 同花顺指数接口 (鉴权 X-api-key, 信封 {code, message, data:{item:[...]}})
+# 历史出厂源 (扶摇同花顺指数接口) —— 仅用于识别存量出厂配置并迁移, 不再请求。
 _FUYAO_BASE = "https://fuyao.aicubes.cn"
 _FUYAO_CATALOG_PATH = "/api/a-share-index/catalog/ths-index-list"
-_FUYAO_CONSTITUENTS_PATH = "/api/a-share-index/constituents/ths-stock-list"
-# 成分股逐板块拉取: 全量 710 次调用, 8 并发 + 单板块失败重试 1 次 (实测无 429)
-_FUYAO_CONCURRENCY = 8
-_FUYAO_TIMEOUT_S = 20.0
-_FUYAO_BOARD_RETRIES = 1
-# 复用 fuyao 行情插件的凭据 (secrets.json: fuyao_api_key / 环境变量 FUYAO_API_KEY)
-_FUYAO_KEY_REF = "fuyao_api_key"
+# 复用登录拿到的中心 API Key (secrets.json: center_api_key / 环境变量 CENTER_API_KEY)
+_CENTER_KEY_REF = "center_api_key"
+_CENTER_TIMEOUT_S = 30.0
 # 出厂拉取频率: 7 天一轮。板块成分变动很慢 (同花顺行业/概念分类通常按月调整),
-# 每天全量 710 次成分股调用纯属浪费。
+# 中心每天重算一次, 客户端跟着抓一次全市场扁平表已足够。
 _FACTORY_SCHEDULE_MINUTES = 7 * 24 * 60
 # 历代出厂频率 (每天) —— 存量出厂配置的降频迁移依据
 _RETIRED_FACTORY_SCHEDULE_MINUTES = 1440
@@ -68,9 +62,15 @@ _SEED_MARKER = ".builtin_presets_seeded"
 # 预设定义: 字段结构 + 完整拉取配方
 # ---------------------------------------------------------------------------
 
-def _fuyao_auth() -> dict:
-    """fuyao 鉴权: X-api-key 头, 凭据复用行情插件的 fuyao_api_key。"""
-    return {"type": "header", "header": "X-api-key", "key_ref": _FUYAO_KEY_REF}
+def _center_base() -> str:
+    """中心地址 (Settings.center_url)。中心是唯一内置源, 正常必配。"""
+    from app.config import settings
+
+    return (settings.center_url or "").strip().rstrip("/")
+
+def _center_auth() -> dict:
+    """中心鉴权: Bearer 中心 API Key (登录时写入 secrets.json 的 center_api_key)。"""
+    return {"type": "bearer", "header": "Authorization", "key_ref": _CENTER_KEY_REF}
 
 
 def _concept_preset() -> ExtConfig:
@@ -91,32 +91,17 @@ def _concept_preset() -> ExtConfig:
             ExtField("股票简称", "string", "股票简称"),
             ExtField("所属概念", "string", "所属概念"),
         ],
-        description="同花顺概念分类 (fuyao 同花顺指数接口; 拉取配方见「拉取」页, 可照抄接自有源)",
+        description="同花顺概念分类 (团队数据中心分发; 拉取配方见「拉取」页, 可照抄接自有源)",
         symbol_map={"type": "mapped", "col": "股票代码"},
         code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
         pull=PullConfig(
-            url=f"{_FUYAO_BASE}{_FUYAO_CATALOG_PATH}?tag=cn_concept",
+            url=f"{_center_base()}/v1/ext_board?id=ext_gn_ths",
             method="GET",
-            response_path="data.item",
-            auth=_fuyao_auth(),
-            timeout_seconds=int(_FUYAO_TIMEOUT_S),
+            response_path="",
+            auth=_center_auth(),
+            timeout_seconds=int(_CENTER_TIMEOUT_S),
             schedule_minutes=_FACTORY_SCHEDULE_MINUTES,
             enabled=True,
-            fanout={
-                "url": f"{_FUYAO_BASE}{_FUYAO_CONSTITUENTS_PATH}",
-                "param": "thscode",
-                "id_field": "thscode",
-                "label_field": "name",
-                "items_path": "data.item",
-                "member_id_field": "thscode",
-                "member_label_field": "name",
-                "symbol_col": "股票代码",
-                "name_col": "股票简称",
-                "value_col": "所属概念",
-                "separator": ";",
-                "concurrency": _FUYAO_CONCURRENCY,
-                "retries": _FUYAO_BOARD_RETRIES,
-            },
         ),
     )
 
@@ -124,7 +109,7 @@ def _concept_preset() -> ExtConfig:
 def _industry_preset() -> ExtConfig:
     """扩展行业 (ext_hy_ths)。
 
-    fuyao 为扁平板块清单, 无一/二/三级层级路径, 单级粒度。
+    中心分发的是扁平板块清单, 无一/二/三级层级路径, 单级粒度。
     输出 schema: 股票代码 / 股票简称 / 所属同花顺行业 / symbol / code
     """
     return ExtConfig(
@@ -138,32 +123,17 @@ def _industry_preset() -> ExtConfig:
             ExtField("股票简称", "string", "股票简称"),
             ExtField("所属同花顺行业", "string", "所属同花顺行业"),
         ],
-        description="同花顺行业分类 (fuyao 同花顺指数接口, 扁平板块无层级; 拉取配方见「拉取」页)",
+        description="同花顺行业分类 (团队数据中心分发, 扁平板块无层级; 拉取配方见「拉取」页)",
         symbol_map={"type": "mapped", "col": "股票代码"},
         code_map={"type": "computed", "from": "symbol", "method": "strip_exchange"},
         pull=PullConfig(
-            url=f"{_FUYAO_BASE}{_FUYAO_CATALOG_PATH}?tag=industry",
+            url=f"{_center_base()}/v1/ext_board?id=ext_hy_ths",
             method="GET",
-            response_path="data.item",
-            auth=_fuyao_auth(),
-            timeout_seconds=int(_FUYAO_TIMEOUT_S),
+            response_path="",
+            auth=_center_auth(),
+            timeout_seconds=int(_CENTER_TIMEOUT_S),
             schedule_minutes=_FACTORY_SCHEDULE_MINUTES,
             enabled=True,
-            fanout={
-                "url": f"{_FUYAO_BASE}{_FUYAO_CONSTITUENTS_PATH}",
-                "param": "thscode",
-                "id_field": "thscode",
-                "label_field": "name",
-                "items_path": "data.item",
-                "member_id_field": "thscode",
-                "member_label_field": "name",
-                "symbol_col": "股票代码",
-                "name_col": "股票简称",
-                "value_col": "所属同花顺行业",
-                "separator": "-",
-                "concurrency": _FUYAO_CONCURRENCY,
-                "retries": _FUYAO_BOARD_RETRIES,
-            },
         ),
     )
 
@@ -180,18 +150,17 @@ def get_preset(config_id: str) -> ExtConfig | None:
     return None
 
 
-# 历代出厂 pull 配方指纹 — 仅比对 url + fanout 是否存在, 命中即视为未改过的出厂值。
+# 历代出厂 pull 配方指纹 — 命中即视为未改过的出厂值。
 # 换源/改配方后, 老用户的出厂配置需要整体替换为新配方; 用户自己填过 URL 的不动。
+# 凡是指向历史出厂源的 (整个 fuyao 域名) 都算出厂值 —— 用户不可能手打这个地址,
+# 带 fanout 的两级配方也是出厂值, 不能因为「有 fanout」就当成自定义放过。
 _RETIRED_FACTORY_PULLS: dict[str, tuple[dict, ...]] = {
     "ext_gn_ths": (
         # 换源前的自维护种子源
         {"url": "https://shy313.com/api/plugins/market_flow/exports/ths-concepts"},
-        # 过渡期的 fuyao 目录标记 (无 fanout, 拉不到成分股)
-        {"url": f"{_FUYAO_BASE}{_FUYAO_CATALOG_PATH}?tag=cn_concept"},
     ),
     "ext_hy_ths": (
         {"url": "https://shy313.com/api/plugins/market_flow/exports/ths-industries"},
-        {"url": f"{_FUYAO_BASE}{_FUYAO_CATALOG_PATH}?tag=industry"},
     ),
 }
 # 出厂 description 前缀 (历代文案) — 命中则同步为当前文案, 用户自定义描述不动
@@ -206,16 +175,24 @@ def _is_retired_factory_pull(config_id: str, pull: PullConfig | None) -> bool:
 
     True 的三种情形:
       - pull 为 None / 空 URL: 出厂空壳 (#199 之后、本次改动之前的形态)
-      - URL 命中历代出厂源, 且未带 fanout (换源前的种子源 / 只有目录的过渡配方)
-    用户自定义过 URL 或已带 fanout 的配置一律 False (绝不覆盖)。
+      - URL 落在历史出厂源域名内 (fuyao, 含带 fanout 的两级配方)
+      - URL 是中心配方但没有 fanout 且地址与当前出厂不符 (中心地址变更)
+      - URL 命中历代出厂源指纹, 且未带 fanout
+    其余带 fanout 的配置视为用户自建, 一律 False (绝不覆盖)。
     """
     if pull is None:
         return True
     url = (pull.url or "").strip()
     if not url:
         return True   # 空 URL 的空壳配置: 由出厂空壳演进而来, 需补齐
+    if url.startswith(_FUYAO_BASE):
+        return True   # 历史出厂源整域退役 (含带 fanout 的两级配方)
     if pull.fanout:
-        return False  # 已带两级配方 (当前形态或用户自建), 不碰
+        return False  # 其余带 fanout 的两级配方 = 用户自建, 不碰
+    factory = get_preset(config_id)
+    if factory is not None and factory.pull is not None \
+            and "/v1/ext_board" in url and url != factory.pull.url:
+        return True   # 中心地址变更: 出厂 URL 跟着换
     return any(url == retired["url"] for retired in _RETIRED_FACTORY_PULLS.get(config_id, ()))
 
 

@@ -240,7 +240,11 @@ def revoke_session(token: str) -> None:
 
 
 def is_valid_session(token: str) -> bool:
-    """检查会话是否有效(存在且未过期)。过期则清理。"""
+    """检查会话是否有效(存在且未过期)。过期则清理。
+
+    center 模式额外要求 center_api_key 仍在: 中心吊销/删除账号后 key 被清,
+    旧会话必须随之作废, 否则会拿不到数据却仍显示已登录(是集中认证的语义缺口)。
+    """
     if not token:
         return False
     with _lock:
@@ -251,7 +255,12 @@ def is_valid_session(token: str) -> bool:
             _sessions.pop(token, None)
             _persist_sessions_locked()
             return False
-        return True
+    if mode() == "center":
+        from app import secrets_store
+
+        if not (secrets_store.load().get("center_api_key") or "").strip():
+            return False
+    return True
 
 
 def _persist_sessions_locked() -> None:

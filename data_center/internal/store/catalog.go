@@ -61,6 +61,8 @@ func (c *Catalog) DatasetDir(dataset string) string {
 		return filepath.Join(c.root, ".index_minute")
 	case DatasetIntradayMinute:
 		return filepath.Join(c.root, ".intraday_minute")
+	case DatasetETFIntradayMin:
+		return filepath.Join(c.root, ".etf_intraday_minute")
 	case DatasetDepth5:
 		return filepath.Join(c.root, "depth5")
 	case DatasetFinancial:

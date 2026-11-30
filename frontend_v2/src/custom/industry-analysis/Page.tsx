@@ -433,7 +433,7 @@ export function IndustryAnalysis() {
           />
           <PresetFetchState
             title="暂无行业数据"
-            hint="从同花顺获取行业分类数据后即可使用行业板块"
+            hint="从团队数据中心获取行业分类数据后即可使用行业板块"
             isLoading={fetchMutation.isPending}
             error={fetchMutation.error}
             onFetch={() => fetchMutation.mutate()}
@@ -594,7 +594,7 @@ export function IndustryAnalysis() {
           ) : needsIndustryFetch ? (
             <PresetFetchState
               title="未获取行业数据"
-              hint="内置行业数据源已就绪，点击下方按钮从同花顺获取行业分类数据"
+              hint="点击下方按钮从团队数据中心获取行业分类数据"
               isLoading={fetchMutation.isPending}
               error={fetchMutation.error}
               onFetch={() => fetchMutation.mutate()}

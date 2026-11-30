@@ -27,26 +27,20 @@ def test_spec_declares_custom_extensions():
     assert '"app/custom"' in SPEC_CODE
 
 
-def test_spec_declares_builtin_plugin_fuyao():
-    """fuyao 插件双声明不被回归 (同类动态发现问题, 见 spec 内注释)。"""
-    assert "app.plugins.fuyao.provider" in SPEC_CODE
-    assert "app/plugins/fuyao" in SPEC_CODE
+def test_spec_has_no_retired_builtin_plugin():
+    """eltdx / fuyao 已下线, 打包清单不得再把它们塞进包里。"""
+    assert "app.plugins.fuyao" not in SPEC_CODE
+    assert "app.plugins.eltdx" not in SPEC_CODE
 
 
-def test_spec_declares_builtin_plugin_eltdx():
-    """eltdx 清单 + provider 双声明不被回归 (与 fuyao 同一处理方式)。"""
-    assert "app.plugins.eltdx.provider" in SPEC_CODE
-    assert '"plugins" / "eltdx" / "plugin.yaml"' in SPEC_CODE  # 源路径必须指向现存目录
+def test_spec_ships_center_plugin_manifest():
+    """center 的 plugin.yaml 必须落盘。
 
-
-def test_spec_collects_eltdx_runtime():
-    """内置数据源的运行库必须进冻结包。
-
-    app/plugins/eltdx/client.py 用 __import__("eltdx") 动态加载, 静态分析看不见 ——
-    不显式收集则桌面端内置数据源不可用, 而冻结包内装不了依赖 (用户只会看到一个
-    点了必失败的「安装依赖」按钮)。eltdx 的 Rust 核心在 binaries 里, 一并收集。
+    loader._load_builtin_plugins() 靠扫目录 + 读 manifest 发现内置源, 静态分析
+    看不见。缺了它冻结包里一个内置源都注册不上, 客户端启动即取不到数据。
     """
-    assert 'collect_all("eltdx"' in SPEC_CODE
+    assert 'app" / "plugins" / "center" / "plugin.yaml"' in SPEC_CODE
+    assert '"app/plugins/center"' in SPEC_CODE
 
 
 def test_installer_launches_desktop_only_once():

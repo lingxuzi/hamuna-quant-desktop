@@ -75,7 +75,7 @@ def _client_ip(request: Request) -> str:
 def _check_login_rate_limit(ip: str) -> None:
     """登录失败限流检查, 触发则抛 429。锁定过期后重置计数(重新给 5 次机会)。"""
     with _fail_lock:
-        count, until = _fail_counter.get(ip, (0, 0.0))
+        _count, until = _fail_counter.get(ip, (0, 0.0))
         now = time.time()
         if until > now:
             wait = int(until - now)
@@ -223,20 +223,15 @@ def _login_center(req: LoginIn, request: Request, response: Response) -> dict:
 
 @router.post("/register")
 def register(req: RegisterIn, request: Request, response: Response) -> dict:
-    """注册中心账号 (仅 center 模式; 仅本机/内网, 防公网滥用注册)。
+    """注册中心账号 (仅 center 模式)。
 
-    注册成功即登录: 中心下发 API Key → 落盘 → 建本地会话。
+    客户端是用户装在本机的桌面应用, 来源天然是回环地址, 不做公网门禁;
+    滥用风险由中心侧限流/邀请码兜底。注册成功即登录: 下发 API Key → 落盘 → 建会话。
     """
     if auth.mode() != "center":
         raise HTTPException(status_code=410, detail="当前为本地密码模式, 不支持注册")
 
     ip = _client_ip(request)
-    if not _is_local_network(ip):
-        logger.warning("register rejected from non-local ip: %s", ip)
-        raise HTTPException(
-            status_code=403,
-            detail="注册仅允许本机或内网访问,请通过 SSH/本地浏览器操作",
-        )
     _check_login_rate_limit(ip)
 
     try:

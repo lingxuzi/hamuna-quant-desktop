@@ -707,19 +707,25 @@ _CAL_FAKE_2026_09 = {
 }  # 2026-09-25(五)~09-27(日) 中秋休市, 09-28(一) 开市
 
 
+from app.data_providers import custom as di_sources
+
 @pytest.fixture(autouse=True)
-def _no_trading_calendar_by_default():
+def _no_trading_calendar_by_default(monkeypatch):
     """默认把模块级日历缓存置为「过期」: 既有用例维持周几近似语义 (CI 无
-    fuyao → 探测即回退, 零外部依赖); 日历相关用例自行写入 fake 日历。
+    中心 → 探测即回退, 零外部依赖); 日历相关用例自行写入 fake 日历。
     (fetched_at=0.0 表示 TTL 已过, 不用 time.monotonic — 本文件顶部
     `from datetime import time` 会遮蔽标准库 time。)"""
     saved = di._CAL
     di._CAL = (0.0, None)
+    # 探测出口也默认关掉: _CAL 新鲜时不会探测, 过期就会真连中心拉日历。
+    saved_custom = di_sources
+    monkeypatch.setattr(di_sources, "is_custom_provider", lambda name: False)
     yield
     di._CAL = saved
+    di_sources.is_custom_provider = saved_custom.is_custom_provider
 
 
-def _patch_fuyao_calendar(monkeypatch, days):
+def _patch_center_calendar(monkeypatch, days):
     fake = SimpleNamespace(
         is_custom_provider=lambda name: True,
         get_provider=lambda name: SimpleNamespace(trading_days=lambda: set(days)),
@@ -747,7 +753,7 @@ def _recent_trading_day_before(day: date) -> date:
 
 def test_candidate_days_excludes_market_holiday(monkeypatch):
     """中秋休市日不得进候选日; 真实交易日保留; 今天被严格排除。"""
-    _patch_fuyao_calendar(monkeypatch, _CAL_FAKE_2026_09)
+    _patch_center_calendar(monkeypatch, _CAL_FAKE_2026_09)
     got = _candidate_days(date(2026, 9, 28), 7)
     assert date(2026, 9, 25) not in got
     assert date(2026, 9, 24) in got
@@ -755,7 +761,7 @@ def test_candidate_days_excludes_market_holiday(monkeypatch):
 
 
 def test_candidate_days_falls_back_to_weekday_without_calendar(monkeypatch):
-    """未配置 fuyao apikey → 直接降级周几近似 (近似会把节假日误报为缺失日)。"""
+    """未配置中心 → 直接降级周几近似 (近似会把节假日误报为缺失日)。"""
     fake = SimpleNamespace(is_custom_provider=lambda name: False)
     monkeypatch.setattr(app.data_providers, "custom", fake)
     got = _candidate_days(date(2026, 9, 28), 7)
@@ -766,12 +772,12 @@ def test_candidate_days_falls_back_to_weekday_without_calendar(monkeypatch):
 
 
 def test_calendar_fetch_failure_serves_last_known(monkeypatch):
-    """fuyao 抖动时沿用上次成功结果 (stale-while-error), 不退回周几近似。"""
-    _patch_fuyao_calendar(monkeypatch, _CAL_FAKE_2026_09)
+    """中心抖动时沿用上次成功结果 (stale-while-error), 不退回周几近似。"""
+    _patch_center_calendar(monkeypatch, _CAL_FAKE_2026_09)
     assert _trading_calendar() == _CAL_FAKE_2026_09
 
     def _boom():
-        raise RuntimeError("fuyao down")
+        raise RuntimeError("center down")
 
     fake = SimpleNamespace(
         is_custom_provider=lambda name: True,
@@ -784,7 +790,7 @@ def test_calendar_fetch_failure_serves_last_known(monkeypatch):
 
 def test_scan_no_false_missing_when_etf_lags_over_holiday(tmp_path, monkeypatch):
     """端到端: ETF 表停在休市前最后一个交易日 + 日历可用 → 扫描不误报 missing。"""
-    _patch_fuyao_calendar(monkeypatch, _CAL_FAKE_2026_09)
+    _patch_center_calendar(monkeypatch, _CAL_FAKE_2026_09)
     for day in (date(2026, 9, 22), date(2026, 9, 23), date(2026, 9, 24)):
         _write_daily_partition(tmp_path, "kline_etf_daily", day, None)
     assert scan_recent_integrity(tmp_path, today=date(2026, 9, 28)) == []

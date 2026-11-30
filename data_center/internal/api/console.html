@@ -49,11 +49,17 @@
   .tag.admin { background: #24405f; color: #a9cdff; }
   .tag.user { background: #23503d; color: #9fe6c0; }
   .tag.revoked { background: #5a2a24; color: #ffb3a5; }
+  .tag.running { background: #4a3a12; color: #ffd98a; }
+  .jobs { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; padding: 14px 16px; }
+  .jobs button { height: 34px; padding: 0 12px; overflow: hidden; text-overflow: ellipsis; }
+  .jobs button.ghost:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+  .jobs button.busy { background: var(--warn); color: #1a1406; }
+  .msg { padding: 0 16px 14px; font-size: 12px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>
 </head>
 <body>
 <h1>数据中心控制台</h1>
-<p class="hint">本页只读取运行状态；数据同步与表结构管理不在此服务。</p>
+<p class="hint">查看运行状态并手动触发一次数据同步；表结构管理不在此服务。</p>
 
 <div class="bar">
   <input id="token" type="password" placeholder="管理令牌 (全局 CENTER_TOKEN)" autocomplete="off">
@@ -63,6 +69,7 @@
 </div>
 
 <div class="cards" id="cards"></div>
+<section><h2>手动同步</h2><div class="jobs" id="jobs"></div><div class="msg" id="jobsmsg"></div></section>
 <section><h2>本地数据</h2><div id="datasets"></div></section>
 <section><h2>内存快照</h2><div id="snapshot"></div></section>
 <section><h2>客户端</h2><div id="clients"></div></section>
@@ -190,6 +197,81 @@
     $('users').innerHTML = html;
   }
 
+  // 手动同步：按钮清单来自服务端 (ingest 的 TASKS), 页面不另抄一份。
+  var TASK_LABELS = {
+    instruments: '维表', daily_pipeline: '日K全量', depth_finalize: '盘口定版',
+    minute_history: '分钟历史', trading_calendar: '交易日历', premarket: '盘前',
+    us_overnight: '美股夜盘', financial: '财务', dragon_tiger: '龙虎榜',
+    auction_benchmark: '竞价风向标', board_membership: '概念行业'
+  };
+  var STATE_LABELS = { queued: '排队中', running: '运行中', succeeded: '已完成', failed: '失败' };
+  var jobTimer = null;
+
+  function authHeaders() {
+    return { 'Authorization': 'Bearer ' + tokenEl.value.trim() };
+  }
+
+  function renderJobs(status) {
+    var jobs = status.jobs || {};
+    $('jobs').innerHTML = (status.allowed || []).map(function (name) {
+      var job = jobs[name] || {};
+      var busy = job.state === 'running' || job.state === 'queued';
+      var label = TASK_LABELS[name] || name;
+      return '<button class="ghost' + (busy ? ' busy' : '') + '" data-task="' + esc(name) + '"' +
+        (busy ? ' disabled' : '') + ' title="' + esc(label + '：' + (STATE_LABELS[job.state] || '未运行')) +
+        '">' + esc(busy ? label + '·' + STATE_LABELS[job.state] : label) + '</button>';
+    }).join('') || '<div class="empty">取数服务未上报任务清单</div>';
+
+    var lines = (status.allowed || []).map(function (name) {
+      var job = jobs[name];
+      if (!job) return null;
+      var head = (TASK_LABELS[name] || name) + ' ' + (STATE_LABELS[job.state] || job.state);
+      if (job.finished_at) head += ' · ' + fmtTime(job.finished_at);
+      if (job.seconds != null) head += ' · ' + job.seconds + 's';
+      if (job.message) head += ' · ' + job.message;
+      return '<div class="' + (job.state === 'failed' ? 'err' : '') + '" title="' + esc(head) + '">' +
+        esc(head) + '</div>';
+    }).filter(Boolean);
+    $('jobsmsg').innerHTML = lines.join('') || '点击任务立即执行一次，任务在取数服务内后台运行。';
+
+    // 只在有任务在跑时轮询, 空闲时不打扰服务端。
+    var busy = Object.keys(jobs).some(function (k) {
+      return jobs[k].state === 'running' || jobs[k].state === 'queued';
+    });
+    if (busy && !jobTimer) jobTimer = setInterval(fetchJobs, 3000);
+    if (!busy && jobTimer) { clearInterval(jobTimer); jobTimer = null; }
+  }
+
+  function fetchJobs() {
+    if (!tokenEl.value.trim()) return;
+    fetch('/v1/admin/jobs', { headers: authHeaders() })
+      .then(function (res) {
+        if (!res.ok) throw new Error('任务状态不可用 (HTTP ' + res.status + ')');
+        return res.json();
+      })
+      .then(renderJobs)
+      .catch(function (e) { $('jobsmsg').innerHTML = '<span class="err">' + esc(e.message) + '</span>'; });
+  }
+
+  function startTask(name) {
+    $('jobsmsg').textContent = '正在提交 ' + (TASK_LABELS[name] || name) + ' …';
+    fetch('/v1/admin/jobs/' + encodeURIComponent(name), { method: 'POST', headers: authHeaders() })
+      .then(function (res) {
+        return res.json().then(function (d) {
+          if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+          if (d.ok === false) throw new Error(d.message || '未受理');
+          return d;
+        });
+      })
+      .then(function (d) { $('jobsmsg').textContent = d.message || '已受理'; fetchJobs(); })
+      .catch(function (e) { $('jobsmsg').innerHTML = '<span class="err">' + esc(e.message) + '</span>'; });
+  }
+
+  $('jobs').addEventListener('click', function (e) {
+    var btn = e.target.closest('button[data-task]');
+    if (btn && !btn.disabled) startTask(btn.getAttribute('data-task'));
+  });
+
   var loading = false;
   function load() {
     if (loading) return;
@@ -210,6 +292,7 @@
       .then(function (d) {
         renderCards(d); renderDatasets(d); renderSnapshot(d); renderClients(d); renderUsers(d);
         $('stamp').textContent = '更新于 ' + fmtTime(d.generated_at);
+        fetchJobs();
       })
       .catch(function (e) { $('stamp').textContent = e.message; })
       .finally(function () { loading = false; $('load').disabled = $('refresh').disabled = false; });

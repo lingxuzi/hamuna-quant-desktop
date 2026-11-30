@@ -409,7 +409,7 @@ _warned_invalid: set[tuple[str, str]] = set()
 def _validated_provider(raw: str, pref_key: str, default: str) -> str:
     """数据源偏好白名单校验。非法/已卸载的源回退该能力的默认源并告警。
 
-    静默回退曾让「配了 fuyao 却全程走免费档」无从排查 (fuyao 事件的
+    静默回退曾让「配了自定义源却全程走内置源」无从排查 (fuyao 事件的
     定位难点之一): 回退必须留痕 —— 但只留一次 (见 _warned_invalid)。
 
     已下线的源 (旧版本留下的 'tickflow' 之类) 顺手写回默认源: 留着它
@@ -442,8 +442,8 @@ def _validated_provider(raw: str, pref_key: str, default: str) -> str:
 def _default_provider() -> str:
     """默认行情源 — 复用 capabilities.primary_provider() 的单一口径。
 
-    切流由配置 ``CENTER_PRIMARY`` 控制, 代码不改: 打开且中心已配置 → center,
-    否则 eltdx。两处（这里与能力矩阵）共用同一函数, 永不漂移。
+    客户端以 center 为唯一内置行情源 (eltdx 内置源已移除), 两处（这里与能力矩阵）
+    共用同一函数, 永不漂移。
 
     先判可用性再给默认值, 不走 _validated_provider 的告警路径 —— 否则插件
     没装时每次 getter 调用都刷一条 warning。用户显式选过的源仍走校验。
@@ -506,18 +506,11 @@ def get_realtime_data_provider() -> str:
 
 
 def _default_financial_provider() -> str:
-    """财务默认源: fuyao 已加载则 fuyao, 否则空串 (无可用源)。
+    """财务默认源: 内置源 center。
 
-    与 capabilities._default_financial_provider() 同口径 —— 矩阵是展示真相源,
-    两处不一致会出现「默认列显示 fuyao 而实际路由空」。
+    与 capabilities._default_financial_provider() 同口径 —— 矩阵是展示真相源。
     """
-    try:
-        from app.data_providers import custom as custom_sources
-        if "fuyao" in custom_sources.names():
-            return "fuyao"
-    except Exception:  # noqa: BLE001
-        pass
-    return ""
+    return _default_provider()
 
 
 def get_financial_provider() -> str:

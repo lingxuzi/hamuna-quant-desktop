@@ -848,7 +848,7 @@ class QuoteService:
             provider = custom_sources.get_provider(provider_name)
             records = provider.get_realtime()
             # 指数补充: A 股快照通常不含指数。插件可选实现
-            # get_realtime_indices(symbols) 用独立端点补拉 (如 fuyao 指数快照);
+            # get_realtime_indices(symbols) 用独立端点补拉 (中心指数快照);
             # 未实现的源指数缓存为空, 由日K兜底接管。
             replace_index_cache = True
             requested_index_symbols: set[str] = set()
@@ -1116,7 +1116,7 @@ class QuoteService:
         ] if c in df.columns]
         if not keep or "symbol" not in keep:
             return pl.DataFrame()
-        # 整列 null = 数据源未提供该字段 (如 fuyao 的 turnover_rate/amplitude 显式置 None),
+        # 整列 null = 数据源未提供该字段 (如中心对 turnover_rate/amplitude 显式置 None),
         # 必须丢弃: 下游 compute_enriched_today 对这些列是「列存在即直接采用」,
         # 转发全空列会跳过回退计算, 当日换手/振幅将永远为空且每轮实时覆写自锁
         keep = [c for c in keep if c == "symbol" or df[c].null_count() < len(df)]
@@ -1216,7 +1216,7 @@ class QuoteService:
     def _holiday_gate(self) -> bool:
         """交易日探针门控: 确定休市 → False (停止轮询, 含 final 定版)。
 
-        探针未知 (None, 未配置 fuyao 且行情源不可用/开盘缓冲窗内) → True,
+        探针未知 (None, 未配置中心且行情源不可用/开盘缓冲窗内) → True,
         维持周几近似现状行为。探针是纯读, 不落盘; 休市结论带 TTL 定期复探,
         误判自愈。首次判定变化打一条日志, 避免每拍刷屏。
         """
@@ -2112,7 +2112,7 @@ class QuoteService:
                 daily_ohlcv = daily_df.select([c for c in ohlcv_cols if c in daily_df.columns])
                 # 实时快照的换手率/前收盘等补充字段必须一起算: 全量路径的输入只取
                 # OHLCV 时, 换手率只能靠维表股本反算 —— 股本缺失的部署 (内置源/
-                # fuyao 都不提供) 会让 turnover_rate 整列 null, 依赖换手率与市值的
+                # 中心都不提供) 会让 turnover_rate 整列 null, 依赖换手率与市值的
                 # 策略直接筛不出任何标的。
                 if quote_extra is not None and not quote_extra.is_empty():
                     daily_ohlcv = daily_ohlcv.join(quote_extra, on="symbol", how="left")

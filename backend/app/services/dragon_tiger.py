@@ -1,7 +1,7 @@
-"""龙虎榜数据服务 (fuyao 专有) — 复盘页卡片 + AI 复盘上下文。
+"""龙虎榜数据服务 (扶摇数据经数据中心) — 复盘页卡片 + AI 复盘上下文。
 
-非路由数据集: 直接经 custom_sources 调 fuyao provider;
-fuyao 未配置时返回 source_unavailable 状态, 前端降级提示。
+非路由数据集: 直接经 custom_sources 调 center provider (中心盘后抓一份);
+中心未配置时返回 source_unavailable 状态, 前端降级提示。
 
 数据契约 (实测 2026-08, 文档的 limit_reason/amount 实际不返回):
 - 三榜一次取齐: all/org 为股票表 (org 额外带机构 4 字段), hot_money 为席位表
@@ -47,7 +47,7 @@ def _local_trading_days(data_dir: Path) -> list[date_cls]:
 
 
 def resolve_trade_date(data_dir: Path, target: date_cls | None) -> date_cls | None:
-    """目标日 → ≤目标日的最近本地交易日。None 或本地无更早分区 → None (由 fuyao 默认)。
+    """目标日 → ≤目标日的最近本地交易日。None 或本地无更早分区 → None (由中心默认)。
 
     目标日早于全部本地分区 (极老的历史复盘) → 原样返回, 由调用方试显式日期,
     失败如实报 no_data, 不静默给错日期的数据。
@@ -68,15 +68,16 @@ def _prev_trading_day(data_dir: Path, d: date_cls) -> date_cls | None:
 
 
 def _provider():
+    """特色数据源 = 数据中心 (榜单由中心盘后抓一次)。未配置中心则不可用。"""
     from app.data_providers import custom as custom_sources
 
-    if not custom_sources.is_custom_provider("fuyao"):
+    if not custom_sources.is_custom_provider("center"):
         return None
-    return custom_sources.get_provider("fuyao")
+    return custom_sources.get_provider("center")
 
 
 def _fetch_boards(provider, d: date_cls) -> dict:
-    """三榜取齐。任一榜失败抛 FuyaoError (整日失败, 不留半套缓存)。"""
+    """三榜取齐。任一榜失败抛 ProviderRequestError (整日失败, 不留半套缓存)。"""
     return {
         bt: _boards_of(provider, bt, d.isoformat()) for bt in _BOARDS
     }
@@ -99,7 +100,7 @@ _TICKER_RE = re.compile(r"^(\d{6})(?:\.[A-Za-z]{2})?$")
 def derive_thscode(ticker: object) -> str | None:
     """由 ticker 推导带市场后缀的 thscode (如 002731 → 002731.SZ)。
 
-    fuyao 对退市整理期股 / B 股返回的 thscode 可能为 null (ticker 有值),
+    上游对退市整理期股 / B 股返回的 thscode 可能为 null (ticker 有值),
     不能把 null 透传给前端 (各消费方按 string 契约使用)。规则:
       6xxxxx / 900xxx (沪B)         → .SH
       0xxxxx / 3xxxxx / 200xxx(深B)  → .SZ
@@ -189,7 +190,7 @@ def _load_cache(path: Path) -> dict | None:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    # 旧版本写入的缓存可能已含 thscode=null (fuyao 退市/B股数据), 读回时同样规范化
+    # 旧版本写入的缓存可能已含 thscode=null (退市/B股数据), 读回时同样规范化
     return normalize_payload(data) if isinstance(data, dict) else None
 
 
@@ -204,9 +205,9 @@ def get_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
     """取龙虎榜 (三榜)。返回给前端的统一容器。
 
     state: ok (正常) | fallback_prev (当日未发布, 已回退上一期并带上一期数据)
-          | source_unavailable (未配置 fuyao) | no_data (拉取失败)
+          | source_unavailable (未配置数据中心) | no_data (拉取失败)
     """
-    # 无目标日 → 最近本地交易日 (走缓存判定; 本地无任何分区才让 fuyao 自取默认)
+    # 无目标日 → 最近本地交易日 (走缓存判定; 本地无任何分区才让中心自取默认)
     if target is None:
         days = _local_trading_days(data_dir)
         target = max(days) if days else None
@@ -223,9 +224,9 @@ def get_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
     if provider is None:
         return {"state": "source_unavailable"}
 
-    from app.plugins.fuyao.client import FuyaoError
+    from app.data_providers.base import ProviderRequestError
 
-    # 日期未知 (target=None / 本地无分区) → 省略 date 让 fuyao 取最近已发布交易日
+    # 日期未知 (target=None / 本地无分区) → 省略 date 让中心取最近已发布交易日
     explicit = trade_date.isoformat() if trade_date is not None else None
     try:
         raw = {bt: _boards_of(provider, bt, explicit) for bt in _BOARDS}
@@ -244,7 +245,7 @@ def get_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
             with contextlib.suppress(OSError):
                 _store_cache(_cache_path(data_dir, actual), payload)
         return payload
-    except FuyaoError as e:
+    except ProviderRequestError as e:
         # 显式日期失败 (当日未发布 / 边界日) → 回退上一交易日一次
         if trade_date is not None:
             prev = _prev_trading_day(data_dir, trade_date)
@@ -266,7 +267,7 @@ def get_dragon_tiger(data_dir: Path, target: date_cls | None = None) -> dict:
                         _store_cache(_cache_path(data_dir, prev), {**base, "state": "ok"})
                     return {**base, "state": "fallback_prev",
                             "requested_date": explicit}
-                except FuyaoError:
+                except ProviderRequestError:
                     pass
         logger.warning("龙虎榜拉取失败: %s", e)
         return {"state": "no_data", "message": str(e)}

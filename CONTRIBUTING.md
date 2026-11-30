@@ -127,7 +127,7 @@ Data sources are already pluginized. Any general feature must access data throug
 - Supported datasets include but are not limited to `daily`, `adj_factor`, `minute`, `full_minute` (intraday full-market minute persistence), `realtime`, `depth5`, and `financial`. New datasets must first define a clear input/output contract.
 - Providers are responsible for converting vendor fields, units, dates, and symbol formats into the internal standard format.
 - Upper-layer services depend on standard fields and capability declarations, not on vendor response structures.
-- The built-in source is `eltdx` (registered in `backend/app/data_providers/registry.py`); its provider class is imported from the registry, never by importing the plugin module directly. `fuyao` is a plugin source and may supplement any capability it declares, but must not affect other providers.
+- The built-in source is `center` (registered in `backend/app/data_providers/registry.py`); its provider class is imported from the registry, never by importing the plugin module directly. Any other plugin source may supplement the capabilities it declares, but must not affect other providers.
 - When a provider lacks a capability, the system must clearly indicate it, skip the feature, or fail closed. Silently switching to wrong data or wrong semantics is forbidden.
 - Plugin load failures, missing fields, and empty data must have isolation tests. They must not cause application startup failure or make other data sources unavailable.
 - New data source adapters must update the corresponding contract in `docs/custom-data-source.md` or `docs/plugin-development.md`.
@@ -142,7 +142,7 @@ The capability matrix (the registry in `backend/app/data_providers/capabilities.
 - Each capability is routed independently. Follow-on/derived special values are forbidden (`same_as_daily` has been removed). Legacy invalid preference values self-heal via preference getter fallback instead of migration.
 - Boundary notes: intraday monitoring is backed by the minute capability (`intraday_monitor_support`); there is no separate intraday capability. Both the `full_minute` (full minute data) and `depth5` datasets are open for plugin declaration. `depth5` is routed independently and does not fall back across sources on failure.
 - Realtime indices are a product-level fixed contract and do not go through the routing matrix: the display layer (sidebar index strip, market overview) is fixed to the four core indices (`backend/app/services/index_const.py` is the single source of truth: SSE Composite / SZSE Component / ChiNext / STAR Composite). Backend consumers and the frontend Layout reference the same definition without creating copies. The index page is retained, but its symbols are fixed to the four core indices (no all-index search/browsing; `/api/index/list` and `/api/index/search` have been removed). Sidebar index multi-select configuration has been removed, along with the related preferences (`realtime_index_symbols`/`sidebar_index_symbols`/`indices_nav_pinned`/`realtime_pull_index`/`realtime_index_mode`). Monitoring rule index symbols are unrestricted — quote_service merges the four core indices with indices from enabled rules into an explicit pull list.
-- Custom-source index supplement protocol: A-share snapshots generally do not include indices (fuyao's tested behavior has no indices; indices live on a separate endpoint). Providers may implement an optional method `get_realtime_indices(symbols) -> list[dict] | None` (record structure identical to `realtime`); quote_service duck-types this call in the custom-source branch to supplement. `None` means the request failed and the last valid index cache is kept; `[]` means the request succeeded but returned no data; if unimplemented, the source index cache stays empty and local daily K-lines take over as fallback. fuyao index snapshots have coupled-failure semantics — a request mixed with unknown codes fails entirely, so plugins must filter unsupported suffixes first (e.g. `.BJ`).
+- Custom-source index supplement protocol: A-share snapshots generally do not include indices; indices usually live on a separate endpoint. Providers may implement an optional method `get_realtime_indices(symbols) -> list[dict] | None` (record structure identical to `realtime`); quote_service duck-types this call in the custom-source branch to supplement. `None` means the request failed and the last valid index cache is kept; `[]` means the request succeeded but returned no data; if unimplemented, the source index cache stays empty and local daily K-lines take over as fallback. Some upstreams fail the whole batch when unknown codes are mixed in — plugins must filter unsupported suffixes first (e.g. `.BJ`).
 
 ## 5. Domain-Specific Requirements
 
@@ -561,7 +561,7 @@ The measure of following this guide is not how much documentation is written, bu
 - 支持的数据集包括但不限于 `daily`、`adj_factor`、`minute`、`full_minute`（盘中全市场分钟落盘）、`realtime`、`depth5`、`financial`；新增数据集应先定义清晰的输入输出契约。
 - provider 负责把供应商字段、单位、日期和代码格式转换为内部标准格式。
 - 上层服务依赖标准字段和能力声明，不依赖供应商响应结构。
-- 内置源是 `eltdx`（注册于 `backend/app/data_providers/registry.py`）；provider 类一律从注册表取，不得直接 import 插件模块。`fuyao` 是插件源，可补充它声明的任意能力，但不得影响其他 provider。
+- 内置源是 `center`（注册于 `backend/app/data_providers/registry.py`）；provider 类一律从注册表取，不得直接 import 插件模块。其他插件源可补充它声明的任意能力，但不得影响其他 provider。
 - provider 缺少某项能力时，应明确提示、跳过该功能或 fail-closed；禁止静默换用错误数据或错误口径。
 - 插件加载失败、字段缺失和空数据必须有隔离测试，不能导致应用启动失败或其他数据源不可用。
 - 新增数据源适配应同步更新 `docs/custom-data-source.md` 或 `docs/plugin-development.md` 中对应契约。
@@ -576,7 +576,7 @@ The measure of following this guide is not how much documentation is written, bu
 - 每个能力独立路由，禁止跟随/派生特殊值（`same_as_daily` 已下线）；存量非法偏好值由 preferences getter 回退默认自愈，不做迁移。
 - 边界注记：分时监控由分钟能力兜底（`intraday_monitor_support`），不单设分时能力；`full_minute`（全量分钟）和 `depth5` 数据集均已开放插件声明。`depth5` 独立路由且失败时不跨源回退。
 - 实时指数为产品级固定契约，不走路由矩阵：展示层（侧栏指数条、市场总览）固定核心四只（`backend/app/services/index_const.py` 单一权威：上证/深成/创业板/科创综指），后端各消费方与前端 Layout 引用同一份定义不建副本；指数页保留但标的固定为核心四只（无全指数搜索/浏览，`/api/index/list`、`/api/index/search` 已下线）；侧栏指数多选配置已下线，相关偏好（`realtime_index_symbols`/`sidebar_index_symbols`/`indices_nav_pinned`/`realtime_pull_index`/`realtime_index_mode`）已删除。监控规则的指数标的不受限——quote_service 把核心四只 + 启用规则的指数并入显式拉取。
-- 自定义源指数补充协议：A 股快照普遍不含指数（fuyao 实测无指数，指数在其独立端点）。provider 可实现可选方法 `get_realtime_indices(symbols) -> list[dict] | None`（record 结构与 realtime 一致），quote_service 在自定义源分支鸭子类型调用补拉；`None` 表示请求失败，保留上轮有效指数缓存，`[]` 表示成功但无数据；未实现的源指数缓存为空，由本地日K兜底接管。fuyao 指数快照有连坐语义——请求混入未知代码整批失败，插件侧必须先行过滤不支持的后缀（如 `.BJ`）。
+- 自定义源指数补充协议：A 股快照普遍不含指数（指数通常在独立端点）。provider 可实现可选方法 `get_realtime_indices(symbols) -> list[dict] | None`（record 结构与 realtime 一致），quote_service 在自定义源分支鸭子类型调用补拉；`None` 表示请求失败，保留上轮有效指数缓存，`[]` 表示成功但无数据；未实现的源指数缓存为空，由本地日K兜底接管。部分上游有连坐语义——请求混入未知代码整批失败，插件侧必须先行过滤不支持的后缀（如 `.BJ`）。
 
 ## 5. 领域专项要求
 

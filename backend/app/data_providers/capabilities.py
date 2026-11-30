@@ -116,24 +116,15 @@ class CapabilityDenied(Exception):
 # ---------------------------------------------------------------------------
 
 def primary_provider() -> str:
-    """内置默认行情源: center(切流开关打开且已配置) → eltdx → 空串。
+    """内置行情源: center 已加载则恒返回 "center", 否则空串。
 
-    单一口径, preferences._default_provider() 复用本函数, 两处永不漂移。
-    切流 = 改配置 ``CENTER_PRIMARY=true``, 不改代码; 默认仍是 eltdx。
+    客户端以团队数据中心为唯一内置行情源 (eltdx 内置源已移除), CENTER_URL
+    是必需项 (启动期硬校验, 见 app/main.py)。单一口径, preferences._default_provider()
+    复用本函数, 两处永不漂移。
     """
     from app.data_providers import custom as _custom
 
-    names = _custom.names()
-    if "center" in names:
-        try:
-            from app.config import settings
-            if settings.center_primary and (settings.center_url or "").strip():
-                return "center"
-        except Exception:  # noqa: BLE001 — 配置读取失败按未切流处理, 不改默认
-            pass
-    if "eltdx" in names:
-        return "eltdx"
-    return ""
+    return "center" if "center" in _custom.names() else ""
 
 
 def _default_provider() -> str:
@@ -141,18 +132,16 @@ def _default_provider() -> str:
     return primary_provider()
 
 
-# 五项能力跟随内置源 eltdx (主力源); 财务跟随 fuyao (见 _default_financial_provider)。
+# 六项能力 (含财务) 全部跟随内置源 center (唯一内置源)。
 _INTERNAL_ROUTED = frozenset({"daily", "adj_factor", "realtime", "minute", "depth5"})
 
 
 def _default_financial_provider() -> str:
-    """财务默认源 = fuyao 插件已加载则 fuyao, 否则空串。
+    """财务默认源 = 内置源 center。
 
-    与 preferences._default_financial_provider() 同口径。硬编码别的源会让
-    「配了 Key 却全程显示能力不可用」, 用户必须手动点一次才生效。
+    与 preferences._default_financial_provider() 同口径。
     """
-    from app.data_providers import custom as _custom
-    return "fuyao" if "fuyao" in _custom.names() else ""
+    return primary_provider()
 
 
 def _default_full_minute_provider() -> str:
@@ -412,7 +401,7 @@ def resolve_capability_sources() -> list[dict]:
 def capability_gate(cap_id: str) -> tuple[bool, str]:
     """单个能力的门禁: (是否可用, 日志标签)。
 
-    标签形如 "日K ← fuyao" / "财务数据 ← (当前源不可用)", 让「为什么没跑」
+    标签形如 "日K ← center" / "财务数据 ← (当前源不可用)", 让「为什么没跑」
     在日志里一眼可读, 而不必回设置页对照路由。
 
     可用性以生效源为准 (与设置页 usable 同口径): 路由到已声明的源即可用。

@@ -709,7 +709,7 @@ export function Layout() {
     const fresh = await qc.fetchQuery({
       queryKey: QK.quoteStatus,
       queryFn: api.quoteStatus,
-      // 刚切换到 fuyao 等源时, 全局 staleTime 内仍可能缓存旧源的权限。
+      // 刚切换数据源时, 全局 staleTime 内仍可能缓存旧源的权限。
       staleTime: 0,
     })
     if (!fresh.realtime_allowed) {

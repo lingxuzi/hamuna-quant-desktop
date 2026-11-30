@@ -1,13 +1,12 @@
 import type { CapabilityRoute, ProviderField } from '@/lib/api'
 
-/** 内置数据源: id 是内部路由键, 展示名对外只叫「内部数据源」(不暴露实现库名)。 */
-export const BUILTIN_PROVIDER = 'eltdx'
-export const BUILTIN_PROVIDER_LABEL = '内部数据源'
+/** 内置数据源: 团队数据中心。id 是内部路由键, 展示名对外叫「数据中心」。 */
+export const BUILTIN_PROVIDER = 'center'
+export const BUILTIN_PROVIDER_LABEL = '数据中心'
 
 /** 全部可路由偏好字段的默认生效源。
  *
- *  行情类 (日K/除权/分钟/全量分钟/五档/实时) 跟随内置源,
- *  财务跟随同花顺接口插件 —— 与后端 capabilities 注册表同口径。
+ *  全部能力 (行情 + 财务) 默认跟随内置源 —— 与后端 capabilities 注册表同口径。
  */
 export const DEFAULT_ROUTING: Record<ProviderField, string> = {
   daily_data_provider: BUILTIN_PROVIDER,
@@ -16,7 +15,7 @@ export const DEFAULT_ROUTING: Record<ProviderField, string> = {
   full_minute_data_provider: BUILTIN_PROVIDER,
   depth5_data_provider: BUILTIN_PROVIDER,
   realtime_data_provider: BUILTIN_PROVIDER,
-  financial_data_provider: 'fuyao',
+  financial_data_provider: BUILTIN_PROVIDER,
 }
 
 /**

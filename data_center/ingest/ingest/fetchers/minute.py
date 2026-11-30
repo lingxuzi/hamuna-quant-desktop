@@ -23,7 +23,8 @@ from __future__ import annotations
 
 import logging
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, time as dtime
+from datetime import datetime
+from datetime import time as dtime
 
 import polars as pl
 
@@ -59,8 +60,19 @@ def _fetch_one(client: ElTdxClient, symbol: str, count: int,
         schema=contract.MINUTE)
 
 
-def sync_history(client: ElTdxClient, data_dir, symbols: list[str], *, days: int = 90) -> int:
-    """历史分钟回补 → ``kline_minute``。``days`` 受上游深度限制 (约 97 个交易日)。"""
+_HISTORY_TABLE = {"stock": "kline_minute", "etf": "kline_etf_minute"}
+
+def sync_history(client: ElTdxClient, data_dir, symbols: list[str], *, days: int = 90,
+                 asset: str = "stock") -> int:
+    """历史分钟回补 → ``kline_minute`` (股票) / ``kline_etf_minute`` (ETF)。
+
+    ``days`` 受上游深度限制 (约 97 个交易日)。ETF 与股票同协议, 只是落不同表 ——
+    客户端 ``sync_and_persist_minute`` 本来就分股票/ETF 两张表, 中心不产出
+    ETF 分钟, 客户端就只能直连上游。
+    """
+    table = _HISTORY_TABLE.get(asset)
+    if table is None:
+        raise ValueError(f"不支持的分钟资产: {asset!r} (可用: {', '.join(_HISTORY_TABLE)})")
     if not symbols:
         return 0
     count = _count_for_window(days)
@@ -71,15 +83,15 @@ def sync_history(client: ElTdxClient, data_dir, symbols: list[str], *, days: int
         for fut in futs:
             buf.append(fut.result())
             if len(buf) >= 200:
-                total += _persist_history(data_dir, buf)
+                total += _persist_history(data_dir, buf, table)
                 buf = []
     if buf:
-        total += _persist_history(data_dir, buf)
-    logger.info("minute 历史回补: %d 行 / %d 只", total, len(symbols))
+        total += _persist_history(data_dir, buf, table)
+    logger.info("%s 历史回补: %d 行 / %d 只", table, total, len(symbols))
     return total
 
 
-def _persist_history(data_dir, frames: list[pl.DataFrame]) -> int:
+def _persist_history(data_dir, frames: list[pl.DataFrame], table: str) -> int:
     non_empty = [f for f in frames if not f.is_empty()]
     if not non_empty:
         return 0
@@ -90,31 +102,36 @@ def _persist_history(data_dir, frames: list[pl.DataFrame]) -> int:
     for part in df.partition_by("date"):
         day = part["date"][0].isoformat()
         total += upsert_partition(
-            data_dir, "kline_minute", day,
+            data_dir, table, day,
             contract.conform(part.drop("date"), contract.MINUTE),
         )
     return total
 
 
 def sync_intraday(client: ElTdxClient, data_dir,
-                  stock_symbols: list[str], index_symbols: list[str]) -> dict[str, int]:
-    """盘中一轮: 股票 → ``.intraday_minute``, 指数 → ``.index_minute``。
+                  stock_symbols: list[str], index_symbols: list[str],
+                  etf_symbols: list[str] | None = None) -> dict[str, int]:
+    """盘中一轮: 股票 → ``.intraday_minute``, 指数 → ``.index_minute``,
+    ETF → ``.etf_intraday_minute``。
 
     只取「今日窗口」(count 模式尾部天然带前一交易日余量, 按今日过滤掉)。
+    ETF 单独瞬态目录: 客户端 ``/v1/full_minute?asset=etf`` 和股票同日修复轮分开取,
+    共用 × 股票目录会把 ETF 行当成股票分钟发出去。
     """
     today = cn_today()
     start_dt = datetime.combine(today, dtime(9, 25))
     written: dict[str, int] = {}
 
     for table, symbols in (("intraday_minute", stock_symbols),
-                           ("index_minute", index_symbols)):
+                           ("index_minute", index_symbols),
+                           ("etf_intraday_minute", etf_symbols or [])):
         if not symbols:
             continue
         count = _MINUTE_BARS_PER_DAY + 30
         frames: list[pl.DataFrame] = []
         with ThreadPoolExecutor(max_workers=_WORKERS) as ex:
             for frame in ex.map(
-                lambda s: _fetch_one(client, s, count, start_dt, None), symbols
+                lambda s, n=count: _fetch_one(client, s, n, start_dt, None), symbols
             ):
                 if not frame.is_empty():
                     frames.append(frame)
@@ -129,7 +146,7 @@ def sync_intraday(client: ElTdxClient, data_dir,
     now = cn_now()
     if now.time() > _INTRADAY_END:
         cleared = 0
-        for t in ("index_minute", "intraday_minute"):
+        for t in ("index_minute", "intraday_minute", "etf_intraday_minute"):
             cleared += clear_dir(table_dir(data_dir, t))
         if cleared:
             logger.info("收盘清理瞬态分钟: %d 个文件", cleared)

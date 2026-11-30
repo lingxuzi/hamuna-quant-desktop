@@ -16,6 +16,9 @@ interval 型任务在窗口内每秒轮询、窗口外等下一个窗口。
   | premarket | 每 60s (全天) | interval |
   | us_overnight | 每 30s (全天) | interval |
   | trading_calendar | 09:20–15:10 每 60s; 其余每 10min | interval |
+  | financial | 工作日 16:45 (盘后) | cron |
+  | dragon_tiger / auction_benchmark | 工作日 16:15 (榜单发布后) | cron |
+  | board_membership | 工作日 16:50 (周频实际靠幂等) | cron |
 """
 
 from __future__ import annotations
@@ -49,6 +52,12 @@ TASKS: tuple[Task, ...] = (
     # 这两个不受交易日约束: 美股夜盘/外围数据在周末也会变
     Task("premarket", "interval", every_s=60, weekday_only=False),
     Task("us_overnight", "interval", every_s=30, weekday_only=False),
+    # 扶摇派生: 交易日盘后。财务季报频率但每日重抓最新期最省心;
+    # 榜单/竞价当天发布, 16:15 后抓; 概念行业变动慢, 每日跑靠幂等 (内容未变不写)。
+    Task("dragon_tiger", "cron", at=dtime(16, 15)),
+    Task("auction_benchmark", "cron", at=dtime(16, 15)),
+    Task("financial", "cron", at=dtime(16, 45)),
+    Task("board_membership", "cron", at=dtime(16, 50)),
 )
 
 

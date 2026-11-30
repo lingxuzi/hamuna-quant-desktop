@@ -15,20 +15,21 @@
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import signal
 import sys
+import threading
 import time
 import traceback
-from datetime import date, datetime
 from pathlib import Path
 
 import polars as pl
 
-from ingest import contract, schedule, store
+from ingest import contract, fuyao, schedule, store
 from ingest.client import ElTdxClient, ElTdxError
 from ingest.clock import cn_now, cn_today, is_weekend
-from ingest.fetchers import adj_factor, daily, depth5, instruments, minute
+from ingest.fetchers import adj_factor, daily, depth5, financial, instruments, minute, special
 from ingest.live import calendar, premarket, us_overnight
 
 logger = logging.getLogger("ingest")
@@ -107,7 +108,16 @@ def task_depth_finalize(client: ElTdxClient, data_dir: Path) -> int:
 
 def task_minute_intraday(client: ElTdxClient, data_dir: Path) -> dict:
     u = universe(data_dir)
-    return minute.sync_intraday(client, data_dir, u["stock"], u["index"])
+    return minute.sync_intraday(client, data_dir, u["stock"], u["index"], u["etf"])
+
+
+def task_minute_history(client: ElTdxClient, data_dir: Path) -> dict:
+    """分钟历史回补: 股票 + ETF 各一张正式分区表 (空仓首次补齐用)。"""
+    u = universe(data_dir)
+    return {
+        "stock": minute.sync_history(client, data_dir, u["stock"]),
+        "etf": minute.sync_history(client, data_dir, u["etf"], asset="etf"),
+    }
 
 
 def task_trading_calendar(client: ElTdxClient, data_dir: Path) -> dict:
@@ -129,14 +139,70 @@ def task_us_overnight(client: ElTdxClient, data_dir: Path) -> bool:
     return us_overnight.run_once(data_dir)
 
 
+# ── 扶摇派生的非行情数据 (财务 / 龙虎榜 / 竞价 / 概念行业) ──
+# 不共用 eltdx client; fuyao 是独立 HTTP 源, 未配 CENTER_FUYAO_KEY 时整体跳过。
+
+def _fuyao_or_skip() -> fuyao.FuyaoClient | None:
+    if not fuyao.configured():
+        logger.info("CENTER_FUYAO_KEY 未配置, 跳过扶摇相关任务")
+        return None
+    return fuyao.FuyaoClient()
+
+
+def task_financial(client: ElTdxClient, data_dir: Path) -> dict:
+    fc = _fuyao_or_skip()
+    if fc is None:
+        return {}
+    try:
+        return financial.sync_financials(fc, data_dir, universe(data_dir)["stock"])
+    finally:
+        fc.close()
+
+
+def task_dragon_tiger(client: ElTdxClient, data_dir: Path) -> dict:
+    fc = _fuyao_or_skip()
+    if fc is None:
+        return {}
+    try:
+        return special.sync_dragon_tiger(fc, data_dir)
+    finally:
+        fc.close()
+
+
+def task_auction_benchmark(client: ElTdxClient, data_dir: Path) -> dict:
+    fc = _fuyao_or_skip()
+    if fc is None:
+        return {}
+    try:
+        return special.sync_auction_benchmark(fc, data_dir)
+    finally:
+        fc.close()
+
+
+def task_board_membership(client: ElTdxClient, data_dir: Path) -> dict:
+    fc = _fuyao_or_skip()
+    if fc is None:
+        return {}
+    try:
+        return special.sync_board_membership(fc, data_dir)
+    finally:
+        fc.close()
+
+
 TASKS = {
     "instruments": task_instruments,
     "daily_pipeline": task_daily_pipeline,
     "depth_finalize": task_depth_finalize,
     "minute_intraday": task_minute_intraday,
+    "minute_history": task_minute_history,
     "trading_calendar": task_trading_calendar,
     "premarket": task_premarket,
     "us_overnight": task_us_overnight,
+    # 扶摇派生: 财务 (季报频率)、榜单/竞价 (每交易日盘后)、概念行业 (周频)
+    "financial": task_financial,
+    "dragon_tiger": task_dragon_tiger,
+    "auction_benchmark": task_auction_benchmark,
+    "board_membership": task_board_membership,
 }
 
 
@@ -162,12 +228,12 @@ def bootstrap(client: ElTdxClient, data_dir: Path, days: int) -> None:
     """
     logger.info("首次回补: 窗口 %d 天", days)
     run_task("instruments", client, data_dir)
-    u = universe(data_dir)
 
     run_task("daily_pipeline", client, data_dir)  # 先拉日K (日K 也要 3 分钟)
+    # 分钟历史 (股票 + ETF) 走同一任务, 深度上限由 sync_history 自己钳
     t0 = time.monotonic()
-    n = minute.sync_history(client, data_dir, u["stock"], days=min(days, 90))
-    logger.info("✓ minute 历史 (%.1fs) %d 行", time.monotonic() - t0, n)
+    out = task_minute_history(client, data_dir)
+    logger.info("✓ minute 历史 (%.1fs) %s", time.monotonic() - t0, out)
 
 
 def needs_bootstrap(data_dir: Path) -> bool:
@@ -192,6 +258,68 @@ def loop(client: ElTdxClient, data_dir: Path, days: int) -> None:
             fired[name] = key
             run_task(name, client, data_dir)
         time.sleep(1)
+
+
+# 后台任务句柄: 管理员在控制台触发的手动任务走这里, 不占调度循环。
+# 同一任务同时只允许一个在跑 (重复点按钮只会排队, 不会叠加上游压力)。
+_jobs: dict[str, dict] = {}
+_jobs_lock = threading.Lock()
+_MANUAL_ALLOWED = frozenset(TASKS) - {"minute_intraday"}
+
+
+def _run_job(name: str, client: ElTdxClient, data_dir: Path) -> None:
+    t0 = time.monotonic()
+    with _jobs_lock:
+        job = _jobs[name]
+        job["state"] = "running"
+        job["started_at"] = cn_now().strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        result = TASKS[name](client, data_dir)
+        state, message = "succeeded", _job_message(result)
+    except Exception as e:  # noqa: BLE001 — 后台任务失败只记状态, 不杀进程
+        logger.error("手动任务 %s 失败:\n%s", name, traceback.format_exc())
+        state, message = "failed", str(e)[:500]
+    with _jobs_lock:
+        job.update(state=state, message=message,
+                   finished_at=cn_now().strftime("%Y-%m-%d %H:%M:%S"),
+                   seconds=round(time.monotonic() - t0, 1))
+
+
+def _job_message(result: object) -> str:
+    if isinstance(result, dict):
+        return json.dumps(result, ensure_ascii=False)[:500]
+    return str(result)[:500]
+
+
+def job_status() -> dict:
+    """当前/最近一次手动任务的状态 (供控制台轮询)。
+
+    ``allowed`` 让控制台按它渲染按钮, 不需要在页面里另抄一份任务清单。
+    """
+    with _jobs_lock:
+        return {"allowed": sorted(_MANUAL_ALLOWED),
+                "jobs": {k: dict(v) for k, v in _jobs.items()}}
+
+
+def start_job(name: str, client: ElTdxClient, data_dir: Path) -> tuple[bool, str]:
+    """起一个手动任务。返回 (是否受理, 说明)。
+
+    写后即返回 —— 日K/分钟全量要几分钟到几十分钟, 不能让 HTTP 请求一直挂着。
+    """
+    if name not in _MANUAL_ALLOWED:
+        return False, f"不支持手动触发: {name!r}"
+    with _jobs_lock:
+        job = _jobs.get(name)
+        if job is not None and job["state"] == "running":
+            return False, f"{name} 正在运行中, 请等它结束"
+        _jobs[name] = {"state": "queued", "message": "", "seconds": None,
+                       "started_at": None, "finished_at": None,
+                       "requested_at": cn_now().strftime("%Y-%m-%d %H:%M:%S")}
+    threading.Thread(
+        target=_run_job, args=(name, client, data_dir),
+        name=f"manual-{name}", daemon=True,
+    ).start()
+    return True, "已受理"
 
 
 def unlock_check(data_dir: Path) -> None:
@@ -240,7 +368,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.live_port:
             from ingest.live import quotesrv
 
-            quotesrv.serve(args.live_port)
+            quotesrv.serve(args.live_port, jobs={
+                "status": job_status,
+                "start": lambda name: start_job(name, client, data_dir),
+            })
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)
         loop(client, data_dir, args.days)

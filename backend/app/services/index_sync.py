@@ -1,7 +1,7 @@
 """指数 / ETF 数据同步服务。
 
 标的维表与日K都跟随日K数据源: 生效源实现 get_instruments / 提供 index·etf
-日K 时直接用它; 源不服务该资产类型时回退默认源 (内置 eltdx)。
+日K 时直接用它; 源不服务该资产类型时回退默认源 (内置 center)。
 """
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ def sync_etf_instruments(repo: KlineRepository) -> int:
 def _iter_custom_daily_frames(provider, symbols, asset_type, start_time, end_time, on_chunk_done):
     """自定义源日K帧迭代器: iter_daily 流式优先, 仅实现 get_daily 的源包装为单帧。
 
-    asset_type 按内部契约传 "index"/"etf"; 只服务股票的源 (fuyao/amber
+    asset_type 按内部契约传 "index"/"etf"; 只服务股票的源 (amber
     对 asset_type≠stock 一律空手而归) 由此自然表达「不支持」, 由调用方回退。"""
     yield from kline_sync.iter_custom_daily_frames(
         provider, symbols, asset_type=asset_type, start_time=start_time,
@@ -127,7 +127,7 @@ def _sync_custom_daily(
 ) -> int:
     """指数/ETF 日K同步: 生效日K源优先, 源不服务该资产类型时回退默认源。
 
-    取数链 = [生效日K源, 默认日K源 (内置 eltdx)]。只服务股票的源 (如 fuyao)
+    取数链 = [生效日K源, 默认日K源 (内置 center)]。只服务股票的源 (如仅股票日K的自定义源)
     对 index/etf 一律空手而归, 由链上下一跳接管 —— 插件契约本就如此。
 
     返回 -1 表示「本轮没拿到任何数据」, 调用方按空结果处理。

@@ -84,6 +84,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/trading_calendar", s.guard(s.tradingCalendar))
 	mux.HandleFunc("GET /v1/premarket", s.guard(s.premarket))
 	mux.HandleFunc("GET /v1/us_overnight", s.guard(s.usOvernight))
+	// 扶摇派生 (财务走 /v1/financial parquet, 其余三类是预抓好的 JSON)
+	mux.HandleFunc("GET /v1/dragon_tiger", s.guard(s.dragonTiger))
+	mux.HandleFunc("GET /v1/auction_benchmark", s.guard(s.auctionBenchmark))
+	mux.HandleFunc("GET /v1/ext_board", s.guard(s.extBoard))
 
 	// 管理面：只认全局 token。账号 key 拉数可以，管不了数据和账号。
 	mux.HandleFunc("POST /v1/admin/reload", s.adminGuard(s.reload))
@@ -91,6 +95,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/admin/accounts/{name}/revoke", s.adminGuard(s.revokeAccount))
 	mux.HandleFunc("POST /v1/admin/accounts/{name}/delete", s.adminGuard(s.deleteAccount))
 	mux.HandleFunc("GET /v1/console/summary", s.adminGuard(s.consoleSummary))
+	// 手动同步：任务跑在 ingest 进程里，这里只做管理入口 + 状态回捞。
+	mux.HandleFunc("GET /v1/admin/jobs", s.adminGuard(s.adminJobs))
+	mux.HandleFunc("POST /v1/admin/jobs/{task}", s.adminGuard(s.adminStartJob))
 
 	return gzipMiddleware(mux)
 }
@@ -176,11 +183,12 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 		"daily_max_date":  formatDate(d.DailyMaxDate),
 		"minute_max_date": formatDate(d.MinuteMaxDate),
 		// 资产维度：探活时就能看出「指数/ETF 有没有装上」，不用一个个端点试。
-		"index_daily_rows":  d.DailyIndex.Len(),
-		"etf_daily_rows":    d.DailyETF.Len(),
-		"etf_minute_rows":   d.MinuteETF.Len(),
-		"index_minute_rows": d.MinuteIndex.Len(),
-		"adj_etf_rows":      len(d.AdjETF),
+		"index_daily_rows":         d.DailyIndex.Len(),
+		"etf_daily_rows":           d.DailyETF.Len(),
+		"etf_minute_rows":          d.MinuteETF.Len(),
+		"index_minute_rows":        d.MinuteIndex.Len(),
+		"etf_intraday_minute_rows": d.IntradayMinuteETF.Len(),
+		"adj_etf_rows":             len(d.AdjETF),
 	}
 	if err := s.snap.Err(); err != nil {
 		resp["last_error"] = err.Error()
@@ -490,7 +498,6 @@ func (s *Server) fullMinute(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// asset=index 走指数瞬态分钟；stock（缺省）走「瞬态优先、正式兜底」。
 	asset := r.URL.Query().Get("asset")
 	internal, ok := store.ResolveDataset("full_minute", asset)
 	if !ok {
@@ -502,6 +509,7 @@ func (s *Server) fullMinute(w http.ResponseWriter, r *http.Request) {
 	d := s.snap.Current()
 	today := cnToday()
 
+	// 指数没有「瞬态 + 正式」两段式（瞬态目录就是它的全部），直接走。
 	if internal == store.DatasetMinuteIndex {
 		if start == 0 && end == 0 {
 			start, end = today, today
@@ -511,31 +519,36 @@ func (s *Server) fullMinute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 当日修复轮：当日分区由客户端写，中心的正式分区永远到昨天为止。盘中 ingest
-	// 把当日分钟写进瞬态目录 .intraday_minute，收盘清理。所以:
+	// 当日修复轮：当日分区由 ingest 写进瞬态目录，中心的正式分区永远到昨天为止。
+	// 股票读 .intraday_minute，ETF 读 .etf_intraday_minute，收盘后两者都清空。所以:
 	//   1. 未指定日期 → 优先取当日瞬态，瞬态空则退到正式分区最新一天；
 	//   2. 指定日期 → 该日期有瞬态就用瞬态，否则读正式分区（历史在正式分区）。
 	// 不这样做，客户端修复轮每天跑一次、每天拿到空，日志刷 warning 而没人能归因。
+	intraday, formal := d.IntradayMinute, d.Minute
+	if internal == store.DatasetETFIntradayMin {
+		intraday, formal = d.IntradayMinuteETF, d.MinuteETF
+	}
+
 	if start == 0 && end == 0 {
-		if latest := d.IntradayMinute.MaxDate(); latest != 0 {
-			streamWalk(w, d.IntradayMinute, symbols, latest, latest,
+		if latest := intraday.MaxDate(); latest != 0 {
+			streamWalk(w, intraday, symbols, latest, latest,
 				rowLimit(r), rowOffset(r), toMinuteOut)
 			return
 		}
-		latest := d.MinuteMaxDate
+		latest := formal.MaxDate()
 		if latest == 0 {
 			writeJSON(w, http.StatusOK, []minuteOut{})
 			return
 		}
-		streamWalk(w, d.Minute, symbols, latest, latest, rowLimit(r), rowOffset(r), toMinuteOut)
+		streamWalk(w, formal, symbols, latest, latest, rowLimit(r), rowOffset(r), toMinuteOut)
 		return
 	}
-	if start == today && d.IntradayMinute.MaxDate() == today {
-		streamWalk(w, d.IntradayMinute, symbols, start, end,
+	if start == today && intraday.MaxDate() == today {
+		streamWalk(w, intraday, symbols, start, end,
 			rowLimit(r), rowOffset(r), toMinuteOut)
 		return
 	}
-	streamWalk(w, d.Minute, symbols, start, end, rowLimit(r), rowOffset(r), toMinuteOut)
+	streamWalk(w, formal, symbols, start, end, rowLimit(r), rowOffset(r), toMinuteOut)
 }
 
 // ── financial ──────────────────────────────────────────────────────
@@ -588,6 +601,39 @@ func (s *Server) premarket(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) usOvernight(w http.ResponseWriter, r *http.Request) {
 	s.serveJSONFile(w, "us_overnight.json")
+}
+
+func (s *Server) dragonTiger(w http.ResponseWriter, r *http.Request) {
+	s.serveJSONFile(w, "dragon_tiger.json")
+}
+
+func (s *Server) auctionBenchmark(w http.ResponseWriter, r *http.Request) {
+	s.serveJSONFile(w, "auction_benchmark.json")
+}
+
+// extBoard 吐出概念/行业成分表 (parquet)。只有两个固定 id，白名单查表，
+// 不接受任意 id 路径拼接。
+func (s *Server) extBoard(w http.ResponseWriter, r *http.Request) {
+	id := r.URL.Query().Get("id")
+	switch id {
+	case "ext_gn_ths", "ext_hy_ths":
+	default:
+		writeErr(w, http.StatusBadRequest, "未知扩展表 id: "+id)
+		return
+	}
+	path := filepath.Join(s.root, "ext_data", id, "part.parquet")
+	if _, err := os.Stat(path); err != nil {
+		writeErr(w, http.StatusNotFound, "扩展表尚未产出: "+id)
+		return
+	}
+	// 扩展表行数很少 (全市场 ~5600 行), 每请求现读可接受; 且不进快照 ——
+	// 它的列结构由用户配置决定, 不像财务有固定表。
+	rows, err := store.ReadDynamicRows(path)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	streamSlice(w, rows, rowLimit(r), rowOffset(r))
 }
 
 // serveJSONFile 原样吐出 data/<name>。文件名写死（不接受 query 拼路径），

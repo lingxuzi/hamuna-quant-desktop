@@ -4,7 +4,7 @@
   - center 模式: 登录成功把中心 API Key 落盘到 secrets.json, 并设会话 cookie;
   - center 模式的错误映射: 401/403/429/502;
   - center 模式下 /setup 410、/change-password 400;
-  - 注册仅本机/内网 + 失败限流;
+  - 注册不限来源 (客户端为本机桌面应用) + 失败限流;
   - logout 清中心 Key;
   - local 回退: 无 CENTER_URL 时仍是本地密码。
 """
@@ -145,11 +145,17 @@ def test_register_success_stores_key(client, tmp_path, monkeypatch):
     assert client.cookies.get(auth_api.COOKIE_NAME)
 
 
-def test_register_rejected_from_public_ip(client, monkeypatch):
+def test_register_allowed_from_any_ip(client, tmp_path, monkeypatch):
+    """客户端是用户本机桌面应用, 注册不再做公网门禁 — 任意来源均可转发注册。"""
     _set_center(monkeypatch)
     monkeypatch.setattr(auth_api, "_client_ip", lambda request: "8.8.8.8")
+    monkeypatch.setattr(
+        account_client, "register",
+        lambda u, p, inv="": CenterAccount(username=u, api_key="hqc_publicip"),
+    )
     r = client.post("/api/auth/register", json={"username": "bob", "password": "secret123"})
-    assert r.status_code == 403
+    assert r.status_code == 200, r.text
+    assert _secrets(tmp_path).get("center_api_key") == "hqc_publicip"
 
 
 def test_register_rejected_in_local_mode(client, monkeypatch):
@@ -157,6 +163,22 @@ def test_register_rejected_in_local_mode(client, monkeypatch):
     monkeypatch.setattr(settings, "center_url", "")
     r = client.post("/api/auth/register", json={"username": "bob", "password": "secret123"})
     assert r.status_code == 410
+
+
+def test_center_session_invalid_without_key(client, tmp_path, monkeypatch):
+    """center 模式: 中心 key 被清/吊销后, 旧会话必须立刻作废 (status false + 401)。"""
+    _set_center(monkeypatch)
+    monkeypatch.setattr(
+        account_client, "login",
+        lambda u, p: CenterAccount(username=u, api_key="hqc_keygone"),
+    )
+    client.post("/api/auth/login", json={"username": "alice", "password": "secret123"})
+    assert client.get("/api/auth/status").json()["authenticated"] is True
+
+    # 模拟中心吊销: key 从 secrets.json 消失(会话仍在)
+    from app import secrets_store
+    secrets_store.clear("center_api_key")
+    assert client.get("/api/auth/status").json()["authenticated"] is False
 
 
 def test_logout_clears_center_key(client, tmp_path, monkeypatch):

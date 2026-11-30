@@ -31,6 +31,7 @@ KEYS: dict[str, list[str]] = {
     "kline_etf_minute": ["symbol", "datetime"],
     "index_minute": ["symbol", "datetime"],
     "intraday_minute": ["symbol", "datetime"],
+    "etf_intraday_minute": ["symbol", "datetime"],
     "adj_factor": ["symbol", "trade_date"],
     "adj_factor_etf": ["symbol", "trade_date"],
     "depth5": ["symbol"],
@@ -40,7 +41,11 @@ KEYS: dict[str, list[str]] = {
 }
 
 # 瞬时目录: 点开头, 与 data/<table>/date=* 的扫描互不干扰。
-TRANSIENT = {"index_minute": ".index_minute", "intraday_minute": ".intraday_minute"}
+TRANSIENT = {
+    "index_minute": ".index_minute",
+    "intraday_minute": ".intraday_minute",
+    "etf_intraday_minute": ".etf_intraday_minute",
+}
 
 
 def replace_with_retry(src: Path, dst: Path, *, attempts: int = 10, delay_s: float = 0.3) -> None:

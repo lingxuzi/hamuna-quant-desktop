@@ -1,7 +1,7 @@
 """龙虎榜服务测试 (不依赖真实网络)。
 
 覆盖: 交易日回退 (非交易日/目标日解析)、历史日 JSON 缓存命中与落盘、
-fuyao 未配置降级、当日未发布 fallback_prev、彻底失败 no_data、
+中心未配置降级、当日未发布 fallback_prev、彻底失败 no_data、
 AI 复盘摘要段构建。
 日期用 2026-08-27/28 (写作时为过去交易日), 与仓库既有绝对日期测试风格一致。
 """
@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from app.plugins.fuyao.client import FuyaoError
+from app.data_providers.base import ProviderRequestError as FuyaoError
 from app.services import dragon_tiger as dt
 
 
@@ -30,7 +30,7 @@ def data_dir(tmp_path: Path) -> Path:
 
 
 class _FakeProvider:
-    """按 (board, date) 记录调用; fail_dates 中的日期抛 FuyaoError。"""
+    """按 (board, date) 记录调用; fail_dates 中的日期抛 ProviderRequestError。"""
 
     def __init__(self, fail_dates: set[str] | None = None):
         self.calls: list[tuple] = []
@@ -83,7 +83,7 @@ def test_resolve_older_than_all_partitions_returns_target(data_dir):
 
 # ---- 状态与缓存 ----
 
-def test_source_unavailable_without_fuyao(data_dir, monkeypatch):
+def test_source_unavailable_without_center(data_dir, monkeypatch):
     monkeypatch.setattr(dt, "_provider", lambda: None)
     out = dt.get_dragon_tiger(data_dir, None)
     assert out["state"] == "source_unavailable"

@@ -21,14 +21,15 @@ const (
 	DatasetFinancial   = "financial"
 
 	// 资产维度（指数 / ETF）
-	DatasetDailyIndex      = "daily_index"
-	DatasetDailyETF        = "daily_etf"
-	DatasetAdjFactorETF    = "adj_factor_etf"
-	DatasetMinuteETF       = "minute_etf"
-	DatasetMinuteIndex     = "minute_index"     // 盘中瞬态 .index_minute
-	DatasetIntradayMinute  = "intraday_minute"  // 盘中瞬态 .intraday_minute
-	DatasetInstrumentsIdx  = "instruments_index"
-	DatasetInstrumentsETF  = "instruments_etf"
+	DatasetDailyIndex     = "daily_index"
+	DatasetDailyETF       = "daily_etf"
+	DatasetAdjFactorETF   = "adj_factor_etf"
+	DatasetMinuteETF      = "minute_etf"
+	DatasetMinuteIndex    = "minute_index"        // 盘中瞬态 .index_minute
+	DatasetIntradayMinute = "intraday_minute"     // 盘中瞬态 .intraday_minute
+	DatasetETFIntradayMin = "etf_intraday_minute" // 盘中瞬态 .etf_intraday_minute
+	DatasetInstrumentsIdx = "instruments_index"
+	DatasetInstrumentsETF = "instruments_etf"
 )
 
 // MarketDatasets 是需要 asset 参数的历史数据集 → 各资产对应的内部数据集名。
@@ -36,7 +37,8 @@ var MarketDatasets = map[string]map[string]string{
 	"daily":      {"stock": DatasetDaily, "index": DatasetDailyIndex, "etf": DatasetDailyETF},
 	"adj_factor": {"stock": DatasetAdjFactor, "etf": DatasetAdjFactorETF},
 	"minute":     {"stock": DatasetMinute, "index": DatasetMinuteIndex, "etf": DatasetMinuteETF},
-	"full_minute": {"stock": DatasetIntradayMinute, "index": DatasetMinuteIndex},
+	"full_minute": {"stock": DatasetIntradayMinute, "index": DatasetMinuteIndex,
+		"etf": DatasetETFIntradayMin},
 	"instruments": {"stock": DatasetInstruments, "index": DatasetInstrumentsIdx, "etf": DatasetInstrumentsETF},
 }
 

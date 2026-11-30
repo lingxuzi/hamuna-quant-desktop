@@ -160,12 +160,12 @@ class Settings(BaseSettings):
     duckdb_memory_limit: str = "4GB"
 
     # 中心数据服务 (团队自建的统一取数服务, 见 app/plugins/center)。
-    # 留空 = 未部署中心, 插件灰显不可切换。令牌走 CENTER_TOKEN 环境变量或
-    # 设置页写入 secrets.json (不放在这里, 避免落进 config 快照)。
+    # 客户端以数据中心为唯一内置行情源 (eltdx 已移除), 此项**必需**: 未配则启动
+    # 期硬退出 (见 app/main.py lifespan)。令牌走 CENTER_TOKEN 环境变量或设置页
+    # 写入 secrets.json (不放在这里, 避免落进 config 快照)。
     center_url: str = ""
-    # 切流开关: true 时默认行情源从 eltdx 改为 center。默认 false = 行为不变。
-    # 只有 center_url 已配且 Go 服务在运行时才该打开 —— 否则默认源指向一个连不上
-    # 的地址, 全市场取数失败。用户也可在设置页逐项显式选源, 覆盖此默认。
+    # 已废弃: 客户端恒以 center 为内置源, 不再需要切流开关。保留字段仅为兼容
+    # 旧 .env/env 变量不报错, 值不再影响路由。
     center_primary: bool = False
 
     # Auth — 首次启动时预置访问密码(明文, 仅用于初始化, 详见 services/auth.bootstrap_from_env)

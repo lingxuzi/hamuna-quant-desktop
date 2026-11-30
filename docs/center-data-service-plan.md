@@ -218,3 +218,35 @@ GET /v1/partitions?dataset=daily&since=2026-11-20
 关键约束来自 CLAUDE.md 的存储层规则：**一个分区一个文件**，写 parquet 用原子替换。镜像布局天然满足，Go 侧只需只读扫描。
 
 内部结构按分区组织（`Vec[T]`：`[]*partEntry[T]`），而不是一条大切片。这样增量重建只换掉变化的分区指针，不重新拼接 560 万行、不重建全局 symbol 映射——这就是 8ms 的来源。
+
+## 12. 变更记录（2026-11-30）：ETF 分钟 + 管理员手动同步
+
+需求：「云端需要同步所有数据，包括股票/ETF 分钟线，云端工作台管理员可以手动同步」。
+
+此前两处缺口：
+
+1. 中心侧 `kline_etf_minute` 表已注册，但 ingest 从未产出（`sync_history` 只写股票）。
+   ETF 分钟只能由客户端直连上游，与「客户端不再直连、中心是唯一源」矛盾。
+2. 同步时刻全由 ingest 调度表固定（盘后 15:35 / 16:15 …），上游晚到只能干等。
+
+改动：
+
+| 位置 | 改动 |
+| --- | --- |
+| `ingest/fetchers/minute.py` | `sync_history(..., asset="stock"\|"etf")` → `kline_minute` / `kline_etf_minute`；`sync_intraday` 增加 ETF 瞬态 |
+| `ingest/store.py` `contract.py` | 注册 `etf_intraday_minute`（瞬态目录 `.etf_intraday_minute`，点开头硬约束不变） |
+| `ingest/main.py` | 新任务 `minute_history`（股票 + ETF 一次跑）；bootstrap 改调它 |
+| `ingest/main.py` | `start_job` / `job_status`：后台 daemon 线程、同任务互斥、状态含 queued/running/succeeded/failed |
+| `ingest/live/quotesrv.py` | `GET /api/internal/jobs`、`POST /api/internal/jobs`（新增 `do_POST`） |
+| Go `store/schema.go` `catalog.go` `snapshot` `watcher` | 新数据集 `etf_intraday_minute`；`ResolveDataset("full_minute", "etf")` |
+| Go `api/server.go` | `/v1/full_minute?asset=etf` 与股票同构（瞬态优先、正式兜底）；`/v1/healthz` 加 ETF 瞬态行数 |
+| Go `api/adminjobs.go` | `GET /v1/admin/jobs`、`POST /v1/admin/jobs/{task}`（adminGuard，直连 ingest、5s 超时、透传状态码） |
+| 控制台 `console.html` | 「手动同步」区块：按服务端 `allowed` 渲染按钮，运行中轮询，不另抄任务清单 |
+| `docker-compose.yml` `deploy.sh` | ingest 透传 `CENTER_FUYAO_KEY`（空 = 扶摇类任务跳过，行情类不受影响） |
+| 前端 | 财务默认源从 fuyao 改 center；fuyao/同花顺 文案统一改「团队数据中心」 |
+
+为什么不把任务状态放 Go 侧：任务队列、互斥、eltdx 连接都在 ingest 进程里，两边各存一份
+状态必然漂移。Go 只做「管理入口 + 透传」，状态只有一个来源。
+
+为什么 `minute_intraday` 不在手动清单：它依赖 9:25–15:05 窗口，全时段手动触发只会拿到
+半截数据；要补当日分钟应该等收盘，或用正式分区的 `minute_history`。

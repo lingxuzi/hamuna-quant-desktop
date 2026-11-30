@@ -2,7 +2,7 @@
 
 维表跟随日K数据源: 生效源实现 get_instruments 时直接用它拉全量标的元数据,
 flatten ext 字段写入 instruments.parquet; 生效源不提供维表时回退默认源
-(内置 eltdx) —— 二者天然耦合, 没有独立偏好项。
+(内置 center) —— 二者天然耦合, 没有独立偏好项。
 """
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def fetch_instruments_via_provider(asset_type: str = "stock") -> list[dict] | No
     """用生效日K源 (或其默认源) 拉标的维表。
 
     标的维表跟随日K数据源(二者天然耦合, 无独立偏好项)。生效源不实现
-    get_instruments 时 (如 fuyao) 回退默认源 (内置 eltdx); 实现了但对某类
+    get_instruments 时回退默认源 (内置 center); 实现了但对某类
     资产返回空时同样走链上下一跳 —— 与 kline_sync._provider_chain 的契约一致
     ("生效源声明了该数据集但对某类资产空手而归时, 按契约走到链上下一跳")。
 
@@ -192,7 +192,7 @@ def _preserve_share_fields(df: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
 def _derive_float_shares(df: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
     """用当日 enriched 的 turnover_rate 反推流通股本, 补 provider 拿不到的标的。
 
-    没有任何数据源提供股本 (内置源维表不含, fuyao 无 shares 接口), 换手率只能
+    没有任何数据源提供股本 (中心维表不含 shares), 换手率只能
     由实时快照的 turnover 字段直接写下。反过来, 有了 volume 与 turnover_rate 就能
     还原 float_shares = volume(手) * 10000 / turnover_rate(%) —— 用最新一个有
     换手率的 enriched 分区做, 只补仍然为空的标的。

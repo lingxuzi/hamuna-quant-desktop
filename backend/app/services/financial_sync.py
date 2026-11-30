@@ -1,7 +1,7 @@
 """财务数据独立同步服务。
 
 解耦于 K-line 管道, 自有调度 + 自有存储。
-数据源: 生效财务源 (默认 fuyao); 源未声明 financial 数据集时本轮跳过。
+数据源: 生效财务源 (默认 center); 源未声明 financial 数据集时本轮跳过。
 """
 from __future__ import annotations
 
@@ -114,7 +114,7 @@ def _merge_report_history(*frames: pl.DataFrame) -> pl.DataFrame:
     """按 (symbol, period_end) 合并各报告期, 同期多行逐列取最新非空值。
 
     语义(区分"覆盖"与"填空"): 每列独立取 announce_date 最新的非空值 —
-    新同步行有值则覆盖旧值, 新行缺的列(如 fuyao 不提供的字段)由旧行补齐,
+    新同步行有值则覆盖旧值, 新行缺的列(如源不提供的字段)由旧行补齐,
     实现多数据源并集共存。历史报告期不可变, 合并不会引入过期数据。
     无 announce_date 的帧按输入顺序, 后写优先(与旧行为 keep="last" 一致);
     公告日为空视为最旧, 不得压过带公告日的行。

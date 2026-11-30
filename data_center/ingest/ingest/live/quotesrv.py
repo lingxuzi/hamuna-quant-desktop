@@ -9,6 +9,8 @@
   GET /api/internal/quote-raw              -> list[record]  全市场, 16 键
   GET /api/internal/index-quote-raw?symbols=... -> list[record]
   GET /api/internal/depth-raw?symbols=...       -> {symbol: depth_entry}
+  GET /api/internal/jobs                        -> {task: status}
+  POST /api/internal/jobs {"task": "..."}       -> {ok, message} (管理员手动同步)
 record 见 ``_map_snapshot_row``; depth 见 ``_depth_entry``。两者都是 provider
 契约形状: change_pct/turnover_rate 小数制, volume 整数手, timestamp/session None。
 
@@ -26,8 +28,9 @@ import json
 import logging
 import threading
 import time
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
+from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from ingest.client import ElTdxClient
@@ -163,12 +166,16 @@ def _to_eltdx_list(symbols: list[str]) -> list[str]:
 
 
 class _LiveServer:
-    """持有独立 eltdx 连接 + 缓存; 与 ingest 主循环的 client 隔离, 互不阻塞。"""
+    """持有独立 eltdx 连接 + 缓存; 与 ingest 主循环的 client 隔离, 互不阻塞。
 
-    def __init__(self) -> None:
+    ``jobs`` 由 main 注入 (start/status), 让控制台能经 Go 反向代理触发手动同步。
+    """
+
+    def __init__(self, jobs: dict[str, Callable[..., Any]] | None = None) -> None:
         self._client: ElTdxClient | None = None
         self._cache = _LiveCache()
         self._client_lock = threading.Lock()
+        self.jobs = jobs or {}
 
     def _conn(self) -> ElTdxClient:
         with self._client_lock:
@@ -249,6 +256,8 @@ def _make_handler(srv: _LiveServer):
                 if path == "/api/internal/index-quote-raw":
                     syms = _split_symbols(qs.get("symbols", [""])[0])
                     return self._write_json(srv.index_realtime(syms))
+                if path == "/api/internal/jobs" and srv.jobs:
+                    return self._write_json(srv.jobs["status"]())
                 if path == "/api/internal/depth-raw":
                     syms = _split_symbols(qs.get("symbols", [""])[0])
                     return self._write_json(srv.depth(syms))
@@ -257,15 +266,31 @@ def _make_handler(srv: _LiveServer):
                 logger.exception("live handler 异常: %s", path)
                 return self._write_err(str(e), 500)
 
+        def do_POST(self) -> None:
+            parsed = urlparse(self.path)
+            length = int(self.headers.get("Content-Length") or 0)
+            body = self.rfile.read(length) if length else b""
+            try:
+                if parsed.path != "/api/internal/jobs" or not srv.jobs:
+                    return self._write_err("not found", 404)
+                payload = json.loads(body or b"{}")
+                name = str(payload.get("task") or "")
+                ok, message = srv.jobs["start"](name)
+                return self._write_json({"ok": ok, "message": message},
+                                        202 if ok else 409)
+            except Exception as e:
+                logger.exception("live POST 异常: %s", parsed.path)
+                return self._write_err(str(e), 500)
+
         def log_message(self, fmt: str, *args: Any) -> None:  # 静默 access log, 走 logger
             logger.debug("live %s - %s", self.address_string(), fmt % args)
 
     return Handler
 
 
-def serve(port: int) -> ThreadingHTTPServer:
+def serve(port: int, jobs: dict[str, Callable[..., Any]] | None = None) -> ThreadingHTTPServer:
     """在后台 daemon 线程起实时服务, 返回 server 句柄 (供测试/关闭)。"""
-    srv = _LiveServer()
+    srv = _LiveServer(jobs)
     httpd = ThreadingHTTPServer(("0.0.0.0", port), _make_handler(srv))
     httpd.daemon_threads = True
     threading.Thread(target=httpd.serve_forever, daemon=True, name="live-http").start()

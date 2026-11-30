@@ -49,6 +49,8 @@ CENTER_PORT=${CENTER_PORT:-3020}
 CENTER_REALTIME_URL=${CENTER_REALTIME_URL:-http://host.docker.internal:3018}
 CENTER_ACCOUNTS=/state/accounts.json
 CENTER_INVITE_CODE=
+# 扶摇 (财务/榜单/竞价/概念行业/交易日历)。留空则 ingest 跳过这些任务, 行情类不受影响。
+CENTER_FUYAO_KEY=
 EOF
   chmod 600 "$ENV_FILE"
   info "已生成 .env.center (含随机令牌)"
@@ -68,6 +70,7 @@ export CENTER_ACCOUNTS="$(grep -E '^CENTER_ACCOUNTS=' "$ENV_FILE" | cut -d= -f2-
 export CENTER_INVITE_CODE="$(grep -E '^CENTER_INVITE_CODE=' "$ENV_FILE" | cut -d= -f2-)"
 export CENTER_PORT="$(grep -E '^CENTER_PORT=' "$ENV_FILE" | cut -d= -f2-)"
 export CENTER_REALTIME_URL="$(grep -E '^CENTER_REALTIME_URL=' "$ENV_FILE" | cut -d= -f2-)"
+export CENTER_FUYAO_KEY="$(grep -E '^CENTER_FUYAO_KEY=' "$ENV_FILE" | cut -d= -f2-)"
 TOKEN="$(grep -E '^CENTER_TOKEN=' "$ENV_FILE" | cut -d= -f2-)"
 
 # ── 3. 执行 ─────────────────────────────────────────────

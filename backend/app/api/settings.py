@@ -557,9 +557,10 @@ def list_data_sources() -> dict:
     from app.data_providers import custom as custom_sources
     return {
         "builtin": [{
-            "name": "eltdx",
-            "display_name": "内部数据源",
-            "datasets": ["daily", "adj_factor", "realtime", "minute", "depth5", "full_minute"],
+            "name": "center",
+            "display_name": "数据中心",
+            "datasets": ["daily", "adj_factor", "realtime", "minute", "depth5",
+                         "full_minute", "financial", "instruments"],
         }],
         "plugins": custom_sources.list_plugins(),
         "custom": custom_sources.list_sources(),
@@ -1008,7 +1009,7 @@ def update_realtime_quotes(req: RealtimeQuotesPrefs, request: Request) -> dict:
     """保存全局实时行情开关。
 
     生效源不提供 realtime 能力时开关回弹强制关闭;
-    内置源 / fuyao 等自定义实时源为全市场实时。前端据此把开关置灰 / 回弹。
+    内置源 / 自定义实时源为全市场实时。前端据此把开关置灰 / 回弹。
     """
     from app.services import preferences
     qs = getattr(request.app.state, "quote_service", None)

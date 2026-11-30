@@ -35,6 +35,10 @@ _DATASETS = (
     "depth5", "full_minute", "financial", "instruments",
 )
 
+# 非路由的特色数据 (龙虎榜/竞价/概念行业)。不是能力数据集, 不进 _DATASETS:
+# 它们没有对应能力项, 只被 services 层按名取原始容器。
+_SPECIAL_DATASETS = ("dragon_tiger", "auction_benchmark", "ext_board")
+
 # 与中心 maxRows 对齐: 单页取满即视为「可能还有」, 继续用 offset 续取。
 _PAGE_SIZE = 200_000
 _TIMEOUT = 60.0
@@ -487,11 +491,10 @@ class CenterProvider:
         return out
 
     def trading_days(self) -> set | None:
-        """近一年交易日集合 —— 读中心 /v1/trading_calendar。
+        """近一年交易日集合 —— 读中心 /v1/trading_calendar 的 ``days``。
 
-        中心只落盘当日判定（today / is_trading_day），没有整年日历；这里若拿不到
-        「今天在不在集合」所需的数据就返回 None，让 trading_day 走分钟 K 兜底，
-        不臆造一份日历。
+        中心 ingest 每日落一份整年日历; 拿不到就返回 None, 让调用方走分钟 K /
+        工作日近似兜底, 不臆造一份日历。
         """
         try:
             body = self._get("/v1/trading_calendar", {})
@@ -499,6 +502,12 @@ class CenterProvider:
             return None
         if not isinstance(body, dict):
             return None
+        days = body.get("days")
+        if isinstance(days, list) and days:
+            try:
+                return {date.fromisoformat(str(d)) for d in days}
+            except ValueError:
+                pass
         today = body.get("today")
         verdict = body.get("is_trading_day")
         if not today or verdict is None:
@@ -507,6 +516,26 @@ class CenterProvider:
         # 中心只有今天一天的判定：交易日 → {今天}；非交易日 → 一个绝不含今天的
         # 哨兵（不能返回空集，否则调用方 `if days else None` 会误判成「未知」）。
         return {date.fromisoformat(today)} if verdict else {date(1970, 1, 1)}
+
+    # ---- 特色数据 (非路由) ----
+    def dragon_tiger(self, board_type: str = "all", date: str | None = None) -> dict:
+        """龙虎榜原始容器 —— 读中心预抓好的 /v1/dragon_tiger。
+
+        中心已按交易日盘后抓三榜并存一份, 这里不再带 board_type/date 参数
+        (中心只保留最近一份)。返回结构与扶摇 data 容器一致。
+        """
+        body = self._get("/v1/dragon_tiger", {})
+        return body if isinstance(body, dict) else {}
+
+    def short_term_benchmark(self, date: str | None = None) -> dict:
+        """短线风向标竞价基准 —— 读中心 /v1/auction_benchmark。"""
+        body = self._get("/v1/auction_benchmark", {})
+        return body if isinstance(body, dict) else {}
+
+    def ext_board(self, board_id: str) -> list[dict]:
+        """概念/行业成分表 —— 读中心 /v1/ext_board?id=...。"""
+        body = self._get("/v1/ext_board", {"id": board_id})
+        return body if isinstance(body, list) else []
 
 
 def _split_symbols(symbols: str | list[str]) -> list[str]:

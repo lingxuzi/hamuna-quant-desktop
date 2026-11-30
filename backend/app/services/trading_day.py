@@ -5,27 +5,25 @@
 维持现状行为 (周几近似 + 快照新鲜度判据兜底), 不引入新依赖。
 
 探测链 (按确定性排序, 先到先得):
-  1. fuyao 交易日历 (已配置 fuyao 时): GET /api/a-share/calendar/trading-days,
-     今天在近一年交易日列表内 ⇔ 交易日。权威日历, 无时段依赖, 无开盘缓冲问题。
-  2. center (已配中心时): trading_days() 读中心 /v1/trading_calendar 的当日判定,
-     同样走「今天在集合内 ⇔ 交易日」。放在 eltdx 之前省掉逐台 ping TDX 的开销。
-  3. eltdx 兜底: 拉上证指数最近 1m K, 窗口 [今天 00:00, now] 内有任何一根 ⇔
-     今天开过盘。
-  4. 都不可用 → None: 调用方按周几近似继续。
+  1. 中心日历 (已配中心时): trading_days() 读中心 /v1/trading_calendar 的整年
+     日历 (``days``), 今天在集合内 ⇔ 交易日。无时段依赖, 无开盘缓冲问题。
+  2. 中心分钟K 兜底: 中心日历缺当日时, 拉上证指数最近 1m K, 窗口
+     [今天 00:00, now] 内有任何一根 ⇔ 今天开过盘。
+  3. 都不可用 → None: 调用方按周几近似继续。
 
-⚠ 为什么不复用行情源快照的时间戳判休市: 内置 eltdx 的快照只带本地时间戳
+⚠ 为什么不复用行情源快照的时间戳判休市: 行情快照只带本地时间戳
 (无服务端时间), 非交易日快照戳的仍是「本地今天」—— 用它判
 休市会把节假日误判成交易日。宁可返回「未知」, 也不给出错误结论 (错误结论
 会直接停掉全市场行情轮询)。
 
 ⚠ 兜底为什么用分钟 K 而不是日 K: 分钟 K 实时推送, 盘中必有当天的; 部分
-TDX 服务器的日 K 盘中不刷新, 拿它判休市会在交易日误停全市场轮询。
+数据源的日 K 盘中不刷新, 拿它判休市会在交易日误停全市场轮询。
 
 安全约束:
   - 周末直接返回 False (周几判断零成本, 不打任何请求)。
   - 探针是纯读: 只产出一个布尔判定, 不落盘、不进行情管道、不碰归属链路。
-  - eltdx 兜底探针跑在后台线程: 首次建连要逐台 ping 选主机, 网络不通会
-    卡几十秒, 不能同步跑在行情轮询线程里。
+  - center 分钟K 兜底探针跑在后台线程: 中心请求网络不通时会卡住,
+    不能同步跑在行情轮询线程里。
   - 只用于「降档」(休市不轮询); 休市结论 TTL 较短 (30 分钟) 定期复探,
     探针误判最坏损失一段快照且可自愈; 未知结论短 TTL (5 分钟) 防止
     轮询循环每拍重打失败的探测。
@@ -50,7 +48,7 @@ _TTL_UNKNOWN_S = 300.0    # 未知结论 5 分钟后重试探测
 # 9:30 之后留 5 分钟给 TDX 首根 1m K 的生成延迟 —— 缓冲期内无 K 线只说明
 # 「还没开盘」, 与「今天休市」在数据上无法区分, 只能返回未知。
 _OPEN_GRACE_T = dtime(9, 35)
-# eltdx 兜底探针主线程最多等这么久 (选主机可能耗时数十秒, 不能拖住轮询)
+# center 兜底探针主线程最多等这么久 (中心慢时不能拖住轮询)
 _INTERNAL_PROBE_TIMEOUT_S = 8.0
 # 交易日兜底探针用的标的: 上证综指 (永不停牌, 不会因个股停牌误判休市)
 _CALENDAR_SYMBOL = "000001.SH"
@@ -85,7 +83,7 @@ def reset_cache() -> None:
 def _probe_calendar_provider(now: datetime, name: str) -> bool | None:
     """用任一实现 trading_days() 的源判今天是否交易日。
 
-    fuyao(权威日历) 与 center(读中心 /v1/trading_calendar) 都走这条:
+    中心 /v1/trading_calendar 的整年日历 (``days``) 走这条:
     今天在集合内 ⇔ 交易日。源不可用 / 抛错 / 返回空 → None (交给下一跳)。
     """
     try:
@@ -103,13 +101,9 @@ def _probe_calendar_provider(now: datetime, name: str) -> bool | None:
         return None
 
 
-def _probe_fuyao(now: datetime) -> bool | None:
-    """fuyao 交易日历: 今天在列表内 ⇔ 交易日。未配置 fuyao / 失败 → None。"""
-    return _probe_calendar_provider(now, "fuyao")
-
 
 def _internal_verdict(now: datetime) -> bool | None:
-    """eltdx 判据本体: 上证指数最近 1m K 里有没有今天的数据。
+    """中心判据本体: 上证指数最近 1m K 里有没有今天的数据。
 
     数据源没有交易日历接口, 只能用分钟 K 反推: 窗口 [今天 00:00, now]
     内有任何一根 ⇔ 今天开过盘。窗口取「今天零点起」而不是「最近 N 分钟」,
@@ -120,7 +114,7 @@ def _internal_verdict(now: datetime) -> bool | None:
     """
     from app.data_providers import custom as custom_sources
 
-    provider = custom_sources.get_provider("eltdx")
+    provider = custom_sources.get_provider("center")
     if provider is None:
         return None
     start = now.replace(hour=0, minute=0, second=0, microsecond=0)
@@ -135,10 +129,9 @@ def _internal_verdict(now: datetime) -> bool | None:
 
 
 def _probe_internal(now: datetime) -> bool | None:
-    """eltdx 兜底探针 (未配 fuyao 时)。
+    """center 分钟K 兜底探针 (中心日历缺当日时)。
 
-    放在后台线程里跑: eltdx 首次建连要逐台 ping 选主机 (server_count 探活),
-    网络不通时会卡几十秒 (实测 60s 超时)。探针在行情轮询线程里同步跑会
+    放在后台线程里跑: 中心请求网络不通时会卡住。探针在行情轮询线程里同步跑会
     把整个轮询拖住, 所以主线程只等 _INTERNAL_PROBE_TIMEOUT_S, 等不到就按
     未知处理 —— 后台线程继续跑完, 结论作废 (下一轮 TTL 到期再探)。
     """
@@ -159,7 +152,7 @@ def _probe_internal(now: datetime) -> bool | None:
 def is_trading_day(now: datetime | None = None) -> bool | None:
     """今天是否 A 股交易日。True=交易日, False=确定休市, None=未知 (维持周几近似)。
 
-    周末零成本直判; 工作日走探测链 (fuyao 日历 → 未知),
+    周末零成本直判; 工作日走探测链 (中心日历 → 中心分钟K → 未知),
     结论按 TTL 缓存。线程安全: 实时行情与分钟增量两个线程共用。
     """
     now = now or cn_now()
@@ -169,7 +162,7 @@ def is_trading_day(now: datetime | None = None) -> bool | None:
     with _CACHE_LOCK:
         epoch = _CACHE_EPOCH
         # 「未知」(None) 也是一个结论, 同样按 TTL 缓存 —— 它正是 _TTL_UNKNOWN_S 要
-        # 挡住的场景 (未配 fuyao 时, 轮询每拍都会重打一次探测)。
+        # 挡住的场景 (中心不可达时, 轮询每拍都会重打一次探测)。
         # _CACHE.day 只在探测写回时设置, 因此「当天已探过」用它判定即可。
         if (
             _CACHE.day == now.date()
@@ -183,14 +176,11 @@ def is_trading_day(now: datetime | None = None) -> bool | None:
             if (_CACHE.day == now.date()
                     and time.monotonic() - _CACHE.probed_at < _ttl_of(_CACHE.verdict)):
                 return _CACHE.verdict
-        # 探测链: fuyao 权威日历 → center(读中心交易日文件) → eltdx 分钟K兜底。
-        # center 放在 eltdx 之前: 中心已落盘全市场交易日判定, 不再逐台 ping TDX。
-        # 全部可用时结论一致 (同一个交易日), 只是省掉 eltdx 建连开销。
-        verdict = _probe_fuyao(now)
+        # 探测链: center(读中心交易日文件) → center 分钟K兜底。
+        # 中心文件可用时省掉一次分钟K请求。
+        verdict = _probe_calendar_provider(now, "center")
         if verdict is None:
-            verdict = _probe_calendar_provider(now, "center")
-        if verdict is None:
-            # 都不可用 → eltdx 兜底 (未配 fuyao/中心时不该退化成周几近似,
+            # 都不可用 → center 分钟K 兜底 (不该退化成周几近似,
             # 否则法定节假日会被当成交易日, 全市场白轮询一天)
             verdict = _probe_internal(now)
 

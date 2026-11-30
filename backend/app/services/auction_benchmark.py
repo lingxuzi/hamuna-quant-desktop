@@ -1,7 +1,7 @@
-"""短线风向标服务 (fuyao 专有) — 复盘页卡片 + AI 复盘上下文。
+"""短线风向标服务 (扶摇数据经数据中心) — 复盘页卡片 + AI 复盘上下文。
 
-非路由数据集: 直接经 custom_sources 调 fuyao provider;
-fuyao 未配置时返回 source_unavailable 状态, 前端降级提示。
+非路由数据集: 直接经 custom_sources 调 center provider (中心盘后抓一份);
+中心未配置时返回 source_unavailable 状态, 前端降级提示。
 
 数据契约 (实测 2026-08-30, 60 交易日回测 353 样本):
 - 每日 5~6 只, 服务端筛选的竞价异动股, 附概念标签
@@ -56,7 +56,7 @@ def _local_trading_days(data_dir: Path) -> list[date_cls]:
 
 
 def resolve_trade_date(data_dir: Path, target: date_cls | None) -> date_cls | None:
-    """目标日 → ≤目标日的最近本地交易日。None → None (由 fuyao 取当日)。"""
+    """目标日 → ≤目标日的最近本地交易日。None → None (由中心取当日)。"""
     if target is None:
         return None
     days = _local_trading_days(data_dir)
@@ -79,11 +79,12 @@ def _next_trading_day(data_dir: Path, d: date_cls) -> date_cls | None:
 
 
 def _provider():
+    """特色数据源 = 数据中心 (竞价名单由中心盘后抓一次)。"""
     from app.data_providers import custom as custom_sources
 
-    if not custom_sources.is_custom_provider("fuyao"):
+    if not custom_sources.is_custom_provider("center"):
         return None
-    return custom_sources.get_provider("fuyao")
+    return custom_sources.get_provider("center")
 
 
 def _cache_path(data_dir: Path, d: date_cls) -> Path:
@@ -183,7 +184,7 @@ def get_auction_benchmark(data_dir: Path, target: date_cls | None = None) -> dic
     """取短线风向标名单 (含当日/次日真实收益)。返回给前端的统一容器。
 
     state: ok (正常) | fallback_prev (目标日拉取失败, 已回退上一期)
-          | source_unavailable (未配置 fuyao) | no_data (拉取失败)
+          | source_unavailable (未配置数据中心) | no_data (拉取失败)
     """
     days = _local_trading_days(data_dir)
     if target is None:
@@ -201,7 +202,7 @@ def get_auction_benchmark(data_dir: Path, target: date_cls | None = None) -> dic
     if provider is None:
         return {"state": "source_unavailable"}
 
-    from app.plugins.fuyao.client import FuyaoError
+    from app.data_providers.base import ProviderRequestError
 
     explicit = trade_date.isoformat() if trade_date is not None else None
     try:
@@ -216,7 +217,7 @@ def get_auction_benchmark(data_dir: Path, target: date_cls | None = None) -> dic
             with contextlib.suppress(OSError):
                 _store_cache(_cache_path(data_dir, actual), base)
         return _respond(data_dir, actual, base, "ok")
-    except FuyaoError as e:
+    except ProviderRequestError as e:
         # 显式日期失败 (非交易日/边界日) → 回退上一交易日一次
         if trade_date is not None:
             prev = _prev_trading_day(data_dir, trade_date)
@@ -232,7 +233,7 @@ def get_auction_benchmark(data_dir: Path, target: date_cls | None = None) -> dic
                         _store_cache(_cache_path(data_dir, prev), base)
                     return _respond(data_dir, prev, base, "fallback_prev",
                                     requested=explicit)
-                except FuyaoError:
+                except ProviderRequestError:
                     pass
         logger.warning("短线风向标拉取失败: %s", e)
         return {"state": "no_data", "message": str(e)}

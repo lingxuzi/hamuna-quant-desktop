@@ -1,19 +1,16 @@
-"""美股夜盘环境 — 走 eltdx 扩展市场通道 (eltdx.ex.MacExClient, 端口 7727)。
+"""美股夜盘环境 — 从团队数据中心取 (中心 /v1/us_overnight, ingest 侧用 eltdx.ex 抓并落盘)。
 
-实测 2026-11-24: 一次全量 0.15s (connect 0.08s + 4 次批量报价 0.05s)。
-比腾讯+新浪(4.03s)快一个数量级, 且能拿到腾讯没有的费城半导体与纳指金龙中国。
+客户端不再直连 eltdx 扩展市场 (7727), 改为向中心要预抓好的 JSON。数据结构与中心
+ingest 的 us_overnight.json 逐字一致 (indices/leaders/futures/treasuries/us10y/as_of/source),
+中心未产出该文件时 404 → 本函数返回 None, 由 premarket 回退腾讯/新浪。
 
-VIX 不在这里 —— INTL_INDEX 与 MACRO_INDICATOR 都没有 VIX, 仍走 FRED。
-腾讯仍负责恒生指数与欧洲股票 ETF (eltdx 的港股主板的指数不在 INTL_INDEX)。
+VIX 不在其中 (中心也不供), 仍走 FRED。腾讯仍负责恒生指数与欧洲股票 ETF。
 
 失败一律返回 None, 由 premarket 回退腾讯/新浪, 绝不抛给调用方。
 """
 from __future__ import annotations
 
 import logging
-import threading
-
-from app.market_time import cn_now
 
 logger = logging.getLogger(__name__)
 
@@ -50,108 +47,23 @@ TREASURIES: tuple[tuple[str, str], ...] = (
     ("8_ATSY", "美国 2 年期国债"),
 )
 
-_lock = threading.Lock()
-_client = None
-
-
-def _get_client():
-    """懒建并复用连接。eltdx 不可用或节点全挂时抛异常, 由 fetch_overnight 兜。"""
-    global _client
-    if _client is not None:
-        return _client
-    from eltdx.ex.mac_client import MacExClient
-
-    client = MacExClient.from_best_host()
-    client.connect()
-    _client = client
-    return client
-
-
 def close() -> None:
-    """停止时释放连接 (shutdown 钩子调用)。"""
-    global _client
-    with _lock:
-        if _client is not None:
-            try:
-                _client.close()
-            except Exception as e:  # noqa: BLE001 — 关闭失败不影响重建
-                logger.debug("eltdx.ex 连接关闭异常: %s", e)
-            _client = None
-
-
-def _pct(close: float | None, prev: float | None) -> float | None:
-    # close<=0 是「当期尚未成交」的哨兵值, 不能当价格用
-    if close is None or close <= 0 or not prev:
-        return None
-    return round((close / prev - 1) * 100, 2)
-
-
-def _rows(client, market, specs) -> list[dict]:
-    """批量报价 → 归一化行。价格缺失的标的跳过。
-
-    eltdx.ex 接口形状: goods_quotes 收 [(int market, code)],
-    返回 MacQuoteField 列表, 价格在 .fields 字典里 (键名 pre_close/open/...)。
-    """
-    from eltdx.ex.enums import ExMarket
-
-    mkt = int(getattr(ExMarket, market))
-    quotes = client.goods_quotes([(mkt, code) for code, *_ in specs])
-    if not quotes:
-        return []
-    by_code = {q.code: q for q in quotes}
-    out: list[dict] = []
-    for spec in specs:
-        code, name = spec[0], spec[1]
-        q = by_code.get(code)
-        f = getattr(q, "fields", None) if q is not None else None
-        # close<=0 表示该指数当期无成交报价 (上游仍回 pre_close, 拿它算涨跌会得到 -100%)
-        if not f or not f.get("close") or f["close"] <= 0:
-            continue
-        out.append({
-            "code": code, "name": name,
-            "close": float(f["close"]), "previous_close": f.get("pre_close"),
-            "open": f.get("open"), "high": f.get("high"), "low": f.get("low"),
-            "pct": _pct(f.get("close"), f.get("pre_close")),
-        })
-    return out
+    """兼容既有 shutdown 钩子 (连接已移到中心 ingest, 客户端无需释放)。"""
 
 
 def fetch_overnight() -> dict | None:
-    """一次拿全美股夜盘。任一环节失败返回 None (调用方回退腾讯/新浪)。
+    """向中心取美股夜盘 JSON。中心未产出 (404) 或请求失败返回 None。
 
-    返回 {
-      indices: [{code,name,region,close,previous_close,pct,open,high,low}],
-      leaders: [{code,name,close,previous_close,pct}],
-      futures: [...], treasuries: [...] (close 单位是 %), us10y: float|None,
-      as_of, source
-    }
+    返回结构与中心 ingest 的 us_overnight.json 一致; 调用方 (premarket) 按
+    indices/leaders/futures/treasuries/us10y/as_of/source 消费。
     """
-    with _lock:
-        try:
-            client = _get_client()
-            indices = _rows(client, "INTL_INDEX", US_INDICES)
-            for row in indices:
-                for code, _name, region in US_INDICES:
-                    if code == row["code"]:
-                        row["region"] = region
-                        break
-            leaders = _rows(client, "US_STOCK", US_LEADERS)
-            futures = _rows(client, "INTL_INDEX", FUTURES)
-            treasuries = _rows(client, "MACRO_INDICATOR", TREASURIES)
-        except Exception as e:  # noqa: BLE001
-            logger.debug("eltdx 美股夜盘拉取失败: %s", e)
-            # 连接可能已坏, 下次重建
-            global _client
-            _client = None
-            return None
+    from app.plugins.center.provider import CenterProvider, ProviderRequestError
 
-    us10y = next((t["close"] for t in treasuries if t["code"] == "8_ATY"), None)
-    return {
-        "indices": indices,
-        "leaders": leaders,
-        "futures": futures,
-        "treasuries": treasuries,
-        "us10y": us10y,
-        "as_of": cn_now().strftime("%Y-%m-%d %H:%M"),
-        "source": "eltdx",
-    }
+    try:
+        payload = CenterProvider()._get("/v1/us_overnight", {})
+    except ProviderRequestError as e:
+        logger.debug("中心美股夜盘不可用: %s", e)
+        return None
+    if not isinstance(payload, dict):
+        return None
+    return payload

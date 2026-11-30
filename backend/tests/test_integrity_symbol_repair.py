@@ -29,6 +29,16 @@ def _recent_trading_day_before(today: date, n: int = 1) -> date:
     raise AssertionError
 
 
+def _neutralize_calendar(monkeypatch) -> None:
+    """判据用例: 日历必须「未知」否则会去真连中心拉交易日历 (离线必失败)。
+
+    这两个用例走的是「残留实时行」判据, 与真实交易日历无关, 置未知即可。
+    """
+    from app.services import data_integrity as _di
+    monkeypatch.setattr(_di, "_trading_calendar", lambda: None)
+    monkeypatch.setattr(_di, "_CAL", (0.0, None))
+
+
 def _write_mixed_partition(root, table: str, day: date, rows: list[tuple[str, int | None, float]]) -> None:
     """rows: (symbol, quote_ts, volume)。quote_ts=None 是 batch 权威行。"""
     part = root / table / f"date={day.isoformat()}"
@@ -62,8 +72,9 @@ def test_laggard_residue_amid_authoritative_rows_is_clean(tmp_path):
     assert issues == []
 
 
-def test_defect_symbols_reported_without_authoritative_rows(tmp_path):
+def test_defect_symbols_reported_without_authoritative_rows(tmp_path, monkeypatch):
     """#514 正面场景: 残留 symbol 无权威行 → 分区坏, 且 symbols 恰为这几只。"""
+    _neutralize_calendar(monkeypatch)
     day = _recent_trading_day_before(TODAY)
     _write_mixed_partition(tmp_path, "kline_daily", day, [
         ("600001.SH", None, 100.0),
@@ -121,6 +132,13 @@ def _offline_env(tmp_path, monkeypatch):
     monkeypatch.setattr(kline_sync, "sync_and_persist_daily_batch", _fake_batch)
     monkeypatch.setattr(index_sync, "sync_index_instruments", lambda repo, **kw: 0)
     monkeypatch.setattr(index_sync, "sync_etf_instruments", lambda repo: 0)
+    # 离线环境: 除权因子视为无源, 否则偏好回退到内置 center 会真连中心拉数。
+    from app.data_providers import custom as custom_sources
+    _has_dataset = custom_sources.provider_has_dataset
+    monkeypatch.setattr(
+        custom_sources, "provider_has_dataset",
+        lambda name, ds: False if ds == "adj_factor" else _has_dataset(name, ds),
+    )
 
     repo = KlineRepository(DataStore(tmp_path))
     capset = SimpleNamespace(has=lambda key: key == "QUOTE_POOL")
@@ -156,6 +174,7 @@ def _no_issues(tmp_path) -> bool:
 
 
 def test_post_repair_check_fails_job_when_issues_remain(tmp_path, monkeypatch):
+    _neutralize_calendar(monkeypatch)
     day = _recent_trading_day_before(TODAY)
     _write_mixed_partition(tmp_path, "kline_daily", day, [
         ("600001.SH", None, 100.0),

@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime
 
 import polars as pl
+import pytest
 
 from ingest import contract
 from ingest.fetchers.minute import _persist_history
@@ -25,14 +26,15 @@ def _frame(symbol: str, day: str, close: float) -> pl.DataFrame:
     return contract.conform(pl.DataFrame(rows), contract.MINUTE)
 
 
-def test_persist_history_partitions_by_date(tmp_path):
+@pytest.mark.parametrize("table", ["kline_minute", "kline_etf_minute"])
+def test_persist_history_partitions_by_date(tmp_path, table):
     n = _persist_history(tmp_path, [
         _frame("600519.SH", "2026-11-26", 1700.0),
         _frame("600519.SH", "2026-11-27", 1710.0),
-    ])
+    ], table)
     assert n == 4, f"应写 2 天 × 2 行 = 4 行, 实际 {n}"
-    d26 = tmp_path / "kline_minute" / "date=2026-11-26" / "part.parquet"
-    d27 = tmp_path / "kline_minute" / "date=2026-11-27" / "part.parquet"
+    d26 = tmp_path / table / "date=2026-11-26" / "part.parquet"
+    d27 = tmp_path / table / "date=2026-11-27" / "part.parquet"
     assert d26.exists() and d27.exists(), "两天的分区都要落盘"
     assert pl.read_parquet(d26).schema == contract.MINUTE, "分区列契约必须干净"
     assert pl.read_parquet(d27)["close"].to_list() == [1710.0, 1710.0]

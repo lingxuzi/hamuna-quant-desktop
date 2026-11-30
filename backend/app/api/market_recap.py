@@ -7,8 +7,8 @@
   GET  /reports                历史复盘列表
   POST /reports                保存一条复盘报告
   DELETE /reports/{report_id}  删除一条复盘报告
-  GET  /dragon-tiger           龙虎榜三榜 (fuyao 专有, 历史按日缓存)
-  GET  /auction-benchmark      盘前风向标 (fuyao 专有, 含当日/次日真实收益)
+  GET  /dragon-tiger           龙虎榜三榜 (数据中心抓取, 历史按日缓存)
+  GET  /auction-benchmark      盘前风向标 (数据中心抓取, 含当日/次日真实收益)
 """
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def get_dragon_tiger(
     request: Request,
     date: str | None = Query(default=None, description="复盘目标日 YYYY-MM-DD, 缺省取最近已发布交易日"),
 ):
-    """龙虎榜三榜 (全部/机构/游资)。fuyao 专有, 未配置时 state=source_unavailable。
+    """龙虎榜三榜 (全部/机构/游资)。数据由中心提供, 未配置中心时 state=source_unavailable。
 
     非交易日/当日未发布由服务层自动回退到上一交易日 (state=fallback_prev)。
     """
@@ -61,7 +61,7 @@ def get_auction_benchmark(
 ):
     """盘前风向标 (同花顺竞价筛选名单 + 当日/次日真实收益)。
 
-    fuyao 专有, 未配置时 state=source_unavailable; 非交易日由服务层自动回退。
+    数据由中心提供, 未配置中心时 state=source_unavailable; 非交易日由服务层自动回退。
     """
     target = None
     if date:

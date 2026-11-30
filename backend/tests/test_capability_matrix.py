@@ -21,9 +21,14 @@ DEFAULT_CURRENT = {
 }
 
 def _fake_sources(monkeypatch, plugins: list[dict], customs: list[dict] | None = None) -> None:
-    # 内置 eltdx 的声明来自真实 loader 状态, fake 只替换第三方插件,
-    # 保证「内置源恒在候选」这一契约在任何 fake 组合下都被测到。
-    builtin = [p for p in custom_sources.list_plugins() if p["name"] == "eltdx"]
+    # 能力矩阵算法与具体内置源解耦: 真实内置源已改为 center, 但本测试锁定的是
+    # 「候选按各源 datasets 过滤」的算法。这里注入一个假 eltdx 条目充当「内置源」,
+    # 让下游断言 (以内置 eltdx 为占位) 与真实插件加载状态无关。
+    builtin = [{
+        "name": "eltdx", "display_name": "ELTDX",
+        "datasets": ["daily", "adj_factor", "realtime", "minute", "depth5", "full_minute"],
+        "available": True, "status": "",
+    }]
     monkeypatch.setattr(custom_sources, "list_plugins", lambda: builtin + plugins)
     monkeypatch.setattr(custom_sources, "list_sources", lambda: customs or [])
 
@@ -42,14 +47,13 @@ def test_registry_covers_all_routing_fields():
     full_minute = next(c for c in CAPABILITY_REGISTRY if c["id"] == "full_minute")
     assert full_minute["field"] == "full_minute_data_provider"
     # 默认源随插件加载状态走 (未装 → 空串):
-    # 五项能力 + 全量分钟跟 eltdx, 财务跟 fuyao。
+    # 全部能力 (行情 + 财务) 跟 center (唯一内置源); 源未就绪时默认源为空串。
     from app.data_providers.capabilities import default_provider_for, _default_financial_provider
-    eltdx_ready = "eltdx" in custom_sources.names()
-    fuyao_ready = "fuyao" in custom_sources.names()
+    center_ready = "center" in custom_sources.names()
     for cap in CAPABILITY_REGISTRY:
         # 注册表 dict 的 default 字段不再模块级缓存; 实时口径统一走函数
         expected = _default_financial_provider() if cap["id"] == "financial" else (
-            "eltdx" if eltdx_ready else "")
+            "center" if center_ready else "")
         assert default_provider_for(cap["id"]) == expected
         assert "follow" not in cap
         assert "tf_tier" not in cap

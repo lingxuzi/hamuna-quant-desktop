@@ -39,7 +39,6 @@ dependencies = [
     # Watchlist screenshot OCR (Tesseract)
     "pytesseract>=0.3.10",
     "Pillow>=10.0",
-    "eltdx>=3.3.5",               # 内置行情源: 通达信 7709 协议 (Rust 核心 + Python 绑定)
 ]
 
 [project.optional-dependencies]

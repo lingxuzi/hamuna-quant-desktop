@@ -49,6 +49,9 @@ services:
     container_name: hquant-ingest
     environment:
       - TZ=Asia/Shanghai
+      # 扶摇 (特色数据: 财务/榜单/竞价/概念行业/交易日历). 空 = 这些任务整体跳过,
+      # 行情类 (日K/分钟/维表/除权) 不受影响。
+      - CENTER_FUYAO_KEY=${CENTER_FUYAO_KEY:-}
     volumes:
       # 读写: ingest 是唯一写 data/ 的组件 (取数落盘 + 实时快照)
       - ${DATA_DIR:?DATA_DIR 未设置}:/data

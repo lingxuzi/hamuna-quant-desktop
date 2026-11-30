@@ -10,7 +10,7 @@
 
 数据源路由 (像其他能力一样可接入):
 - 生效源由偏好 full_minute_data_provider 决定 (设置 → 数据源 → 全量分钟),
-  默认内置 eltdx。
+  默认内置 center。
 - 源契约 (docs/plugin-development.md): get_intraday_batch(symbols) 修复轮
   (未实现自动回退 get_minute 当日窗口); get_intraday_latest(count) 稳态增量
   (可选, 未实现自动降级为仅修复轮并放慢节奏至 >=60s)。

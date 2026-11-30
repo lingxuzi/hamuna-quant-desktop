@@ -10,7 +10,7 @@
 A股动量/市场宽度/短线情绪直接读 market_overview_builder 的既有结果。
 
 取数优先级 (实测 2026-11-24):
-1. 内置源(eltdx)扩展行情 0.15s —— 美股 3 大指数 / 纳指100 / 费半 / 中概金龙 / 期指 / 美债 / 龙头股
+1. 中心美股夜盘 (数据中心预抓 JSON) —— 美股 3 大指数 / 纳指100 / 费半 / 中概金龙 / 期指 / 美债 / 龙头股
 2. 腾讯 https://qt.gtimg.cn/q=usINX,usIXIC,usDJI,hkHSI,usVGK  GBK  —— 兜底 + 恒生/欧洲
    [3]=现价 [4]=昨收 [30]=报价时间 [32]=涨跌%
 3. 新浪 https://hq.sinajs.cn/list=...  GBK, **必须带 Referer 否则 403** —— 跨资产兜底
@@ -19,8 +19,8 @@ A股动量/市场宽度/短线情绪直接读 market_overview_builder 的既有�
 4. FRED https://fred.stlouisfed.org/graph/fredgraph.csv?id=X&cosd=YYYY-MM-DD
    对 HTTP/2 偶发 INTERNAL_ERROR, 必须走 httpx 默认协议; curl --http1.1 会挂住。
 
-VIX 只有 FRED 有 (eltdx 的 INTL_INDEX / MACRO_INDICATOR 都没有), 日经 225 指数
-同理走 FRED —— eltdx 的 NK0Y 是**期指**不是指数, 不混用。
+VIX 只有 FRED 有 (中心的夜盘 JSON 不带 VIX), 日经 225 指数
+同理走 FRED —— 中心给的 NK0Y 是**期指**不是指数, 不混用。
 """
 from __future__ import annotations
 
@@ -222,7 +222,7 @@ def _fetch_fred(client: httpx.Client, series: str) -> float | None:
 
 
 def _overnight_markets(over: dict) -> list[dict]:
-    """内置源结果 → markets 行。key 沿用腾讯命名, 状态标 eltdx。"""
+    """中心夜盘结果 → markets 行。key 沿用腾讯命名。"""
     out: list[dict] = []
     for row in over.get("indices") or []:
         key = EASYTDX_INDEX_KEYS.get(row["code"])
@@ -250,11 +250,11 @@ def fetch_all() -> dict:
     cross: list[dict] = []
     macro: dict[str, float | None] = {"vix": None, "us10y": None}
     health = {
-        "eltdx": "missing", "tencent": "missing", "sina": "missing",
+        "center": "missing", "tencent": "missing", "sina": "missing",
         "fred": "missing", "nikkei": "missing",
     }
 
-    # eltdx 是同步阻塞调用 (内部 RLock 串行), 但只有 0.15s, 直接在主线程取,
+    # 美股夜盘向中心要预抓好的 JSON (单次 HTTP, 很快), 直接在主线程取,
     # 同时把腾讯/新浪/FRED 丢进线程池 —— 两者重叠, 总耗时 ≈ FRED 的 3s。
     with (
         httpx.Client(timeout=_TIMEOUT, follow_redirects=True) as client,
@@ -285,7 +285,7 @@ def fetch_all() -> dict:
     # 美股指数: 内置源行优先, 缺的 key 用腾讯补
     markets = _overnight_markets(over) if over else []
     if over:
-        health["eltdx"] = "fresh" if len(over.get("indices") or []) == len(us_overnight.US_INDICES) else "partial"
+        health["center"] = "fresh" if len(over.get("indices") or []) == len(us_overnight.US_INDICES) else "partial"
     have = {m["key"] for m in markets}
     tencent_rows = results.get("tencent") or []
     missing = [m for m in tencent_rows if m["key"] not in have]
@@ -469,7 +469,7 @@ def compute_risk(overview: dict, snap: dict, news: list[dict]) -> dict:
         "涨停扩散加分, 炸板率过高扣分")
 
     # 4. 外围股市 — 只算跨市场的 6 个 (美股三大/恒生/欧洲/日经)。
-    # eltdx 多给的 NDX/SOX/HXC 与 IXIC 高度重叠, 计进去等于给美股加权两次。
+    # 夜盘源多给的 NDX/SOX/HXC 与 IXIC 高度重叠, 计进去等于给美股加权两次。
     eq = [m["pct"] for m in snap.get("markets") or []
           if m.get("pct") is not None and m.get("key") in _SCORED_MARKET_KEYS]
     global_sc = _clamp((sum(eq) / len(eq)) * 7, -20, 20) if eq else 0.0

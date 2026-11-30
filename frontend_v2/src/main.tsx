@@ -88,6 +88,25 @@ async function bootstrap() {
   installTspExtBridge({ api, QK, cn, format, ui: stockPreviewUi })
   // 运行时页面插件: 必须在 router 模块求值(finalize + 建路由表)之前挂载
   await loadRuntimePageExtensions()
+  // 硬守卫: 首次必须登录。未认证 (且不在登录页) 直接跳 /login, 避免先渲染外壳
+  // 再靠接口 401 跳转造成的首屏闪现。center 模式后端口禁下必然需要登录。
+  // 状态查询失败 (中心不可达等) 也跳 /login, 由 Auth 页显示错误并兜底。
+  if (window.location.pathname !== '/login') {
+    try {
+      const status = await api.authStatus()
+      if (!status.authenticated) {
+        const redirect = encodeURIComponent(window.location.pathname + window.location.search)
+        window.location.replace(`/login?redirect=${redirect}`)
+        return
+      }
+    } catch {
+      // 未初始化 / 中心不可达等情况: 交给 Auth 页与 401 拦截处理
+      const redirect = encodeURIComponent(window.location.pathname + window.location.search)
+      window.location.replace(`/login?redirect=${redirect}`)
+      return
+    }
+  }
+
   const { router } = await import('./router')
   ReactDOM.createRoot(document.getElementById('root')!).render(
     <React.StrictMode>

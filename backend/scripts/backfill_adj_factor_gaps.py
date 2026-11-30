@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""用第二源 (扶摇) 补齐/纠正存量除权因子, 前提是事件能被市场佐证。
+"""用第二源 (团队数据中心) 补齐/纠正存量除权因子, 前提是事件能被市场佐证。
 
-背景: 除权因子默认走通达信 xdxr 协议。该协议对部分标的只给「转配股上市」类事件
+背景: 除权因子走中心 ingest 的 xdxr 协议。该协议对部分标的只给「转配股上市」类事件
 (category 9/15), 没有除权明细 (category 1 的 fenhong/songzhuangu/peigu 全空),
 或给的比例与行情矛盾 → 本地算不出除权参考价 → 复权价在除权日凭空出现断层,
 该日的涨跌停判定只能作废 (实测 9 只标的 / 9 行)。
@@ -11,7 +11,7 @@
      收盘相对参考价的涨跌幅超出板块涨跌幅带 → 该行是疑似缺口;
   2. 本地找错因子: 除权当天是「一字」(开=高=低=收) 但收盘价不是任何一档
      涨跌幅带下的限价 → 一字日必然是涨跌停板, 说明存量因子与行情矛盾;
-  3. 只对缺口/错因子标的拉第二源 (扶摇) 的除权事件;
+  3. 只对缺口/错因子标的拉中心 (与 xdxr 独立实现的另一份) 的除权事件;
   4. 市场佐证: 第二源参考价推出的涨跌幅带必须覆盖当日最高/最低, 且前收盘价
      与本地一致 —— 覆盖不了就是事件与行情矛盾, 丢弃并报告 (实测主源与第二源
      同时错的 8 行全部在这一步被拦下);
@@ -43,7 +43,6 @@ import polars as pl
 from app.config import settings
 from app.data_providers.ex_factor import recompute_ex_factor, ref_price
 from app.parquet import scan_daily_parquet
-from app.plugins.fuyao.provider import FuyaoProvider, get_api_key
 from app.price_limits import (
     LIMIT_MOVE_TOLERANCE,
     is_no_limit_day,
@@ -364,8 +363,9 @@ def main() -> int:
         print(f"重算 {len(symbols)} 标的的 enriched, 写入 {written} 行")
         return 0
 
-    if not get_api_key():
-        print("第二源 (扶摇) 未配置 API Key, 无法补齐")
+    from app.plugins.center.provider import center_url
+    if not center_url():
+        print("第二源 (数据中心) 未配置 CENTER_URL, 无法补齐")
         return 1
 
     store = pl.read_parquet(STORE)
@@ -395,7 +395,8 @@ def main() -> int:
 
     # 待修标的 = 缺口标的 ∪ 错因子标的
     targets = sorted(set(gaps["symbol"].unique().to_list()) | set(suspects["symbol"].unique().to_list()))
-    provider = FuyaoProvider()
+    from app.data_providers import custom as custom_sources
+    provider = custom_sources.get_provider("center")
     second = provider.get_adj_factors(
         targets,
         datetime.strptime(args.start, "%Y-%m-%d"),
