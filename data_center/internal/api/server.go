@@ -190,6 +190,10 @@ func (s *Server) healthz(w http.ResponseWriter, r *http.Request) {
 		"etf_intraday_minute_rows": d.IntradayMinuteETF.Len(),
 		"adj_etf_rows":             len(d.AdjETF),
 	}
+	used, budget, resident := s.snap.CacheStats()
+	resp["cache_used_mb"] = used >> 20
+	resp["cache_budget_mb"] = budget >> 20
+	resp["cache_partitions"] = resident
 	if err := s.snap.Err(); err != nil {
 		resp["last_error"] = err.Error()
 	}

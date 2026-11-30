@@ -1,13 +1,17 @@
-// Package snapshot 维护所有数据集的内存只读副本。
+// Package snapshot 维护所有数据集的只读视图。
 //
 // 单进程内的读全部走原子指针交换（atomic.Pointer），读路径无锁：
-// 请求拿到一个不可变快照，watcher 构建新快照后整体替换。这比 RWMutex 更适合
+// 请求拿到一个不可变的快照，watcher 构建新快照后整体替换。这比 RWMutex 更适合
 // 「读极多、写极少（每天一次）」的形态 —— 5000 QPS 下不会有任何锁竞争。
+//
+// 分区行数据不常驻：Vec 只持分区元信息，行数据按需解码进全局 LRU（见 cache.go）。
+// 常驻的只有小表（维表 / 除权因子 / 财务）—— 它们几十万行，整表读比按需便宜。
 package snapshot
 
 import (
 	"log/slog"
 	"os"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -18,6 +22,19 @@ import (
 // microsPerDay 用于把分钟时间戳折算成日期。
 const microsPerDay = 86400 * 1_000_000
 
+// defaultBudgetBytes 默认内存预算 2GB。服务器有 7.6GB 但还有十几个别的容器，
+// 给中心 2GB 留足余量；可通过 CENTER_SNAPSHOT_BUDGET_MB 调。
+const defaultBudgetBytes int64 = 2 << 30
+
+// 每行驻留字节的粗略估算（实测 MinuteRow 98B + 索引 17B，DailyRow ≈188B）。
+// 只用于 LRU 预算换算，不追求精确。
+const (
+	costDaily   int64 = 200
+	costMinute  int64 = 120
+	costDepth5  int64 = 130
+	costUnknown int64 = 200
+)
+
 // Data 是一份不可变的数据快照。字段全部只读，替换时整体丢弃。
 type Data struct {
 	Daily     *Vec[store.DailyRow]
@@ -26,7 +43,7 @@ type Data struct {
 	AdjFactor []store.AdjFactorRow
 
 	// 资产维度（指数 / ETF）。指数日K 563 只 × 258 天 ≈ 5.8 万行，ETF 65 天
-	// ≈ 11 万行 —— 相比股票日K 562 万行可以忽略，但单独成 Vec 才能按资产路由。
+	// ≈ 11 万行 —— 相比股票日K 都不大，但单独成 Vec 才能按资产路由。
 	DailyIndex        *Vec[store.DailyRow]
 	DailyETF          *Vec[store.DailyRow]
 	MinuteETF         *Vec[store.MinuteRow]
@@ -35,9 +52,8 @@ type Data struct {
 	IntradayMinuteETF *Vec[store.MinuteRow] // ETF 盘中瞬态；收盘后为空
 	AdjETF            []store.AdjFactorRow
 
-	// 小表也放进快照。以前 instruments/financial 每个请求现读 parquet:
-	// 维表 12.8ms、metrics 23.6ms —— 6s 轮询下等于每分钟几十次无谓解码,
-	// 且和「读路径只碰内存」的设计自相矛盾。整表几十万行, 常驻更便宜。
+	// 小表常驻：维表整表 12.8ms、财务表 23.6ms，6s 轮询下现读等于每分钟几十次
+	// 无谓解码，且和「读路径只碰内存」的设计自相矛盾。
 	Instruments      []store.InstrumentRow
 	InstrumentsIndex []store.InstrumentsSlimRow
 	InstrumentsETF   []store.InstrumentsSlimRow
@@ -52,29 +68,22 @@ type Data struct {
 
 // Snapshot 持有当前有效的 Data，并负责按需重建。
 type Snapshot struct {
-	root    string
-	cat     *store.Catalog
-	ptr     atomic.Pointer[Data]
-	mu      sync.Mutex // 只串行化重建，不参与读路径
-	builds  atomic.Int64
+	root   string
+	cat    *store.Catalog
+	ptr    atomic.Pointer[Data]
+	mu     sync.Mutex // 只串行化重建，不参与读路径
+	builds atomic.Int64
+	// 构建失败的原因。atomic.Pointer[error] 会装一个 *error 包裹，这里用
+	// atomic.Value 更直观；保持原来的公开语义（Err() 返回 error）。
 	lastErr atomic.Pointer[error]
 
-	// 分区级缓存：只重读 mtime 变了的分区。只在 mu 保护下访问。
-	dailyParts          *partStore[store.DailyRow]
-	dailyIndexParts     *partStore[store.DailyRow]
-	dailyETFParts       *partStore[store.DailyRow]
-	minuteParts         *partStore[store.MinuteRow]
-	minuteETFParts      *partStore[store.MinuteRow]
-	minuteIndexParts    *partStore[store.MinuteRow]
-	intradayMinParts    *partStore[store.MinuteRow]
-	intradayETFMinParts *partStore[store.MinuteRow]
-	depth5Parts         *partStore[store.Depth5Row]
+	cache  *partCache
+	counts *rowCounts
+
 	adjMTime            time.Time
 	adjRows             []store.AdjFactorRow
 	adjETFMTime         time.Time
 	adjETFRows          []store.AdjFactorRow
-
-	// 单文件小表：按 mtime 判断要不要重读。
 	instrumentsMTime    time.Time
 	instruments         []store.InstrumentRow
 	instrumentsIdxMTime time.Time
@@ -85,21 +94,32 @@ type Snapshot struct {
 	financial           map[string][]map[string]any // 表名 → 行
 }
 
-func New(root string) *Snapshot {
+// Options 是 New 的可选参数。
+type Options struct {
+	// BudgetBytes 是分区行数据的 LRU 预算；<=0 用默认 2GB。
+	BudgetBytes int64
+}
+
+// New 创建快照服务。预算从 CENTER_SNAPSHOT_BUDGET_MB 读（命令行优先，见 main.go）。
+func New(root string, opts ...Options) *Snapshot {
+	budget := defaultBudgetBytes
+	if v := os.Getenv("CENTER_SNAPSHOT_BUDGET_MB"); v != "" {
+		if mb, err := strconv.ParseInt(v, 10, 64); err == nil && mb > 0 {
+			budget = mb << 20
+		} else {
+			slog.Warn("CENTER_SNAPSHOT_BUDGET_MB 非法，用默认 2GB", "value", v)
+		}
+	}
+	if len(opts) > 0 && opts[0].BudgetBytes > 0 {
+		budget = opts[0].BudgetBytes
+	}
 	s := &Snapshot{
-		root:                root,
-		cat:                 store.NewCatalog(root),
-		dailyParts:          newPartStore[store.DailyRow](),
-		dailyIndexParts:     newPartStore[store.DailyRow](),
-		dailyETFParts:       newPartStore[store.DailyRow](),
-		minuteParts:         newPartStore[store.MinuteRow](),
-		minuteETFParts:      newPartStore[store.MinuteRow](),
-		minuteIndexParts:    newPartStore[store.MinuteRow](),
-		intradayMinParts:    newPartStore[store.MinuteRow](),
-		intradayETFMinParts: newPartStore[store.MinuteRow](),
-		depth5Parts:         newPartStore[store.Depth5Row](),
-		financialMTime:      make(map[string]time.Time),
-		financial:           make(map[string][]map[string]any),
+		root:           root,
+		cat:            store.NewCatalog(root),
+		cache:          newPartCache(budget),
+		counts:         newRowCounts(),
+		financialMTime: make(map[string]time.Time),
+		financial:      make(map[string][]map[string]any),
 	}
 	s.ptr.Store(&Data{LoadedAt: time.Now()})
 	return s
@@ -107,6 +127,11 @@ func New(root string) *Snapshot {
 
 // Current 返回当前快照 —— 读路径唯一入口，无锁。
 func (s *Snapshot) Current() *Data { return s.ptr.Load() }
+
+// CacheStats 返回分区缓存占用（字节）、预算与驻留分区数，给控制台/健康检查。
+func (s *Snapshot) CacheStats() (used, max int64, partitions int) {
+	return s.cache.stats()
+}
 
 // NewTestSnapshot 仅供测试：用给定的分钟向量与最新日期造一份快照，
 // 免去读盘。daily/depth5/adj 留空。
@@ -156,8 +181,9 @@ func (s *Snapshot) Err() error {
 	return nil
 }
 
-// Rebuild 重建快照。分区级缓存让「只有一天变了」的代价从 ~19s 降到毫秒级。
-// 并发调用会串行化 —— 后到者直接返回，避免重复劳动。
+// Rebuild 重建快照。分区元信息（日期 / 行数）每次重建都重新扫，行数据仍留在
+// LRU 里（key 带 mtime，未改写的分区直接命中）。并发调用会串行化 —— 后到者
+// 直接返回，避免重复劳动。
 func (s *Snapshot) Rebuild() error {
 	if !s.mu.TryLock() {
 		return nil // 已有构建在进行，跳过本次
@@ -174,9 +200,11 @@ func (s *Snapshot) Rebuild() error {
 	s.lastErr.Store(nil)
 	s.ptr.Store(d)
 	s.builds.Add(1)
+	used, max, n := s.cache.stats()
 	slog.Info("快照重建完成",
 		"daily", d.Daily.Len(), "minute", d.Minute.Len(),
 		"adj", len(d.AdjFactor), "depth5", d.Depth5.Len(),
+		"缓存MB", used>>20, "预算MB", max>>20, "驻留分区", n,
 		"耗时", time.Since(start).Round(time.Millisecond))
 	return nil
 }
@@ -184,63 +212,30 @@ func (s *Snapshot) Rebuild() error {
 func (s *Snapshot) load() (*Data, error) {
 	d := &Data{LoadedAt: time.Now()}
 
-	dparts, err := s.dailyParts.build(s.cat, store.DatasetDaily, true,
-		func(r *store.DailyRow) string { return r.Symbol })
-	if err != nil {
-		return nil, err
+	dparts, derr := s.cat.Partitions(store.DatasetDaily)
+	if derr != nil {
+		return nil, derr
 	}
-	d.Daily = newVec(dparts, func(r *store.DailyRow) int32 { return r.Date })
+	minuteParts, merr := s.cat.Partitions(store.DatasetMinute)
+	if merr != nil {
+		return nil, merr
+	}
+	symOfDaily := func(r *store.DailyRow) string { return r.Symbol }
+	symOfMinute := func(r *store.MinuteRow) string { return r.Symbol }
 
-	// 指数/ETF 日K：分区数少（258 / 65），读了就常驻；读失败不阻塞主数据。
-	if parts, perr := s.dailyIndexParts.build(s.cat, store.DatasetDailyIndex, true,
-		func(r *store.DailyRow) string { return r.Symbol }); perr == nil {
-		d.DailyIndex = newVec(parts, func(r *store.DailyRow) int32 { return r.Date })
-	} else {
-		slog.Warn("kline_index_daily 读取失败, 该资产本轮为空", "err", perr)
-	}
-	if parts, perr := s.dailyETFParts.build(s.cat, store.DatasetDailyETF, true,
-		func(r *store.DailyRow) string { return r.Symbol }); perr == nil {
-		d.DailyETF = newVec(parts, func(r *store.DailyRow) int32 { return r.Date })
-	} else {
-		slog.Warn("kline_etf_daily 读取失败, 该资产本轮为空", "err", perr)
-	}
+	d.Daily = newLazyVec(store.DatasetDaily, dparts, symOfDaily, costDaily, s.cache, s.counts)
+	d.Minute = newLazyVec(store.DatasetMinute, minuteParts, symOfMinute, costMinute, s.cache, s.counts)
 
-	mparts, err := s.minuteParts.build(s.cat, store.DatasetMinute, true,
-		func(r *store.MinuteRow) string { return r.Symbol })
-	if err != nil {
-		return nil, err
-	}
-	d.Minute = newVec(mparts, func(r *store.MinuteRow) int32 { return int32(r.Datetime / microsPerDay) })
+	// 指数/ETF/瞬态：数据量小或常空，同样按需解码即可，读失败不阻塞主数据。
+	d.DailyIndex = lazyOptional(s, store.DatasetDailyIndex, symOfDaily, costDaily)
+	d.DailyETF = lazyOptional(s, store.DatasetDailyETF, symOfDaily, costDaily)
+	d.MinuteETF = lazyOptional(s, store.DatasetMinuteETF, symOfMinute, costMinute)
+	d.MinuteIndex = lazyOptional(s, store.DatasetMinuteIndex, symOfMinute, costMinute)
+	d.IntradayMinute = lazyOptional(s, store.DatasetIntradayMinute, symOfMinute, costMinute)
+	d.IntradayMinuteETF = lazyOptional(s, store.DatasetETFIntradayMin, symOfMinute, costMinute)
 
-	// ETF 分钟：当前磁盘 0 个分区（历史从未写入），读到空 Vec 属正常。
-	if eparts, perr := s.minuteETFParts.build(s.cat, store.DatasetMinuteETF, true,
-		func(r *store.MinuteRow) string { return r.Symbol }); perr == nil {
-		d.MinuteETF = newVec(eparts, func(r *store.MinuteRow) int32 {
-			return int32(r.Datetime / microsPerDay)
-		})
-	}
-	// 指数分钟：盘中瞬态目录，收盘后 ingest 清空 → 读不到就是空。
-	if iparts, perr := s.minuteIndexParts.build(s.cat, store.DatasetMinuteIndex, true,
-		func(r *store.MinuteRow) string { return r.Symbol }); perr == nil {
-		d.MinuteIndex = newVec(iparts, func(r *store.MinuteRow) int32 {
-			return int32(r.Datetime / microsPerDay)
-		})
-	}
-	// 股票当日瞬态分钟：/v1/full_minute 优先读它（正式分区永远是昨天及以前）
-	if tparts, perr := s.intradayMinParts.build(s.cat, store.DatasetIntradayMinute, true,
-		func(r *store.MinuteRow) string { return r.Symbol }); perr == nil {
-		d.IntradayMinute = newVec(tparts, func(r *store.MinuteRow) int32 {
-			return int32(r.Datetime / microsPerDay)
-		})
-	}
-
-	// ETF 当日瞬态分钟：/v1/full_minute?asset=etf 优先读它
-	if tparts, perr := s.intradayETFMinParts.build(s.cat, store.DatasetETFIntradayMin, true,
-		func(r *store.MinuteRow) string { return r.Symbol }); perr == nil {
-		d.IntradayMinuteETF = newVec(tparts, func(r *store.MinuteRow) int32 {
-			return int32(r.Datetime / microsPerDay)
-		})
-	}
+	// depth5：无 symbol 索引（日终定版，客户端按日期整批取）
+	d.Depth5 = lazyOptional[store.Depth5Row](s, store.DatasetDepth5, nil, costDepth5)
 
 	// adj_factor / adj_factor_etf：单文件，按 mtime 判断要不要重读
 	d.AdjFactor, s.adjRows, s.adjMTime = loadAdjFile(s.cat, store.DatasetAdjFactor,
@@ -248,20 +243,22 @@ func (s *Snapshot) load() (*Data, error) {
 	d.AdjETF, s.adjETFRows, s.adjETFMTime = loadAdjFile(s.cat, store.DatasetAdjFactorETF,
 		s.adjETFRows, s.adjETFMTime)
 
-	// depth5：无 symbol 索引（日终定版，客户端按日期整批取）
-	if kparts, err := s.depth5Parts.build(s.cat, store.DatasetDepth5, false, nil); err == nil {
-		d.Depth5 = newVec(kparts, func(*store.Depth5Row) int32 { return 0 })
-	} else {
-		slog.Warn("depth5 读取失败", "err", err)
-	}
-
 	s.loadInstruments(d)
 	s.loadFinancial(d)
 
-	d.DailyMinDate, d.DailyMaxDate = spanOf(dparts, func(r *store.DailyRow) int32 { return r.Date })
-	d.MinuteMinDate, d.MinuteMaxDate = spanOf(mparts,
-		func(r *store.MinuteRow) int32 { return int32(r.Datetime / microsPerDay) })
+	d.DailyMinDate, d.DailyMaxDate = spanOf(d.Daily)
+	d.MinuteMinDate, d.MinuteMaxDate = spanOf(d.Minute)
 	return d, nil
+}
+
+// lazyOptional 建一个按需解码的 Vec；分区清单读不到就是空 Vec。
+func lazyOptional[T any](s *Snapshot, ds string, symOf func(*T) string, cost int64) *Vec[T] {
+	parts, err := s.cat.Partitions(ds)
+	if err != nil {
+		slog.Warn("分区清单读取失败, 该数据集本轮为空", "dataset", ds, "err", err)
+		return nil
+	}
+	return newLazyVec(ds, parts, symOf, cost, s.cache, s.counts)
 }
 
 // loadAdjFile 读单文件除权因子；文件缺失返回上一份（nil 也行）。
@@ -401,19 +398,17 @@ func (s *Snapshot) loadFinancial(d *Data) {
 	d.Financial = out
 }
 
-// spanOf 返回分区列表的首末日期（分区按日期升序）。
-func spanOf[T any](parts []*partEntry[T], dateOf func(*T) int32) (int32, int32) {
-	if len(parts) == 0 {
+// spanOf 返回首末非空分区的日期（分区按日期升序）。纯元信息，不解码。
+func spanOf[T any](v *Vec[T]) (int32, int32) {
+	if v == nil || len(v.parts) == 0 {
 		return 0, 0
 	}
-	first := partDate(parts[0], dateOf)
-	last := partDate(parts[len(parts)-1], dateOf)
-	return first, last
-}
-
-func partDate[T any](p *partEntry[T], dateOf func(*T) int32) int32 {
-	if len(p.rows) == 0 {
-		return 0
+	var first int32
+	for i := range v.parts {
+		if v.parts[i].count() > 0 {
+			first = v.parts[i].date
+			break
+		}
 	}
-	return dateOf(&p.rows[0])
+	return first, v.MaxDate()
 }

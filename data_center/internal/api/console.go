@@ -175,6 +175,10 @@ type snapshotView struct {
 	Rows      map[string]int64  `json:"rows"`
 	Dates     map[string]string `json:"dates"`
 	Memory    memView           `json:"memory"`
+	// 分区 LRU：驻留字节 / 预算 / 分区数，用来判断要不要调预算。
+	CacheUsedBytes int64 `json:"cache_used_bytes"`
+	CacheBudget    int64 `json:"cache_budget_bytes"`
+	CacheParts     int   `json:"cache_partitions"`
 }
 
 type memView struct {
@@ -214,6 +218,7 @@ func (s *Server) snapshotView() snapshotView {
 	if err := s.snap.Err(); err != nil {
 		v.LastError = err.Error()
 	}
+	v.CacheUsedBytes, v.CacheBudget, v.CacheParts = s.snap.CacheStats()
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
 	v.Memory = memView{

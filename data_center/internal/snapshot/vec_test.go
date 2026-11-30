@@ -8,16 +8,16 @@ import (
 )
 
 // 造两个分区：day10 / day11，各两只票。
-func fixture() []*partEntry[store.DailyRow] {
-	mk := func(day int32, syms ...string) *partEntry[store.DailyRow] {
+func fixture() []part[store.DailyRow] {
+	mk := func(day int32, syms ...string) part[store.DailyRow] {
 		rows := make([]store.DailyRow, len(syms))
 		for i, s := range syms {
 			rows[i] = store.DailyRow{Symbol: s, Date: day, Close: float64(day)}
 		}
-		return &partEntry[store.DailyRow]{rows: rows, bySym: indexBySymbol(rows,
+		return part[store.DailyRow]{date: day, rows: rows, bySym: indexBySymbol(rows,
 			func(r *store.DailyRow) string { return r.Symbol })}
 	}
-	return []*partEntry[store.DailyRow]{
+	return []part[store.DailyRow]{
 		mk(10, "A.SZ", "B.SZ"),
 		mk(11, "A.SZ", "B.SZ"),
 	}
@@ -45,7 +45,7 @@ func eq(a, b []string) bool {
 }
 
 func TestVecWalk(t *testing.T) {
-	v := newVec(fixture(), func(r *store.DailyRow) int32 { return r.Date })
+	v := newVec(fixture())
 
 	cases := []struct {
 		name  string
@@ -73,7 +73,7 @@ func TestVecWalk(t *testing.T) {
 
 // Walk 必须在 fn 返回 false 时立刻停下 —— 分页和 limit 都依赖这一点。
 func TestVecWalkEarlyStop(t *testing.T) {
-	v := newVec(fixture(), func(r *store.DailyRow) int32 { return r.Date })
+	v := newVec(fixture())
 	n := 0
 	v.Walk(nil, 0, 0, func(*store.DailyRow) bool {
 		n++
@@ -85,7 +85,7 @@ func TestVecWalkEarlyStop(t *testing.T) {
 }
 
 func TestVecLen(t *testing.T) {
-	v := newVec(fixture(), func(r *store.DailyRow) int32 { return r.Date })
+	v := newVec(fixture())
 	if v.Len() != 4 {
 		t.Errorf("Len 应为 4, 实际 %d", v.Len())
 	}

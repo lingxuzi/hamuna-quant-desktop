@@ -2,32 +2,105 @@ package snapshot
 
 import (
 	"log/slog"
+	"strconv"
+	"sync"
 	"time"
 
 	"github.com/hmcz/hquant-data-center/internal/store"
 )
 
-// partEntry 是一个已解码的分区：行 + 可选 symbol 索引。
-type partEntry[T any] struct {
-	mtime time.Time
+// part 是一个分区的句柄。rows 非 nil 表示行内驻留（测试构造）；
+// lazy 非 nil 表示磁盘分区，首次 Walk 到它才解码。
+type part[T any] struct {
+	date  int32
+	rows  []T
+	bySym map[string][]int
+	lazy  *lazyPart[T]
+}
+
+// count 返回分区行数。lazy 分区用 footer 行数，不触发解码 ——
+// Len()/MaxDate()/spanOf() 全靠它，否则健康检查每次都要解 1.09 亿行。
+func (p *part[T]) count() int {
+	if p.lazy != nil {
+		return p.lazy.nRows
+	}
+	return len(p.rows)
+}
+
+// load 取分区行与 symbol 索引；读失败或空分区返回 ok=false（跳过该分区）。
+func (p *part[T]) load() ([]T, map[string][]int, bool) {
+	if p.lazy == nil {
+		if len(p.rows) == 0 {
+			return nil, nil, false
+		}
+		return p.rows, p.bySym, true
+	}
+	d, err := p.lazy.get()
+	if err != nil {
+		slog.Warn("分区读取失败，跳过", "dataset", p.lazy.ds, "path", p.lazy.path, "err", err)
+		return nil, nil, false
+	}
+	if len(d.rows) == 0 {
+		return nil, nil, false
+	}
+	return d.rows, d.bySym, true
+}
+
+// partData 是 LRU 缓存的载荷：解码后的行 + 可选 symbol 索引。不可变。
+type partData[T any] struct {
 	rows  []T
 	bySym map[string][]int
 }
 
+// lazyPart 描述一个尚未解码的磁盘分区。
+type lazyPart[T any] struct {
+	ds    string
+	path  string
+	mtime time.Time
+	nRows int
+	symOf func(*T) string // nil = 不建 symbol 索引（depth5）
+	cost  int64           // 每行估算字节数，只用于 LRU 预算
+	cache *partCache
+}
+
+func (lp *lazyPart[T]) get() (*partData[T], error) {
+	read := func() (*partData[T], error) {
+		rows, err := store.ReadRows[T](lp.path)
+		if err != nil {
+			return nil, err
+		}
+		d := &partData[T]{rows: rows}
+		if lp.symOf != nil {
+			d.bySym = indexBySymbol(rows, lp.symOf)
+		}
+		return d, nil
+	}
+	if lp.cache == nil {
+		return read()
+	}
+	// key 带 mtime：分区被改写就是一个新 key，旧解码结果自然作废，
+	// 不需要额外维护「哪些分区变了」。
+	key := lp.path + "@" + strconv.FormatInt(lp.mtime.UnixNano(), 10)
+	v, err := lp.cache.get(key, lp.nRows, lp.cost, func() (any, error) { return read() })
+	if err != nil {
+		return nil, err
+	}
+	return v.(*partData[T]), nil
+}
+
 // Vec 是按分区组织的只读向量视图。
 //
-// 为什么不是一条大切片：全市场日线 560 万行 / 分钟 1240 万行，每次重建都
-// 重新拼接并重建全局 symbol 映射要好几秒、造上 GB 垃圾。按分区保留解码后的
-// 原生切片，日常增量（只新增一天）就只剩「换掉一个分区」的成本。
+// 分区只存元信息（日期 / 路径 / 行数），行数据在第一次被访问时解码并进入
+// 全局 LRU。全市场分钟 1.09 亿行、日K 1715 万行，常驻要 15.8GB，而服务器
+// 只有 7.6GB —— 见 cache.go 的篇幅说明。
 //
 // 隐含前提：一个 date= 分区只含一个交易日 —— 目录结构保证这一点。
 type Vec[T any] struct {
-	parts  []*partEntry[T]
-	dateOf func(*T) int32
-	rows   int
+	parts []part[T]
+	rows  int
 }
 
-// Len 返回总行数。
+// Len 返回总行数（footer 元信息，不解码）。
 func (v *Vec[T]) Len() int {
 	if v == nil {
 		return 0
@@ -35,15 +108,14 @@ func (v *Vec[T]) Len() int {
 	return v.rows
 }
 
-// MaxDate 返回最新分区日期（分区升序，取最后一个非空分区）。
-// O(分区数)，不是 O(行数) —— 用来给「不传日期」的请求锚定当日。
+// MaxDate 返回最新非空分区的日期（O(1)，只在尾部回退几个空分区）。
 func (v *Vec[T]) MaxDate() int32 {
 	if v == nil {
 		return 0
 	}
 	for i := len(v.parts) - 1; i >= 0; i-- {
-		if len(v.parts[i].rows) > 0 {
-			return v.dateOf(&v.parts[i].rows[0])
+		if v.parts[i].count() > 0 {
+			return v.parts[i].date
 		}
 	}
 	return 0
@@ -53,29 +125,32 @@ func (v *Vec[T]) MaxDate() int32 {
 // symbols 为空表示全市场；start/end 为 0 表示该端不限。
 //
 // 不返回切片：全市场单日也有 5000 行，调用方边遍历边序列化比先复制再遍历省一次
-// 大分配。分区是有序的，日期裁剪在分区粒度完成，与行数无关。
+// 大分配。分区是有序的，日期裁剪在分区粒度完成（比较的是目录名解析出的日期），
+// 被区间排除的分区不会被解码。
 func (v *Vec[T]) Walk(symbols []string, start, end int32, fn func(*T) bool) {
 	if v == nil {
 		return
 	}
-	for _, p := range v.parts {
-		if len(p.rows) == 0 {
+	for i := range v.parts {
+		p := &v.parts[i]
+		if day := p.date; (start != 0 && day < start) || (end != 0 && day > end) {
 			continue
 		}
-		if day := v.dateOf(&p.rows[0]); (start != 0 && day < start) || (end != 0 && day > end) {
+		rows, bySym, ok := p.load()
+		if !ok {
 			continue
 		}
 		if len(symbols) == 0 {
-			for i := range p.rows {
-				if !fn(&p.rows[i]) {
+			for j := range rows {
+				if !fn(&rows[j]) {
 					return
 				}
 			}
 			continue
 		}
 		for _, s := range symbols {
-			for _, i := range p.bySym[s] {
-				if !fn(&p.rows[i]) {
+			for _, j := range bySym[s] {
+				if !fn(&rows[j]) {
 					return
 				}
 			}
@@ -83,55 +158,71 @@ func (v *Vec[T]) Walk(symbols []string, start, end int32, fn func(*T) bool) {
 	}
 }
 
-// partStore 缓存各分区的解码结果，只重读 mtime 变了的分区。
-type partStore[T any] struct {
-	m map[string]*partEntry[T]
+// rowCounts 缓存「路径 → (mtime, 行数)」，重建时只对新增/改写分区读 footer。
+// 8828 个日K分区全读一遍要秒级，而 5 分钟就重建一次。
+type rowCounts struct {
+	mu sync.Mutex
+	m  map[string]countEntry
 }
 
-func newPartStore[T any]() *partStore[T] {
-	return &partStore[T]{m: make(map[string]*partEntry[T])}
+type countEntry struct {
+	mtime time.Time
+	n     int64
 }
 
-// build 返回按日期升序的分区列表，只重新解码新增/改写的分区。
-// bySym 为 true 时同时维护 symbol → 行下标索引。
-func (c *partStore[T]) build(cat *store.Catalog, ds string, bySym bool, symOf func(*T) string) ([]*partEntry[T], error) {
-	parts, err := cat.Partitions(ds)
+func newRowCounts() *rowCounts {
+	return &rowCounts{m: make(map[string]countEntry)}
+}
+
+func (rc *rowCounts) rows(path string, mtime time.Time) int {
+	if rc == nil {
+		return 0
+	}
+	rc.mu.Lock()
+	e, ok := rc.m[path]
+	rc.mu.Unlock()
+	if ok && e.mtime.Equal(mtime) {
+		return int(e.n)
+	}
+	n, err := store.CountRows(path)
 	if err != nil {
-		return nil, err
+		// 半个分区（写入中）：行数按 0 记，下次重建 mtime 变了会重读。
+		slog.Warn("分区行数读取失败", "path", path, "err", err)
+		return 0
 	}
-	keep := make(map[string]bool, len(parts))
-	out := make([]*partEntry[T], 0, len(parts))
+	rc.mu.Lock()
+	rc.m[path] = countEntry{mtime: mtime, n: n}
+	rc.mu.Unlock()
+	return int(n)
+}
+
+// newLazyVec 根据分区清单构建按需解码的 Vec。不读任何分区内容，只读 footer 行数。
+func newLazyVec[T any](ds string, parts []store.Partition, symOf func(*T) string,
+	cost int64, cache *partCache, counts *rowCounts) *Vec[T] {
+	v := &Vec[T]{parts: make([]part[T], 0, len(parts))}
 	for _, p := range parts {
-		keep[p.Date] = true
-		if e, ok := c.m[p.Date]; ok && e.mtime.Equal(p.MTime) {
-			out = append(out, e)
-			continue
-		}
-		rows, derr := store.ReadRows[T](p.Path)
-		if derr != nil {
-			slog.Warn("分区读取失败，跳过", "dataset", ds, "date", p.Date, "err", derr)
-			delete(c.m, p.Date)
-			continue
-		}
-		e := &partEntry[T]{mtime: p.MTime, rows: rows}
-		if bySym && symOf != nil {
-			e.bySym = indexBySymbol(rows, symOf)
-		}
-		c.m[p.Date] = e
-		out = append(out, e)
+		n := counts.rows(p.Path, p.MTime)
+		v.parts = append(v.parts, part[T]{date: dirDate(p.Date), lazy: &lazyPart[T]{
+			ds: ds, path: p.Path, mtime: p.MTime, nRows: n,
+			symOf: symOf, cost: cost, cache: cache,
+		}})
+		v.rows += n
 	}
-	for k := range c.m {
-		if !keep[k] {
-			delete(c.m, k)
-		}
+	return v
+}
+
+// dirDate 把 date=YYYY-MM-DD 目录名折算成 days since epoch，与行里的 date 同口径。
+func dirDate(s string) int32 {
+	t, err := time.Parse("2006-01-02", s)
+	if err != nil {
+		return 0
 	}
-	return out, nil
+	return int32(t.Unix() / 86400)
 }
 
 // NewTestVec 仅供测试：把一段连续行包装成单分区 Vec。
 func NewTestVec[T any](rows []T) *Vec[T] {
-	p := &partEntry[T]{rows: rows}
-	return newVec([]*partEntry[T]{p}, func(*T) int32 { return 0 })
+	return newVec([]part[T]{{rows: rows}})
 }
 
 // NewTestVecDated 仅供测试：每个切片各自成分区，dateOf 决定它落在哪一天。
@@ -140,21 +231,24 @@ func NewTestVec[T any](rows []T) *Vec[T] {
 func NewTestVecDated[T any](
 	rows [][]T, dateOf func(*T) int32, symOf func(*T) string,
 ) *Vec[T] {
-	parts := make([]*partEntry[T], 0, len(rows))
+	parts := make([]part[T], 0, len(rows))
 	for _, r := range rows {
-		p := &partEntry[T]{rows: r}
+		p := part[T]{rows: r}
+		if len(r) > 0 {
+			p.date = dateOf(&r[0])
+		}
 		if symOf != nil {
 			p.bySym = indexBySymbol(r, symOf)
 		}
 		parts = append(parts, p)
 	}
-	return newVec(parts, dateOf)
+	return newVec(parts)
 }
 
-func newVec[T any](parts []*partEntry[T], dateOf func(*T) int32) *Vec[T] {
-	v := &Vec[T]{parts: parts, dateOf: dateOf}
-	for _, p := range parts {
-		v.rows += len(p.rows)
+func newVec[T any](parts []part[T]) *Vec[T] {
+	v := &Vec[T]{parts: parts}
+	for i := range parts {
+		v.rows += parts[i].count()
 	}
 	return v
 }

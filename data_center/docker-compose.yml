@@ -25,6 +25,8 @@ services:
       - CENTER_ACCOUNTS=${CENTER_ACCOUNTS:-/state/accounts.json}
       # 注册邀请码 (可选); 空 = 开放注册 (仍受客户端本机/内网门禁限制)
       - CENTER_INVITE_CODE=${CENTER_INVITE_CODE:-}
+      # 分区行数据 LRU 内存预算 (MB); 服务器 7.6G 且多容器共存, 默认 1024 保守
+      - CENTER_SNAPSHOT_BUDGET_MB=${CENTER_SNAPSHOT_BUDGET_MB:-1024}
     depends_on:
       ingest:
         condition: service_started

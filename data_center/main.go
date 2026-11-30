@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -31,6 +32,8 @@ func main() {
 			"账号文件路径；空=账号功能关闭")
 		inviteCode = flag.String("invite-code", os.Getenv("CENTER_INVITE_CODE"),
 			"注册邀请码；空=开放注册")
+		budgetMB = flag.Int64("snapshot-budget-mb", envInt("CENTER_SNAPSHOT_BUDGET_MB", 2048),
+			"分区行数据的 LRU 内存预算（MB）；0=默认 2048")
 	)
 	flag.Parse()
 
@@ -57,9 +60,10 @@ func main() {
 
 	slog.Info("启动中心数据服务", "data", abs, "addr", *addr,
 		"鉴权", *token != "", "实时上游", *realtimeURL != "",
-		"账号", *accountsPath != "", "邀请码", *inviteCode != "")
+		"账号", *accountsPath != "", "邀请码", *inviteCode != "",
+		"快照预算MB", *budgetMB)
 
-	snap := snapshot.New(abs)
+	snap := snapshot.New(abs, snapshot.Options{BudgetBytes: *budgetMB << 20})
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -94,6 +98,16 @@ func main() {
 	shutCtx, shutCancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer shutCancel()
 	_ = httpSrv.Shutdown(shutCtx)
+}
+
+// envInt 读整数环境变量，缺失/非法时用默认值。
+func envInt(name string, def int64) int64 {
+	if v := os.Getenv(name); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+			return n
+		}
+	}
+	return def
 }
 
 func absPath(p string) (string, error) {
