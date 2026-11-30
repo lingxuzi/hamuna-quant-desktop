@@ -241,12 +241,13 @@ def run_task(name: str, client: ElTdxClient, data_dir: Path) -> None:
 
 # ── 首次回补 ──────────────────────────────────────────────────────────
 
-def bootstrap(client: ElTdxClient, data_dir: Path, days: int) -> None:
+def bootstrap(client: ElTdxClient, data_dir: Path) -> None:
     """空仓首次运行: 维表 → 除权 → 日K(全窗口) → 分钟历史。
 
-    分钟历史受上游深度限制 (约 97 个交易日), ``days`` 自动钳到 90。
+    窗口不由调用方给: 日K取到上游深度上限 (≈24 年), 分钟取到 ≈97 个交易日。
+    中心是客户端唯一的数据源, 这里少取的部分客户端补不回来。
     """
-    logger.info("首次回补: 窗口 %d 天", days)
+    logger.info("首次回补: 日K 取满上游深度, 分钟取满可回溯窗口")
     run_task("instruments", client, data_dir)
 
     run_task("daily_pipeline", client, data_dir)  # 先拉日K (日K 也要 3 分钟)
@@ -263,9 +264,9 @@ def needs_bootstrap(data_dir: Path) -> bool:
 
 # ── 主循环 ────────────────────────────────────────────────────────────
 
-def loop(client: ElTdxClient, data_dir: Path, days: int) -> None:
+def loop(client: ElTdxClient, data_dir: Path) -> None:
     if needs_bootstrap(data_dir):
-        bootstrap(client, data_dir, days)
+        bootstrap(client, data_dir)
 
     fired: dict[str, str] = {}  # 任务 → 上次触发的 "YYYY-MM-DD HH:MM"
     logger.info("进入调度循环, %d 个任务", len(schedule.TASKS))
@@ -411,7 +412,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="ingest")
     ap.add_argument("--data", type=Path, required=True, help="parquet 数据目录")
     ap.add_argument("--once", choices=sorted(TASKS), help="只跑一个任务后退出")
-    ap.add_argument("--days", type=int, default=365, help="首次回补天数 (分钟钳到 90)")
+    # --days 保留但已无效: 窗口一律取上游深度上限, 免得有人以为调小能省事。
+    ap.add_argument("--days", type=int, default=365, help=argparse.SUPPRESS)
     ap.add_argument("--selfcheck", action="store_true", help="验证列契约后退出")
     ap.add_argument(
         "--live-port", type=int, default=3019,
@@ -450,7 +452,7 @@ def main(argv: list[str] | None = None) -> int:
             })
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)
-        loop(client, data_dir, args.days)
+        loop(client, data_dir)
     finally:
         us_overnight.close()
         client.close()

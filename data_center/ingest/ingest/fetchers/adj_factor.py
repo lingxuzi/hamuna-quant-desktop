@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 
 _ADJ_BACKDAYS = 30   # 找「除权日前收盘」的回看天数 (容忍长期停牌)
 _ADJ_FUTURE_DAYS = 15  # 未来已公告事件窗口
+_DAILY_MAX_COUNT = 6000  # eltdx 日K深度上限 (≈24 年), 与 daily.py 同值
 _WORKERS = 12
 
 # (符号, 事件日期) → 契约行
@@ -57,7 +58,7 @@ def _events(client: ElTdxClient, full_code: str) -> list[dict]:
     return out
 
 
-def _closes(client: ElTdxClient, full_code: str, count: int = 720) -> dict[date, float]:
+def _closes(client: ElTdxClient, full_code: str, count: int) -> dict[date, float]:
     """日K收盘序列 (原始价), 用于取除权日前收与涨跌停自检。"""
     out: dict[date, float] = {}
     for bar in client.kline(full_code, period_name="day", count=count):
@@ -70,6 +71,12 @@ def _closes(client: ElTdxClient, full_code: str, count: int = 720) -> dict[date,
 
 
 def _fetch_one(client: ElTdxClient, symbol: str) -> list[dict]:
+    """单标的全部除权事件 → 因子行。
+
+    日K只拉「最早事件前回看 30 天」那么深, 而不是固定根数: 固定 720 根会把
+    三年前的除权全判成「日K未覆盖」丢掉, 而拉满 6000 根又让每只票都为
+    一次 2010 年的分红付 24 年数据。事件本身很便宜, 先取事件再定量。
+    """
     from ingest.normalize import symbol_to_eltdx
 
     code = symbol_to_eltdx(symbol)
@@ -77,11 +84,13 @@ def _fetch_one(client: ElTdxClient, symbol: str) -> list[dict]:
         events = _events(client, code)
         if not events:
             return []
-        closes = _closes(client, code)
+        end_d = cn_today()
+        earliest = min(ev["date"] for ev in events) - timedelta(days=_ADJ_BACKDAYS)
+        count = _bars_for_window((end_d - earliest).days)
+        closes = _closes(client, code, count)
     except ElTdxError as e:
         logger.warning("除权因子 %s 拉取失败: %s", symbol, e)
         return []
-    end_d = cn_today()
     return ex_factor.factor_rows(symbol, events, closes, None, end_d,
                                  future_days=_ADJ_FUTURE_DAYS)
 
@@ -111,10 +120,6 @@ def sync_adj_factor(client: ElTdxClient, data_dir, universe: dict[str, list[str]
     return written
 
 
-def window_days() -> int:
-    """回补窗口 (自然日)。eltdx 日K深度 ≈24 年, 这里取 10 年。"""
-    return 3650 + _ADJ_BACKDAYS
-
-
-def _unused_backdays() -> timedelta:
-    return timedelta(days=_ADJ_BACKDAYS)
+def _bars_for_window(span_days: int) -> int:
+    """自然日跨度 → 日K根数 (交易日 ≈自然日×5/7, 加停牌冗余, 封顶上游深度)。"""
+    return max(30, min(_DAILY_MAX_COUNT, int(span_days * 5 / 7) + 20))

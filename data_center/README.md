@@ -179,6 +179,11 @@ curl -X POST -H 'Authorization: Bearer <CENTER_TOKEN>' localhost:3020/v1/admin/j
 一次补股票 + ETF 两条分钟表（`kline_minute` / `kline_etf_minute`），受上游深度限制
 约 97 个交易日。空仓首次启动 ingest 会自动跑这套 bootstrap，不用手点。
 
+窗口一律取上游深度上限（日K ≈24 年、分钟 ≈97 个交易日），**没有「只同步最近一年」
+的开关**：中心是客户端唯一的数据源，中心少取一段，客户端就补不回来。落盘走
+`.staging` 流式暂存，每个日期收尾时只 merge 一次（逐批 upsert 会把整份旧分区
+反复读回，实测读写放大 14 倍）；取数按并发窗口滚动提交，内存峰值与标的总数无关。
+
 限流：登录 5 次失败/5 分钟、注册 5 次/小时，按来源 IP。只有来自回环/内网的请求
 才采信 `X-Forwarded-For`。
 
