@@ -27,6 +27,9 @@ services:
       - CENTER_INVITE_CODE=${CENTER_INVITE_CODE:-}
       # 分区行数据 LRU 内存预算 (MB); 服务器 7.6G 且多容器共存, 默认 1024 保守
       - CENTER_SNAPSHOT_BUDGET_MB=${CENTER_SNAPSHOT_BUDGET_MB:-1024}
+      # Go GC 软上限: LRU 预算约束"存活集", 但被淘汰切片要等 GC 才还给 OS,
+      # 不设 GOMEMLIMIT 时 RSS 会冲到 ~2× 存活集。设成略高于预算即可钉住 RSS。
+      - GOMEMLIMIT=${CENTER_GOMEMLIMIT:-1536MiB}
     depends_on:
       ingest:
         condition: service_started
