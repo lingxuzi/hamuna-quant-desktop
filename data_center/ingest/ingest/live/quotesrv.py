@@ -11,6 +11,7 @@
   GET /api/internal/depth-raw?symbols=...       -> {symbol: depth_entry}
   GET /api/internal/jobs                        -> {task: status}
   POST /api/internal/jobs {"task": "..."}       -> {ok, message} (管理员手动同步)
+  POST /api/internal/toggle {"task","enabled"}   -> {ok, message} (开关自动调度)
 record 见 ``_map_snapshot_row``; depth 见 ``_depth_entry``。两者都是 provider
 契约形状: change_pct/turnover_rate 小数制, volume 整数手, timestamp/session None。
 
@@ -168,7 +169,7 @@ def _to_eltdx_list(symbols: list[str]) -> list[str]:
 class _LiveServer:
     """持有独立 eltdx 连接 + 缓存; 与 ingest 主循环的 client 隔离, 互不阻塞。
 
-    ``jobs`` 由 main 注入 (start/status), 让控制台能经 Go 反向代理触发手动同步。
+    ``jobs`` 由 main 注入 (start/status/toggle), 让控制台能经 Go 反向代理触发手动同步与开关自动调度。
     """
 
     def __init__(self, jobs: dict[str, Callable[..., Any]] | None = None) -> None:
@@ -271,13 +272,20 @@ def _make_handler(srv: _LiveServer):
             length = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(length) if length else b""
             try:
-                if parsed.path != "/api/internal/jobs" or not srv.jobs:
-                    return self._write_err("not found", 404)
-                payload = json.loads(body or b"{}")
-                name = str(payload.get("task") or "")
-                ok, message = srv.jobs["start"](name)
-                return self._write_json({"ok": ok, "message": message},
-                                        202 if ok else 409)
+                if parsed.path == "/api/internal/jobs" and srv.jobs:
+                    payload = json.loads(body or b"{}")
+                    name = str(payload.get("task") or "")
+                    ok, message = srv.jobs["start"](name)
+                    return self._write_json({"ok": ok, "message": message},
+                                            202 if ok else 409)
+                if parsed.path == "/api/internal/toggle" and srv.jobs:
+                    payload = json.loads(body or b"{}")
+                    name = str(payload.get("task") or "")
+                    enabled = bool(payload.get("enabled"))
+                    ok, message = srv.jobs["toggle"](name, enabled)
+                    return self._write_json({"ok": ok, "message": message},
+                                            202 if ok else 409)
+                return self._write_err("not found", 404)
             except Exception as e:
                 logger.exception("live POST 异常: %s", parsed.path)
                 return self._write_err(str(e), 500)

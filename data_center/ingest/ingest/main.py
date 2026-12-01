@@ -27,7 +27,7 @@ from pathlib import Path
 
 import polars as pl
 
-from ingest import contract, fuyao, progress, schedule, store
+from ingest import autoctl, contract, fuyao, progress, schedule, store
 from ingest.client import ElTdxClient, ElTdxError
 from ingest.clock import cn_now, cn_today, is_weekend
 from ingest.fetchers import adj_factor, daily, depth5, financial, instruments, minute, special
@@ -268,12 +268,16 @@ def loop(client: ElTdxClient, data_dir: Path) -> None:
     if needs_bootstrap(data_dir):
         bootstrap(client, data_dir)
 
+    auto = autoctl.AutoState(data_dir)  # mtime 缓存, 1s 循环免每次读盘
     fired: dict[str, str] = {}  # 任务 → 上次触发的 "YYYY-MM-DD HH:MM"
     logger.info("进入调度循环, %d 个任务", len(schedule.TASKS))
     while not _STOP:
         now = cn_now()
         key = now.strftime("%Y-%m-%d %H:%M")
+        disabled = auto.disabled()
         for name in schedule.due_tasks(now):
+            if name in disabled:
+                continue  # 控制台关了自动调度: 跳过, 但手动按钮照常可用
             if fired.get(name) == key:
                 continue  # 同一分钟内只触发一次
             fired[name] = key
@@ -367,14 +371,40 @@ def _dispatch(channel: str, client: ElTdxClient, data_dir: Path) -> None:
         ).start()
 
 
+# 自动开关读取器 (main() 里按真实 data_dir 建; 测试单独调 job_status 时为 None=全自动)
+_auto_state: autoctl.AutoState | None = None
+
+
 def job_status() -> dict:
-    """当前/最近一次手动任务的状态 (供控制台轮询)。
+    """当前/最近一次手动任务的状态 + 各任务自动开关 (供控制台轮询)。
 
     ``allowed`` 让控制台按它渲染按钮, 不需要在页面里另抄一份任务清单。
+    ``scheduled`` 是有日程自动跑的任务 (可开关自动); 其余 (如 minute_history) 仅手动。
     """
+    disabled = _auto_state.disabled() if _auto_state is not None else set()
+    scheduled = sorted(schedule.SCHEDULED)
     with _jobs_lock:
         return {"allowed": sorted(_MANUAL_ALLOWED),
+                "scheduled": scheduled,
+                "auto": {name: name not in disabled for name in scheduled},
                 "jobs": {k: dict(v) for k, v in _jobs.items()}}
+
+
+def set_auto(name: str, enabled: bool, data_dir: Path) -> tuple[bool, str]:
+    """开关某任务的「自动调度」。返回 (是否受理, 说明)。
+
+    只对 ``scheduled`` 里的任务开放 —— ``minute_history`` 无日程, 谈自动没意义。
+    手动按钮不受影响: 关掉自动只是让调度循环跳过它。
+    """
+    if name not in schedule.SCHEDULED:
+        return False, f"{name!r} 无自动调度, 仅手动触发"
+    disabled = autoctl.load_disabled(data_dir)
+    if enabled:
+        disabled.discard(name)
+    else:
+        disabled.add(name)
+    autoctl.save_disabled(data_dir, disabled)
+    return True, "已开启自动同步" if enabled else "已关闭自动同步 (手动仍可用)"
 
 
 def start_job(name: str, client: ElTdxClient, data_dir: Path) -> tuple[bool, str]:
@@ -446,9 +476,12 @@ def main(argv: list[str] | None = None) -> int:
         if args.live_port:
             from ingest.live import quotesrv
 
+            global _auto_state
+            _auto_state = autoctl.AutoState(data_dir)
             quotesrv.serve(args.live_port, jobs={
                 "status": job_status,
                 "start": lambda name: start_job(name, client, data_dir),
+                "toggle": lambda name, enabled: set_auto(name, enabled, data_dir),
             })
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)

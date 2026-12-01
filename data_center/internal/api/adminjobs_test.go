@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -76,6 +77,55 @@ func TestAdminStartJobForwardsTaskAndStatus(t *testing.T) {
 	}
 	if len(*calls) != 1 || (*calls)[0] != "POST /api/internal/jobs" {
 		t.Fatalf("回源调用不对: %v", *calls)
+	}
+}
+
+func TestAdminSetAutoForwardsToggle(t *testing.T) {
+	var gotPath, gotBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.Method + " " + r.URL.Path
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"ok":true,"message":"已关闭自动同步"}`))
+	}))
+	t.Cleanup(srv.Close)
+	h := jobServer(t, srv.URL)
+
+	req := httptest.NewRequest("POST", "/v1/admin/jobs/financial/auto",
+		strings.NewReader(`{"enabled":false}`))
+	req.Header.Set("Authorization", "Bearer root")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("POST /auto = %d: %s", w.Code, w.Body.String())
+	}
+	if gotPath != "POST /api/internal/toggle" {
+		t.Fatalf("回源路径不对: %s", gotPath)
+	}
+	var sent map[string]any
+	if err := json.Unmarshal([]byte(gotBody), &sent); err != nil {
+		t.Fatalf("回源体非法 JSON: %s", gotBody)
+	}
+	if sent["task"] != "financial" || sent["enabled"] != false {
+		t.Fatalf("回源体不对: %s", gotBody)
+	}
+}
+
+func TestAdminSetAutoRejectsBadBody(t *testing.T) {
+	ingest, calls := fakeIngest(t)
+	h := jobServer(t, ingest.URL)
+	req := httptest.NewRequest("POST", "/v1/admin/jobs/financial/auto",
+		strings.NewReader(`not-json`))
+	req.Header.Set("Authorization", "Bearer root")
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("坏请求体 = %d, want 400", w.Code)
+	}
+	if len(*calls) != 0 {
+		t.Fatalf("坏请求体不该打到 ingest: %v", *calls)
 	}
 }
 

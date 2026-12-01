@@ -39,6 +39,26 @@ func (s *Server) adminStartJob(w http.ResponseWriter, r *http.Request) {
 	s.proxyIngest(w, http.MethodPost, "/api/internal/jobs", body)
 }
 
+// adminSetAuto 开关某任务的自动调度（POST /v1/admin/jobs/{task}/auto）。
+//
+// 请求体 {"enabled": bool}；关掉只停调度循环，手动同步按钮不受影响。
+func (s *Server) adminSetAuto(w http.ResponseWriter, r *http.Request) {
+	task := r.PathValue("task")
+	if task == "" {
+		writeErr(w, http.StatusBadRequest, "缺少任务名")
+		return
+	}
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体需为 {\"enabled\": true|false}")
+		return
+	}
+	body, _ := json.Marshal(map[string]any{"task": task, "enabled": req.Enabled})
+	s.proxyIngest(w, http.MethodPost, "/api/internal/toggle", body)
+}
+
 // proxyIngest 把请求原样转给 ingest，并把它的状态码与响应体透出去。
 //
 // 不透传上游状态码会让控制台没法区分「任务已在跑 (409)」和「任务名不存在」。

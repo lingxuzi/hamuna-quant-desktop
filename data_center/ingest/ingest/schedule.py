@@ -60,6 +60,9 @@ TASKS: tuple[Task, ...] = (
     Task("board_membership", "cron", at=dtime(16, 50)),
 )
 
+# 有日程自动跑的任务名。控制台据此区分「可开关自动」与「仅手动」(如 minute_history)。
+SCHEDULED: frozenset[str] = frozenset(t.name for t in TASKS)
+
 
 def next_fire(task: Task, now: datetime) -> datetime:
     """任务下一次应该在什么时刻跑 (北京时区)。"""

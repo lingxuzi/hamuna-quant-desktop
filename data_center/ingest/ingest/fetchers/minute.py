@@ -33,7 +33,7 @@ from ingest.clock import cn_now, cn_today
 from ingest.normalize import minute_rows, symbol_to_eltdx
 from ingest.parallel import bounded_map
 from ingest.staging import StageWriter
-from ingest.store import clear_dir, table_dir
+from ingest.store import clear_dir, table_dir, upsert_partition
 
 logger = logging.getLogger(__name__)
 
@@ -140,16 +140,47 @@ def sync_intraday(client: ElTdxClient, data_dir,
         finally:
             writer.close()
 
-    # 收盘后清理: 瞬态数据只服务盘中分时图, 留着会让中心的内存快照白占
-    # 一份分钟数据 (盘中 5600 只 × 240 根 ≈ 134 万行)。
+    # 收盘后: 先把当日瞬态分钟并入正式分区, 再清瞬态。
+    #
+    # 盘中只写瞬态目录, 正式 kline_minute / kline_etf_minute 永远停在昨天 ——
+    # 若不并, 当日收盘后的正式分钟要等下一轮 minute_history 回补才补齐 (而那要
+    # 全量重拉 97 天)。这里把今日瞬态「增量」并入正式当日分区: 读瞬态当日文件
+    # → upsert 进正式 date=今日, 幂等且不去碰历史。指数不落正式 (见模块头), 跳过。
+    #
+    # 只在 >15:05 触发 (收盘后留余量), 此刻瞬态已是当日全量, 并入即定版。
     now = cn_now()
     if now.time() > _INTRADAY_END:
+        merged = _commit_transient_to_formal(data_dir, today.isoformat())
+        if merged:
+            logger.info("收盘并入正式分钟: %s", merged)
         cleared = 0
         for t in ("index_minute", "intraday_minute", "etf_intraday_minute"):
             cleared += clear_dir(table_dir(data_dir, t))
         if cleared:
             logger.info("收盘清理瞬态分钟: %d 个文件", cleared)
     return written
+
+
+# 瞬态 → 正式 的映射。指数不在此表 (指数分钟从不落正式分区, 见模块头)。
+_TRANSIENT_TO_FORMAL = {"intraday_minute": "kline_minute",
+                        "etf_intraday_minute": "kline_etf_minute"}
+
+
+def _commit_transient_to_formal(data_dir, day: str) -> dict[str, int]:
+    """把 ``day`` 当日的瞬态分钟并入正式分区, 返回 {正式表: 合并后行数}。
+
+    幂等: 读瞬态当日分区 → upsert 进正式当日分区 (唯一键 merge)。只碰当日,
+    不动历史。瞬态无该日分区时跳过 (空仓/停牌日)。
+    """
+    merged: dict[str, int] = {}
+    for transient, formal in _TRANSIENT_TO_FORMAL.items():
+        out = table_dir(data_dir, transient) / f"date={day}" / "part.parquet"
+        if not out.exists():
+            continue
+        rows = pl.read_parquet(out)
+        if not rows.is_empty():
+            merged[formal] = upsert_partition(data_dir, formal, day, rows)
+    return merged
 
 
 def in_intraday_window(now: datetime | None = None) -> bool:

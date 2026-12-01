@@ -108,7 +108,7 @@
   .jobs { border-top: 1px solid var(--rule-strong); }
   .job {
     display: grid;
-    grid-template-columns: 96px 54px minmax(0, 1.1fr) 40px minmax(0, 1fr) 62px;
+    grid-template-columns: 96px 54px minmax(0, 1.1fr) 40px minmax(0, 1fr) 56px 62px;
     gap: 12px; align-items: center;
     padding: 7px 0; border-bottom: 1px solid var(--rule); min-height: 36px;
   }
@@ -120,6 +120,25 @@
   .job > .pct { font-family: var(--mono); font-size: 10.5px; text-align: right; font-variant-numeric: tabular-nums; color: var(--ink-2); }
   .job > .msg { font-size: 10.5px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .job > button { height: 26px; padding: 0 10px; font-size: 11px; justify-self: end; }
+  /* 自动开关: 26px 胶囊, 与「同步」按钮等高。激活=赭石实底白字(高对比),
+   * 关闭=素底灰字; 关掉只停自动调度, 右边「同步」手动按钮照常可用。 */
+  .job > .auto { justify-self: start; height: 26px; min-width: 52px; padding: 0 8px;
+    font-size: 10.5px; border-radius: 3px; border: 1px solid var(--rule);
+    background: var(--leaf-2); color: var(--ink-3); display: inline-flex;
+    align-items: center; justify-content: center; white-space: nowrap;
+    overflow: hidden; text-overflow: ellipsis; font-family: var(--sans);
+    cursor: pointer; transition: background .15s, color .15s; }
+  .job > .auto.on { background: var(--ochre); border-color: var(--ochre); color: #fff; }
+  .job > .auto:hover:not(:disabled) { border-color: var(--ochre); }
+  .job > .auto:disabled { opacity: .45; cursor: default; }
+  .job > .manual { justify-self: start; font-size: 10px; color: var(--ink-3);
+    white-space: nowrap; font-family: var(--mono); }
+  /* 列头: 与任务行同一套栅格, 让各列对号入座 */
+  .job-head { display: grid;
+    grid-template-columns: 96px 54px minmax(0, 1.1fr) 40px minmax(0, 1fr) 56px 62px;
+    gap: 12px; align-items: center; padding: 0 0 5px; border-bottom: 1px solid var(--rule-strong);
+    font-family: var(--mono); font-size: 9px; letter-spacing: .1em; color: var(--ink-3); }
+  .job-head > .r { text-align: right; }
   /* 两者都是 <span> —— 不加 display:block 时 height/width 不生效, 进度条永远是空的 */
   .bar-track { display: block; height: 3px; background: var(--leaf-2); overflow: hidden; }
   .bar-fill { display: block; height: 100%; width: 0; background: var(--ochre); transition: width .35s ease-out; }
@@ -140,12 +159,15 @@
 
 <div class="readout" id="cards"></div>
 
-<div class="sec-h">手 动 同 步<span class="sp"></span><span id="chan"></span></div>
+<div class="sec-h">数 据 同 步<span class="sp"></span><span id="chan"></span></div>
 <div class="agg" id="agg" hidden>
   <span class="lab">总 进 度</span>
   <span class="bar-track"><span class="bar-fill" id="aggbar"></span></span>
   <span class="pct" id="aggpct">0%</span>
   <span class="cnt" id="aggcnt"></span>
+</div>
+<div class="job-head">
+  <span>任务</span><span>状态</span><span></span><span class="r">进度</span><span>说明</span><span>自动</span><span></span>
 </div>
 <div class="jobs" id="jobs"></div>
 <div class="note" id="jobsmsg"></div>
@@ -325,6 +347,8 @@
   function renderJobs(status) {
     var jobs = status.jobs || {};
     var allowed = status.allowed || [];
+    var scheduled = status.scheduled || [];
+    var auto = status.auto || {};
     $('chan').textContent = '行情 1 路 · 扶摇 2 路 · 快照 3 路';
 
     $('jobs').innerHTML = allowed.map(function (name) {
@@ -339,12 +363,25 @@
       if (!active && job.message) msg = job.message;
       if (!active && job.seconds != null) msg = (msg ? msg + ' · ' : '') + job.seconds + 's';
       if (!active && job.finished_at) msg = (msg ? msg + ' · ' : '') + fmtTime(job.finished_at);
+      // 自动开关列: 有日程的任务给「自动/手动」切换; 无日程 (minute_history) 标「仅手动」。
+      var autoCell;
+      if (scheduled.indexOf(name) >= 0) {
+        var on = !!auto[name];
+        autoCell = '<button class="auto ' + (on ? 'on' : '') + '" data-auto="' + esc(name) +
+          '" data-enabled="' + (on ? '1' : '0') + '"' +
+          ' title="' + esc(on ? '当前自动同步，点击改为仅手动（仍可点右侧「同步」）'
+                              : '当前仅手动，点击恢复自动同步') + '">' +
+          (on ? '自动' : '手动') + '</button>';
+      } else {
+        autoCell = '<span class="manual" title="该任务无日程，只能手动触发">仅手动</span>';
+      }
       return '<div class="job">' +
         '<span class="name" title="' + esc(label + ' · ' + (CHANNEL_LABELS[job.channel] || '-')) + '">' + esc(label) + '</span>' +
         '<span class="st ' + stCls + '">' + esc(STATE_LABELS[state] || '未运行') + '</span>' +
         '<span class="bar-track"><span class="bar-fill" style="width:' + pct + '%"></span></span>' +
         '<span class="pct">' + (active || state === 'succeeded' ? pct + '%' : '—') + '</span>' +
         '<span class="msg" title="' + esc(msg) + '">' + esc(msg || '—') + '</span>' +
+        autoCell +
         '<button class="ghost" data-task="' + esc(name) + '"' + (active ? ' disabled' : '') +
         ' title="' + esc(active ? label + '：' + (STATE_LABELS[state] || state) : '立即执行一次 ' + label) +
         '">同步</button></div>';
@@ -395,7 +432,29 @@
       .catch(function (e) { say(e.message, true); });
   }
 
+  function toggleAuto(name, enable) {
+    say((enable ? '开启 ' : '关闭 ') + (TASK_LABELS[name] || name) + ' 自动同步 …');
+    fetch('/v1/admin/jobs/' + encodeURIComponent(name) + '/auto', {
+      method: 'POST', headers: authHeaders(),
+      body: JSON.stringify({ enabled: enable })
+    })
+      .then(function (res) {
+        return res.json().then(function (d) {
+          if (!res.ok) throw new Error(d.error || ('HTTP ' + res.status));
+          if (d.ok === false) throw new Error(d.message || '未受理');
+          return d;
+        });
+      })
+      .then(function (d) { say(d.message || '已更新'); fetchJobs(); })
+      .catch(function (e) { say(e.message, true); });
+  }
+
   $('jobs').addEventListener('click', function (e) {
+    var autoBtn = e.target.closest('button[data-auto]');
+    if (autoBtn && !autoBtn.disabled) {
+      toggleAuto(autoBtn.getAttribute('data-auto'), autoBtn.getAttribute('data-enabled') !== '1');
+      return;
+    }
     var btn = e.target.closest('button[data-task]');
     if (btn && !btn.disabled) startTask(btn.getAttribute('data-task'));
   });

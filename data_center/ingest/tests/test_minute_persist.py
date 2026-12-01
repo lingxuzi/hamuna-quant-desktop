@@ -13,7 +13,9 @@ import polars as pl
 import pytest
 
 from ingest import contract
+from ingest.fetchers import minute
 from ingest.staging import StageWriter
+from ingest.store import upsert_partition
 
 
 def _frame(symbol: str, day: str, close: float) -> pl.DataFrame:
@@ -38,3 +40,44 @@ def test_history_partitions_by_date(tmp_path, table):
     assert d26.exists() and d27.exists(), "两天的分区都要落盘"
     assert pl.read_parquet(d26).schema == contract.MINUTE, "分区列契约必须干净"
     assert pl.read_parquet(d27)["close"].to_list() == [1710.0, 1710.0]
+
+
+@pytest.mark.parametrize("transient, formal", [
+    ("intraday_minute", "kline_minute"),
+    ("etf_intraday_minute", "kline_etf_minute"),
+])
+def test_commit_transient_to_formal(tmp_path, transient, formal):
+    """收盘把当日瞬态分钟并入正式分区: 落进正式 date=当日, 幂等, 不碰历史。
+
+    这是「手动项自动同步」的核心 —— 盘中只写瞬态, 收盘补齐正式当日分区,
+    否则正式分钟永远差一天。
+    """
+    day = "2026-11-28"
+    # 历史正式分区 (昨天): 并入后必须原样保留
+    upsert_partition(tmp_path, formal, "2026-11-27", _frame("600519.SH", "2026-11-27", 1.0))
+
+    # 瞬态当日分区
+    writer = StageWriter(tmp_path, transient)
+    writer.add(_frame("600519.SH", day, 9.9))
+    writer.commit()
+
+    merged = minute._commit_transient_to_formal(tmp_path, day)
+    assert merged.get(formal) == 2, "当日应并入 2 行"
+
+    formal_day = tmp_path / formal / f"date={day}" / "part.parquet"
+    assert formal_day.exists(), "正式分区应出现当日"
+    assert pl.read_parquet(formal_day)["close"].to_list() == [9.9, 9.9]
+    # 历史分区不受影响
+    hist_day = tmp_path / formal / "date=2026-11-27" / "part.parquet"
+    assert pl.read_parquet(hist_day)["close"].to_list() == [1.0, 1.0]
+
+    # 幂等: 再并一次, 行数不变
+    again = minute._commit_transient_to_formal(tmp_path, day)
+    assert again.get(formal) == 2
+
+
+def test_commit_transient_skips_missing_day(tmp_path):
+    """瞬态无当日分区时(停牌/空仓)不落任何正式文件。"""
+    assert minute._commit_transient_to_formal(tmp_path, "2026-11-29") == {}
+    assert not (tmp_path / "kline_minute").exists()
+

@@ -98,6 +98,8 @@ func (s *Server) Handler() http.Handler {
 	// 手动同步：任务跑在 ingest 进程里，这里只做管理入口 + 状态回捞。
 	mux.HandleFunc("GET /v1/admin/jobs", s.adminGuard(s.adminJobs))
 	mux.HandleFunc("POST /v1/admin/jobs/{task}", s.adminGuard(s.adminStartJob))
+	// 自动调度开关：关掉只停「按日程自动跑」，手动同步按钮照常可用。
+	mux.HandleFunc("POST /v1/admin/jobs/{task}/auto", s.adminGuard(s.adminSetAuto))
 
 	return gzipMiddleware(mux)
 }

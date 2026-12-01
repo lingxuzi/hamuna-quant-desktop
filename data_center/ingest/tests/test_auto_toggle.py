@@ -1,0 +1,115 @@
+"""每任务自动调度开关: 持久化 / 调度跳过 / 状态回报 / HTTP 触发面。
+
+关闭自动只停「按日程自动跑」, 手动按钮不受影响 —— 这是本特性的核心语义,
+测试围绕它: 先证开关落盘 + 状态回读正确, 再证调度循环真的跳过被关的任务。
+"""
+
+from __future__ import annotations
+
+import json
+import urllib.request
+
+import pytest
+
+from ingest import autoctl
+from ingest import main as ingest_main
+from ingest.live import quotesrv
+
+
+def test_autoctl_roundtrip(tmp_path):
+    assert autoctl.load_disabled(tmp_path) == set(), "缺文件默认全启用"
+    autoctl.save_disabled(tmp_path, {"financial", "premarket"})
+    assert autoctl.load_disabled(tmp_path) == {"financial", "premarket"}
+    # 损坏内容退化为全启用, 不抛
+    (tmp_path / ".ingest_auto.json").write_text("{not json", encoding="utf-8")
+    assert autoctl.load_disabled(tmp_path) == set()
+
+
+def test_autostate_mtime_cache(tmp_path):
+    st = autoctl.AutoState(tmp_path)
+    assert st.disabled() == set()
+    autoctl.save_disabled(tmp_path, {"daily_pipeline"})
+    assert st.disabled() == {"daily_pipeline"}, "mtime 变了要重读"
+
+
+def test_set_auto_persists_and_rejects_unscheduled(tmp_path):
+    ok, msg = ingest_main.set_auto("daily_pipeline", False, tmp_path)
+    assert ok, msg
+    assert autoctl.load_disabled(tmp_path) == {"daily_pipeline"}
+    ok, _ = ingest_main.set_auto("daily_pipeline", True, tmp_path)
+    assert ok and autoctl.load_disabled(tmp_path) == set()
+
+    # minute_history 无日程, 谈自动没意义
+    ok, msg = ingest_main.set_auto("minute_history", False, tmp_path)
+    assert not ok and "无自动调度" in msg
+
+
+def test_job_status_reports_auto_state(tmp_path, monkeypatch):
+    monkeypatch.setattr(ingest_main, "_jobs", {})
+    monkeypatch.setattr(ingest_main, "_auto_state", autoctl.AutoState(tmp_path))
+    autoctl.save_disabled(tmp_path, {"financial"})
+    status = ingest_main.job_status()
+    assert "daily_pipeline" in status["scheduled"]
+    assert "minute_history" not in status["scheduled"], "无日程任务不该进 scheduled"
+    assert status["auto"]["financial"] is False
+    assert status["auto"]["daily_pipeline"] is True
+
+
+@pytest.mark.parametrize("disabled, expect_call", [(False, True), (True, False)])
+def test_loop_respects_disabled(tmp_path, monkeypatch, disabled, expect_call):
+    """调度循环: 被关自动的任务不运行; 未关的照常运行。"""
+    calls: list[str] = []
+    monkeypatch.setattr(ingest_main, "_STOP", False)
+    monkeypatch.setattr(ingest_main, "needs_bootstrap", lambda d: False)
+    monkeypatch.setattr(ingest_main.schedule, "due_tasks", lambda now: ["daily_pipeline"])
+    monkeypatch.setattr(ingest_main, "run_task",
+                        lambda name, c, d: calls.append(name))
+
+    ticks = {"n": 0}
+
+    def fake_sleep(_s):
+        ticks["n"] += 1
+        if ticks["n"] >= 3:
+            ingest_main._STOP = True  # 跑 3 圈后收工
+
+    monkeypatch.setattr(ingest_main.time, "sleep", fake_sleep)
+    if disabled:
+        autoctl.save_disabled(tmp_path, {"daily_pipeline"})
+
+    ingest_main.loop(None, tmp_path)
+    if expect_call:
+        assert calls == ["daily_pipeline"], "未关自动应触发 (同分钟去重为 1 次)"
+    else:
+        assert calls == [], "关自动的任务不该被调度循环触发"
+
+
+@pytest.fixture()
+def toggle_server(tmp_path):
+    got: list[tuple[str, bool]] = []
+
+    def toggle(name, enabled):
+        got.append((name, enabled))
+        return True, f"{name}={'开' if enabled else '关'}"
+
+    srv = quotesrv.serve(0, jobs={
+        "status": lambda: {"allowed": [], "scheduled": [], "auto": {}, "jobs": {}},
+        "start": lambda name: (False, "noop"),
+        "toggle": toggle,
+    })
+    port = srv.server_address[1]
+    yield f"http://127.0.0.1:{port}", got
+    srv.shutdown()
+
+
+def test_http_toggle(toggle_server):
+    base, got = toggle_server
+    req = urllib.request.Request(
+        base + "/api/internal/toggle",
+        data=json.dumps({"task": "daily_pipeline", "enabled": False}).encode(),
+        headers={"Content-Type": "application/json"}, method="POST",
+    )
+    with urllib.request.urlopen(req) as resp:
+        assert resp.status == 202
+        body = json.loads(resp.read())
+    assert body["ok"] is True
+    assert got == [("daily_pipeline", False)]
