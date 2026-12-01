@@ -83,6 +83,24 @@ def test_loop_respects_disabled(tmp_path, monkeypatch, disabled, expect_call):
         assert calls == [], "关自动的任务不该被调度循环触发"
 
 
+def test_minute_history_fires_at_1710_weekday():
+    """分钟历史每日 17:10 (盘后) 触发; 周末与其它分钟不触发。"""
+    from datetime import datetime
+
+    from ingest.clock import CN_TZ
+    from ingest.schedule import due_tasks
+
+    def at(y, m, d, hh, mm, ss=5):
+        return datetime(y, m, d, hh, mm, ss, tzinfo=CN_TZ)
+
+    # 2026-12-01 是周二 (工作日)
+    assert "minute_history" in due_tasks(at(2026, 12, 1, 17, 10))
+    assert "minute_history" not in due_tasks(at(2026, 12, 1, 17, 9))
+    assert "minute_history" not in due_tasks(at(2026, 12, 1, 17, 11))
+    # 2026-12-05 是周六
+    assert "minute_history" not in due_tasks(at(2026, 12, 5, 17, 10))
+
+
 def test_loop_dispatches_minute_history_async(tmp_path, monkeypatch):
     """minute_history 有日程但走后台通道 (start_job), 不阻塞单线程循环。"""
     ran: list[str] = []
