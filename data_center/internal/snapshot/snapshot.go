@@ -223,19 +223,20 @@ func (s *Snapshot) load() (*Data, error) {
 	symOfDaily := func(r *store.DailyRow) string { return r.Symbol }
 	symOfMinute := func(r *store.MinuteRow) string { return r.Symbol }
 
-	d.Daily = newLazyVec(store.DatasetDaily, dparts, symOfDaily, costDaily, s.cache, s.counts)
-	d.Minute = newLazyVec(store.DatasetMinute, minuteParts, symOfMinute, costMinute, s.cache, s.counts)
+	d.Daily = newLazyVec(store.DatasetDaily, dparts, symOfDaily, costDaily, false, s.cache, s.counts)
+	d.Minute = newLazyVec(store.DatasetMinute, minuteParts, symOfMinute, costMinute, true, s.cache, s.counts)
 
 	// 指数/ETF/瞬态：数据量小或常空，同样按需解码即可，读失败不阻塞主数据。
-	d.DailyIndex = lazyOptional(s, store.DatasetDailyIndex, symOfDaily, costDaily)
-	d.DailyETF = lazyOptional(s, store.DatasetDailyETF, symOfDaily, costDaily)
-	d.MinuteETF = lazyOptional(s, store.DatasetMinuteETF, symOfMinute, costMinute)
-	d.MinuteIndex = lazyOptional(s, store.DatasetMinuteIndex, symOfMinute, costMinute)
-	d.IntradayMinute = lazyOptional(s, store.DatasetIntradayMinute, symOfMinute, costMinute)
-	d.IntradayMinuteETF = lazyOptional(s, store.DatasetETFIntradayMin, symOfMinute, costMinute)
+	// 分钟类 filterable=true（大分区按 symbol 行组窄读）；日K 小分区走全量+缓存。
+	d.DailyIndex = lazyOptional(s, store.DatasetDailyIndex, symOfDaily, costDaily, false)
+	d.DailyETF = lazyOptional(s, store.DatasetDailyETF, symOfDaily, costDaily, false)
+	d.MinuteETF = lazyOptional(s, store.DatasetMinuteETF, symOfMinute, costMinute, true)
+	d.MinuteIndex = lazyOptional(s, store.DatasetMinuteIndex, symOfMinute, costMinute, true)
+	d.IntradayMinute = lazyOptional(s, store.DatasetIntradayMinute, symOfMinute, costMinute, true)
+	d.IntradayMinuteETF = lazyOptional(s, store.DatasetETFIntradayMin, symOfMinute, costMinute, true)
 
 	// depth5：无 symbol 索引（日终定版，客户端按日期整批取）
-	d.Depth5 = lazyOptional[store.Depth5Row](s, store.DatasetDepth5, nil, costDepth5)
+	d.Depth5 = lazyOptional[store.Depth5Row](s, store.DatasetDepth5, nil, costDepth5, false)
 
 	// adj_factor / adj_factor_etf：单文件，按 mtime 判断要不要重读
 	d.AdjFactor, s.adjRows, s.adjMTime = loadAdjFile(s.cat, store.DatasetAdjFactor,
@@ -252,13 +253,13 @@ func (s *Snapshot) load() (*Data, error) {
 }
 
 // lazyOptional 建一个按需解码的 Vec；分区清单读不到就是空 Vec。
-func lazyOptional[T any](s *Snapshot, ds string, symOf func(*T) string, cost int64) *Vec[T] {
+func lazyOptional[T any](s *Snapshot, ds string, symOf func(*T) string, cost int64, filterable bool) *Vec[T] {
 	parts, err := s.cat.Partitions(ds)
 	if err != nil {
 		slog.Warn("分区清单读取失败, 该数据集本轮为空", "dataset", ds, "err", err)
 		return nil
 	}
-	return newLazyVec(ds, parts, symOf, cost, s.cache, s.counts)
+	return newLazyVec(ds, parts, symOf, cost, filterable, s.cache, s.counts)
 }
 
 // loadAdjFile 读单文件除权因子；文件缺失返回上一份（nil 也行）。

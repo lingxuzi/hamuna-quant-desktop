@@ -28,12 +28,28 @@ func (p *part[T]) count() int {
 }
 
 // load 取分区行与 symbol 索引；读失败或空分区返回 ok=false（跳过该分区）。
-func (p *part[T]) load() ([]T, map[string][]int, bool) {
+//
+// want 非空且分区可窄读时（分钟大表），只解 symbol 落在 want 内的行组 —— 单只
+// 查询从「解整个分区 134 万行」降到「解 1 个行组 ~12 万行」。窄读结果不进 LRU
+// （它只含部分行，缓存会污染全量语义）；全量读仍走缓存。日K 分区只有 ~5000 行，
+// 解码本就便宜，filterable=false 走全量 + 缓存。
+func (p *part[T]) load(want map[string]struct{}) ([]T, map[string][]int, bool) {
 	if p.lazy == nil {
 		if len(p.rows) == 0 {
 			return nil, nil, false
 		}
 		return p.rows, p.bySym, true
+	}
+	if p.lazy.filterable && len(want) > 0 && p.lazy.symOf != nil {
+		rows, err := store.ReadRowsBySymbols(p.lazy.path, want, p.lazy.symOf)
+		if err != nil {
+			slog.Warn("分区窄读失败，跳过", "dataset", p.lazy.ds, "path", p.lazy.path, "err", err)
+			return nil, nil, false
+		}
+		if len(rows) == 0 {
+			return nil, nil, false
+		}
+		return rows, indexBySymbol(rows, p.lazy.symOf), true
 	}
 	d, err := p.lazy.get()
 	if err != nil {
@@ -54,13 +70,14 @@ type partData[T any] struct {
 
 // lazyPart 描述一个尚未解码的磁盘分区。
 type lazyPart[T any] struct {
-	ds    string
-	path  string
-	mtime time.Time
-	nRows int
-	symOf func(*T) string // nil = 不建 symbol 索引（depth5）
-	cost  int64           // 每行估算字节数，只用于 LRU 预算
-	cache *partCache
+	ds         string
+	path       string
+	mtime      time.Time
+	nRows      int
+	symOf      func(*T) string // nil = 不建 symbol 索引（depth5）
+	cost       int64           // 每行估算字节数，只用于 LRU 预算
+	filterable bool            // 是否按 symbol 行组窄读（分钟大表 true）
+	cache      *partCache
 }
 
 func (lp *lazyPart[T]) get() (*partData[T], error) {
@@ -131,12 +148,19 @@ func (v *Vec[T]) Walk(symbols []string, start, end int32, fn func(*T) bool) {
 	if v == nil {
 		return
 	}
+	var want map[string]struct{}
+	if len(symbols) > 0 {
+		want = make(map[string]struct{}, len(symbols))
+		for _, s := range symbols {
+			want[s] = struct{}{}
+		}
+	}
 	for i := range v.parts {
 		p := &v.parts[i]
 		if day := p.date; (start != 0 && day < start) || (end != 0 && day > end) {
 			continue
 		}
-		rows, bySym, ok := p.load()
+		rows, bySym, ok := p.load(want)
 		if !ok {
 			continue
 		}
@@ -198,13 +222,13 @@ func (rc *rowCounts) rows(path string, mtime time.Time) int {
 
 // newLazyVec 根据分区清单构建按需解码的 Vec。不读任何分区内容，只读 footer 行数。
 func newLazyVec[T any](ds string, parts []store.Partition, symOf func(*T) string,
-	cost int64, cache *partCache, counts *rowCounts) *Vec[T] {
+	cost int64, filterable bool, cache *partCache, counts *rowCounts) *Vec[T] {
 	v := &Vec[T]{parts: make([]part[T], 0, len(parts))}
 	for _, p := range parts {
 		n := counts.rows(p.Path, p.MTime)
 		v.parts = append(v.parts, part[T]{date: dirDate(p.Date), lazy: &lazyPart[T]{
 			ds: ds, path: p.Path, mtime: p.MTime, nRows: n,
-			symOf: symOf, cost: cost, cache: cache,
+			symOf: symOf, cost: cost, filterable: filterable, cache: cache,
 		}})
 		v.rows += n
 	}

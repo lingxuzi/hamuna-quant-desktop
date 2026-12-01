@@ -36,7 +36,7 @@ func TestLazyVecMetadataNoDecode(t *testing.T) {
 
 	decoded := 0
 	v := newLazyVec(store.DatasetDaily, parts, func(r *store.DailyRow) string { return r.Symbol },
-		costDaily, newPartCache(1<<30), newRowCounts())
+		costDaily, false, newPartCache(1<<30), newRowCounts())
 	v.parts[0].lazy.symOf = func(r *store.DailyRow) string { decoded++; return r.Symbol }
 
 	if v.Len() != 1 {
@@ -66,7 +66,7 @@ func TestLazyVecEviction(t *testing.T) {
 	// 预算 = 一个分区（1 行 × costDaily）
 	cache := newPartCache(costDaily)
 	v := newLazyVec(store.DatasetDaily, parts, func(r *store.DailyRow) string { return r.Symbol },
-		costDaily, cache, newRowCounts())
+		costDaily, false, cache, newRowCounts())
 
 	walk := func() {
 		v.Walk(nil, 0, 0, func(*store.DailyRow) bool { return true })
@@ -92,7 +92,7 @@ func TestLazyVecMTimeInvalidation(t *testing.T) {
 	rc := newRowCounts()
 
 	parts, _ := store.NewCatalog(root).Partitions(ds)
-	v1 := newLazyVec(ds, parts, func(r *store.DailyRow) string { return r.Symbol }, costDaily, cache, rc)
+	v1 := newLazyVec(ds, parts, func(r *store.DailyRow) string { return r.Symbol }, costDaily, false, cache, rc)
 	var got string
 	v1.Walk(nil, 0, 0, func(r *store.DailyRow) bool { got = r.Symbol; return true })
 	if got != "A" {
@@ -107,7 +107,7 @@ func TestLazyVecMTimeInvalidation(t *testing.T) {
 	_ = os.Chtimes(p, future, future)
 
 	parts2, _ := store.NewCatalog(root).Partitions(ds)
-	v2 := newLazyVec(ds, parts2, func(r *store.DailyRow) string { return r.Symbol }, costDaily, cache, rc)
+	v2 := newLazyVec(ds, parts2, func(r *store.DailyRow) string { return r.Symbol }, costDaily, false, cache, rc)
 	v2.Walk(nil, 0, 0, func(r *store.DailyRow) bool { got = r.Symbol; return true })
 	if got != "B" {
 		t.Fatalf("分区改写后应读到 B, 实际 %q", got)
