@@ -9,8 +9,12 @@
  * 按子项罗列而非拆成独立能力 —— 与设置页能力路由矩阵的粒度保持一致。
  */
 import { useEffect, useState } from 'react'
+import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { Loader2, Download, CheckCircle2, Hourglass, Clock, Table2 } from 'lucide-react'
 import { useFinancialStatus, useFinancialSync } from '@/lib/useFinancials'
+import { api } from '@/lib/api'
+import { QK } from '@/lib/queryKeys'
+import { Switch } from '@/components/Switch'
 import { fmtBigNum } from '@/lib/format'
 import { toast } from '@/components/Toast'
 
@@ -27,6 +31,15 @@ const TABLE_ORDER = ['metrics', 'income', 'balance_sheet', 'cash_flow', 'shares'
 export function FinancialSyncPanel() {
   const { data: status, isLoading } = useFinancialStatus()
   const syncMut = useFinancialSync()
+  const qc = useQueryClient()
+
+  // 自动同步开关 (周频 metrics)。手动拉取不受此开关影响。
+  const prefs = useQuery({ queryKey: QK.preferences, queryFn: api.preferences })
+  const autoOn = prefs.data?.financial_sync_enabled ?? true
+  const toggleAuto = useMutation({
+    mutationFn: (enabled: boolean) => api.updateFinancialSyncEnabled(enabled),
+    onSuccess: () => qc.invalidateQueries({ queryKey: QK.preferences }),
+  })
 
   // 本次同步的起止追踪:后端每张表完成即更新 last_sync, 用时间戳判断进度,
   // 与财务分析页同一套口径 (那里是全页 5 张卡, 这里是紧凑列表)。
@@ -108,9 +121,18 @@ export function FinancialSyncPanel() {
 
   return (
     <div className="space-y-3">
+      <div className="flex items-center justify-between gap-3 rounded-card border border-border bg-base/30 px-3 py-2.5">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <Switch checked={autoOn} onChange={(next) => toggleAuto.mutate(next)} label="财务自动同步" disabled={toggleAuto.isPending} />
+            <span className="text-xs font-medium text-foreground">自动同步{autoOn ? '已开启' : '已关闭'}</span>
+          </div>
+          <div className="mt-1 text-[10px] leading-snug text-muted">每周自动更新核心指标；财报随季报更新，无需频繁拉取。手动同步不受影响。</div>
+        </div>
+      </div>
+
       <div className="text-[11px] leading-relaxed text-muted">
         5 张表同属「财务数据」这一个能力 (同一数据源 / 同一门禁), 可整体同步或单独更新某一张。
-        财务不在盘后管道内, 需在此手动拉取。
       </div>
 
       <div className="divide-y divide-border/50 rounded-card border border-border bg-base/20">

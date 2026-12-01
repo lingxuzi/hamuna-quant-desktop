@@ -17,18 +17,19 @@ import {
   Database,
   Puzzle,
 } from 'lucide-react'
-import { api } from '@/lib/api'
+import { api, type Preferences } from '@/lib/api'
 import { toast } from '@/components/Toast'
 import { useCapabilityMatrix } from '@/lib/useSharedQueries'
 import { QK } from '@/lib/queryKeys'
 import { Inscription, useQuoteDate, useQuoteRunning } from '@/components/Inscription'
+import { Switch } from '@/components/Switch'
 import { cn } from '@/lib/cn'
 
 // ===== 引导页:5 步向导 =====
-// 0. 使用须知  1. 功能介绍  2. 数据源与 Key  3. 能力路由检测  4. 完成 → 写标记 → 进面板
+// 0. 使用须知  1. 功能介绍  2. 数据配置(拉取开关)  3. 能力路由检测  4. 完成 → 写标记+落盘开关 → 进面板
 // 版式取自 design/v2/30-onboarding.html: 卷首 + 步骤条 + 两栏论题/须知 + 页脚动作。
 
-const STEPS = ['使用须知', '功能介绍', '数据源', '能力路由', '完成'] as const
+const STEPS = ['使用须知', '功能介绍', '数据配置', '能力路由', '完成'] as const
 
 const HIGHLIGHTS = [
   { icon: LineChart,   title: '看板与自选', desc: '市场全景看板、涨跌分布、情绪雷达，自定义自选列表' },
@@ -51,7 +52,19 @@ export function Onboarding() {
 
   const [step, setStep] = useState(0)
 
-  // 完成向导 —— 写后端标记,使守卫放行
+  // 数据配置开关: 提升到顶层, 中途「上一步/下一步」只改本地态; 只有点「进入面板」
+  // 才随 completeOnboarding 一次性落盘 (Q1 真落盘语义)。
+  const [pull, setPull] = useState<Partial<Pick<Preferences,
+    'pipeline_pull_a_share' | 'pipeline_pull_etf' | 'pipeline_pull_index'
+    | 'minute_sync_enabled' | 'financial_sync_enabled'>>>({
+    pipeline_pull_a_share: true,
+    pipeline_pull_etf: true,
+    pipeline_pull_index: true,
+    minute_sync_enabled: true,
+    financial_sync_enabled: true,
+  })
+
+  // 完成向导 —— 写后端标记 + 落盘开关, 使守卫放行
   const complete = useMutation({
     mutationFn: api.completeOnboarding,
     onSuccess: (data) => {
@@ -70,7 +83,7 @@ export function Onboarding() {
     },
   })
 
-  const finish = () => complete.mutate()
+  const finish = () => complete.mutate(pull)
 
   return (
     <div className="page scroll-shell h-full overflow-auto scrollbar-gutter-stable">
@@ -99,7 +112,12 @@ export function Onboarding() {
           {step === 0 && <DisclaimerStep onNext={() => setStep(1)} />}
           {step === 1 && <WelcomeStep onNext={() => setStep(2)} onSkip={finish} />}
           {step === 2 && (
-            <DataSourceStep onNext={() => setStep(3)} onBack={() => setStep(1)} />
+            <DataSourceStep
+              value={pull}
+              onChange={(patch) => setPull(v => ({ ...v, ...patch }))}
+              onNext={() => setStep(3)}
+              onBack={() => setStep(1)}
+            />
           )}
           {step === 3 && <ResultStep onNext={() => setStep(4)} onBack={() => setStep(2)} />}
           {step === 4 && <FinishStep onNext={finish} onBack={() => setStep(3)} pending={complete.isPending} />}
@@ -210,7 +228,34 @@ const DATASET_LABELS: Record<string, string> = {
   financial: '财务数据',
 }
 
-function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => void }) {
+type PullToggle = keyof Pick<Preferences,
+  'pipeline_pull_a_share' | 'pipeline_pull_etf' | 'pipeline_pull_index'
+  | 'minute_sync_enabled' | 'financial_sync_enabled'>
+
+interface ConfigItem {
+  key: PullToggle
+  label: string
+  desc: string
+}
+
+// 五项拉取开关。分钟 K 是覆盖股票+ETF 的单一全局闸门 (与三个日线开关独立),
+// ETF 日线开关同时决定 ETF 是否进入分钟池。
+const CONFIG_ITEMS: ConfigItem[] = [
+  { key: 'pipeline_pull_a_share', label: '股票日线', desc: '沪深京 A 股日K，约 5500 只，盘后自动拉取' },
+  { key: 'pipeline_pull_etf', label: 'ETF 日线与分钟', desc: '场内基金约 1900 只；关闭后 ETF 名录与分钟一并跳过' },
+  { key: 'pipeline_pull_index', label: '指数日线', desc: '主要市场指数约 600 只' },
+  { key: 'minute_sync_enabled', label: '分钟K', desc: '股票 + ETF 分钟，统一开关；首次较慢，一次性补齐' },
+  { key: 'financial_sync_enabled', label: '财务数据', desc: '财报与核心指标，每周自动同步一次' },
+]
+
+function DataSourceStep({
+  value, onChange, onNext, onBack,
+}: {
+  value: Partial<Record<PullToggle, boolean>>
+  onChange: (patch: Partial<Record<PullToggle, boolean>>) => void
+  onNext: () => void
+  onBack: () => void
+}) {
   const sources = useQuery({
     queryKey: QK.dataSources,
     queryFn: api.dataSources,
@@ -223,8 +268,8 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
   return (
     <div>
       <section className="thesis">
-        <h1>数据源</h1>
-        <p>行情数据来自团队数据中心，已随客户端配置好，无需额外设置。</p>
+        <h1>数据配置</h1>
+        <p>行情来自团队数据中心，已随客户端配置好。选择首次自动拉取哪些数据，进入面板后仍可随时调整。</p>
       </section>
 
       {sources.isLoading ? (
@@ -243,9 +288,6 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
               <div className="tag-row mt-1.5">
                 {(builtin?.datasets ?? []).map(ds => <span key={ds}>{DATASET_LABELS[ds] ?? ds}</span>)}
               </div>
-              <small>
-                团队统一取数的行情源，提供日K、除权因子、实时行情、分钟K、五档盘口、全量分钟、财务与标的维表。
-              </small>
               {!ready && <small>未连接到数据中心，请检查客户端配置的服务器地址。</small>}
             </div>
             <div className="ctl">
@@ -254,6 +296,23 @@ function DataSourceStep({ onNext, onBack }: { onNext: () => void; onBack: () => 
           </div>
         </div>
       )}
+
+      <div className="rowset mt-2">
+        {CONFIG_ITEMS.map(item => {
+          const on = value[item.key] ?? true
+          return (
+            <div className="r" key={item.key}>
+              <div className="lab">
+                <b>{item.label}</b>
+                <small>{item.desc}</small>
+              </div>
+              <div className="ctl">
+                <Switch checked={on} onChange={(next) => onChange({ [item.key]: next })} label={item.label} />
+              </div>
+            </div>
+          )
+        })}
+      </div>
 
       <p className="mt-3 flex items-start gap-2 text-[10.5px] leading-[1.75] text-muted">
         <Puzzle aria-hidden="true" className="mt-px h-3.5 w-3.5 shrink-0 text-accent/70" />

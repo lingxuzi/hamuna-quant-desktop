@@ -1011,8 +1011,19 @@ def _refresh_single_view(repo: KlineRepository, name: str) -> None:
 
 
 def _resolve_minute_symbols(capset: CapabilitySet, repo=None) -> list[str]:
-    """分钟 K 同步标的 — 与日K共用同一标的池。"""
-    return _resolve_universe(capset, repo)
+    """分钟 K 同步标的 — 日K池 (股票+指数已剔除) ∪ ETF 名录 (开关开时)。
+
+    日K池 (_resolve_universe) 只读股票 instruments + 自选, 从不含 ETF; 分钟若
+    沿用它会永远漏掉只在 ETF 名录里的基金。这里并入 repo.get_etf_symbol_set():
+    ETF 名录为空 (首次尚未同步) 时并集为空, 不报错; pipeline_pull_etf 关掉时
+    用户明确不要 ETF, 也不并入。
+    """
+    from app.services import preferences
+
+    pool = set(_resolve_universe(capset, repo))
+    if repo is not None and preferences.get_pipeline_pull_etf():
+        pool |= repo.get_etf_symbol_set()
+    return sorted(pool)
 
 
 def _refresh_instruments_view(repo: KlineRepository) -> None:

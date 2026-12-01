@@ -22,10 +22,10 @@ def _isolated(tmp_path, monkeypatch):
 
 
 def test_a_share_defaults_to_true_when_unset():
-    """未设置时三个开关的默认值: A股/指数 默认开, ETF 默认关。"""
+    """未设置时三个开关默认全开 (ETF 亦默认开: ETF 页/ETF 分钟依赖名录先落盘)。"""
     assert preferences.get_pipeline_pull_a_share() is True
     assert preferences.get_pipeline_pull_index() is True
-    assert preferences.get_pipeline_pull_etf() is False
+    assert preferences.get_pipeline_pull_etf() is True
 
 
 def test_a_share_toggle_off_is_honored():
@@ -58,3 +58,11 @@ def test_set_pipeline_pull_types_independent_switches():
         "pipeline_pull_etf": True,
         "pipeline_pull_index": False,
     }
+
+
+def test_financial_sync_defaults_to_true_and_persists():
+    """财务自动同步默认开; setter 落盘后 getter 立即反映。"""
+    assert preferences.get_financial_sync_enabled() is True
+    assert preferences.set_financial_sync_enabled(False) is False
+    assert preferences.get_financial_sync_enabled() is False
+

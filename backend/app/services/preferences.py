@@ -146,7 +146,9 @@ def set_realtime_quote_interval(interval: float) -> float:
 
 
 def get_minute_sync_enabled() -> bool:
-    return load().get("minute_sync_enabled", False)
+    # 默认开: 分钟 K 是自选分时/策略/回测的基础, 缺了这些页面就空。新用户默认
+    # 拉, 首次较慢但一次性补齐; 老用户 prefs 里已有显式值不受影响 (缺键才落到默认)。
+    return load().get("minute_sync_enabled", True)
 
 
 def get_minute_intraday_refresh() -> bool:
@@ -549,13 +551,28 @@ def get_pipeline_pull_a_share() -> bool:
 
 
 def get_pipeline_pull_etf() -> bool:
-    """是否拉取 ETF 日K。默认 False(标的多,首次较慢)。"""
-    return load().get("pipeline_pull_etf", False)
+    """是否拉取 ETF 日K。默认 True(与 A股/指数一致): ETF 页与 ETF 分钟都依赖
+    名录先落盘, 默认关会让整条 ETF 链静默为空。老用户显式 false 不受影响。"""
+    return load().get("pipeline_pull_etf", True)
 
 
 def get_pipeline_pull_index() -> bool:
     """是否拉取指数日K。默认 True。"""
     return load().get("pipeline_pull_index", True)
+
+
+def get_financial_sync_enabled() -> bool:
+    """是否自动同步财务数据(周频 metrics + 盘后)。默认 True。
+
+    财务历史不随行情每日变, 关掉只影响自动调度; 手动拉取(数据页财务面板)
+    不受此开关限制。老用户显式 false 不受影响。"""
+    return load().get("financial_sync_enabled", True)
+
+
+def set_financial_sync_enabled(enabled: bool) -> bool:
+    """保存财务自动同步开关。"""
+    save({"financial_sync_enabled": bool(enabled)})
+    return bool(enabled)
 
 
 def get_pipeline_regime_enabled() -> bool:

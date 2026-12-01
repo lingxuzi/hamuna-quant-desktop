@@ -2683,6 +2683,8 @@ export interface Preferences {
   pipeline_pull_a_share: boolean
   pipeline_pull_etf: boolean
   pipeline_pull_index: boolean
+  /** 财务数据自动同步(周频 metrics)开关; 手动拉取不受影响 */
+  financial_sync_enabled: boolean
   pipeline_regime_enabled: boolean
   regime_batch_days: number
   regime_warmup_days: number
@@ -3035,10 +3037,17 @@ export const api = {
     }),
 
   settings: () => request<SettingsState>('/api/settings'),
-  /** 标记首次使用向导完成（持久化到后端 preferences） */
-  completeOnboarding: () =>
-    request<{ ok: boolean; onboarding_completed: boolean }>(
-      '/api/settings/onboarding/complete', { method: 'POST' },
+  /** 标记首次使用向导完成, 并落盘引导期选择的拉取开关（持久化到后端 preferences） */
+  completeOnboarding: (toggles?: Partial<Pick<Preferences,
+    'pipeline_pull_a_share' | 'pipeline_pull_etf' | 'pipeline_pull_index'
+    | 'minute_sync_enabled' | 'financial_sync_enabled'>>) =>
+    request<{
+      ok: boolean; onboarding_completed: boolean
+      pipeline_pull_a_share: boolean; pipeline_pull_etf: boolean; pipeline_pull_index: boolean
+      minute_sync_enabled: boolean; financial_sync_enabled: boolean
+    }>(
+      '/api/settings/onboarding/complete',
+      { method: 'POST', ...(toggles ? { body: JSON.stringify(toggles) } : {}) },
     ),
 
   /** 保存 AI 配置 */
@@ -3277,6 +3286,11 @@ export const api = {
     }>('/api/settings/preferences/pipeline-pull-types', {
       method: 'PUT',
       body: JSON.stringify(cfg),
+    }),
+  updateFinancialSyncEnabled: (enabled: boolean) =>
+    request<{ financial_sync_enabled: boolean }>('/api/settings/preferences/financial-sync', {
+      method: 'PUT',
+      body: JSON.stringify({ financial_sync_enabled: enabled }),
     }),
   updatePipelineRegimeEnabled: (enabled: boolean) =>
     request<{ pipeline_regime_enabled: boolean }>('/api/settings/preferences/pipeline-regime-enabled', {

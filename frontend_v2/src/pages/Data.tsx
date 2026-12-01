@@ -212,7 +212,7 @@ export function Data() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tfCaps, matrix.data])
 
-  const minuteAuto = prefs.data?.minute_sync_enabled ?? false
+  const minuteAuto = prefs.data?.minute_sync_enabled ?? true
   const pipelineSched = prefs.data?.pipeline_schedule ?? { hour: 15, minute: 30 }
   const instrumentsSched = prefs.data?.instruments_schedule ?? { hour: 9, minute: 10 }
   const indexDailyBatchSize = prefs.data?.index_daily_batch_size ?? 100
@@ -258,7 +258,7 @@ export function Data() {
   const hasDailyBatchCap = usableOr('daily', !!tfCaps?.['kline.daily.batch'])
   const hasMinuteCap = usableOr('minute', !!tfCaps?.['kline.minute.batch'])
   const indexAuto = prefs.data?.pipeline_pull_index ?? true
-  const etfAuto = prefs.data?.pipeline_pull_etf ?? false
+  const etfAuto = prefs.data?.pipeline_pull_etf ?? true
   // 管道步骤 + 各步能力路由 (路由徽标数据源 = 能力矩阵, 单一权威; 指标为本地计算无路由)
   const pipelineSteps: { label: string; cap?: RouteCapId }[] = [
     { label: '日K', cap: 'daily' },
@@ -1228,7 +1228,7 @@ export function Data() {
               job={job.data}
               defaultAssets={[
                 ...(prefs.data?.pipeline_pull_a_share !== false ? ['stock' as const] : []),
-                ...(prefs.data?.pipeline_pull_etf ? ['etf' as const] : []),
+                ...(prefs.data?.pipeline_pull_etf !== false ? ['etf' as const] : []),
                 ...(prefs.data?.pipeline_pull_index !== false ? ['index' as const] : []),
               ]}
               onStart={id => { setActiveJobId(id); qc.invalidateQueries({ queryKey: QK.pipelineJobs }) }} />

@@ -358,7 +358,12 @@ class FinancialScheduler:
         logger.info("FinancialScheduler stopped")
 
     async def _run_loop(self) -> None:
-        """每周执行一次 metrics 同步。"""
+        """每周执行一次 metrics 同步 (受 preferences.financial_sync_enabled 门控)。
+
+        开关在每轮尝试时读取, 用户运行期关掉后下一轮起跳过, 恢复后继续 —— 无需重启。
+        """
+        from app.services import preferences
+
         try:
             while self._running:
                 # 首次启动等 60s, 之后每 7 天执行一次
@@ -367,12 +372,15 @@ class FinancialScheduler:
                     break
 
                 # 每周: 只同步 metrics
-                try:
-                    rows = sync_metrics(self._data_dir, self._capset)
-                    self._record_sync("metrics")
-                    logger.info("FinancialScheduler: metrics synced, %d rows", rows)
-                except Exception as e:
-                    logger.warning("FinancialScheduler: metrics sync failed: %s", e)
+                if not preferences.get_financial_sync_enabled():
+                    logger.info("FinancialScheduler: 自动同步已关闭, 本轮跳过")
+                else:
+                    try:
+                        rows = sync_metrics(self._data_dir, self._capset)
+                        self._record_sync("metrics")
+                        logger.info("FinancialScheduler: metrics synced, %d rows", rows)
+                    except Exception as e:
+                        logger.warning("FinancialScheduler: metrics sync failed: %s", e)
 
                 # 等待下一次 (7天)
                 for _ in range(7 * 24 * 60):  # 每分钟检查一次 _running

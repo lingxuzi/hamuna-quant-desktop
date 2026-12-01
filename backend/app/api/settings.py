@@ -80,16 +80,43 @@ def get_settings() -> dict:
     }
 
 
+class OnboardingCompleteIn(BaseModel):
+    """引导完成时显式落盘的拉取开关 (全部可选, 未传即保留原值)。
+
+    「上一步」不传 ── 只有点「进入面板」才带全量值一次性落盘 (避免中途改动污染)。
+    分钟 K 是单一全局闸门, 与股票/ETF/指数 三个日线开关相互独立。
+    """
+    pipeline_pull_a_share: bool | None = None
+    pipeline_pull_etf: bool | None = None
+    pipeline_pull_index: bool | None = None
+    minute_sync_enabled: bool | None = None
+    financial_sync_enabled: bool | None = None
+
+
 @router.post("/onboarding/complete")
-def complete_onboarding() -> dict:
-    """标记首次使用向导完成。
+def complete_onboarding(req: OnboardingCompleteIn | None = None) -> dict:
+    """标记首次使用向导完成, 并落盘引导期选择的拉取开关。
 
     写入 preferences.json,前端守卫据此判断是否需要再次展示向导。
     跨设备/清缓存安全 —— 状态落在后端文件,不依赖浏览器本地存储。
+    请求体缺省(旧客户端)时只写完成标记, 不改任何开关。
     """
     from app.services import preferences
+    if req is not None:
+        updates = {k: bool(v) for k, v in req.model_dump(exclude_none=True).items()}
+        if updates:
+            preferences.save(updates)
     done = preferences.set_onboarding_completed(True)
-    return {"ok": True, "onboarding_completed": done}
+    return {
+        "ok": True,
+        "onboarding_completed": done,
+        # 回显落盘后的真实值, 前端据此刷新缓存, 不必再拉一次
+        "pipeline_pull_a_share": preferences.get_pipeline_pull_a_share(),
+        "pipeline_pull_etf": preferences.get_pipeline_pull_etf(),
+        "pipeline_pull_index": preferences.get_pipeline_pull_index(),
+        "minute_sync_enabled": preferences.get_minute_sync_enabled(),
+        "financial_sync_enabled": preferences.get_financial_sync_enabled(),
+    }
 
 
 class AiSettingsIn(BaseModel):
@@ -491,6 +518,7 @@ def get_preferences() -> dict:
         "depth5_data_provider": preferences.get_depth5_data_provider(),
         "realtime_data_provider": preferences.get_realtime_data_provider(),
         "financial_data_provider": preferences.get_financial_provider(),
+        "financial_sync_enabled": preferences.get_financial_sync_enabled(),
         "data_source_job_timeout_s": preferences.get_data_source_job_timeout_s(),
         "data_source_long_job_timeout_s": preferences.get_data_source_long_job_timeout_s(),
         "minute_batch_compress": preferences.get_minute_batch_compress(),
@@ -984,6 +1012,18 @@ def update_minute_sync(req: MinuteSyncPrefs) -> dict:
         "minute_sync_days": days,
         "minute_sync_segment_days": preferences.get_minute_sync_segment_days(),
     }
+
+
+class FinancialSyncEnabledIn(BaseModel):
+    financial_sync_enabled: bool
+
+
+@router.put("/preferences/financial-sync")
+def update_financial_sync_enabled(req: FinancialSyncEnabledIn) -> dict:
+    """保存财务自动同步开关 (周频 metrics)。仅影响自动调度, 手动拉取不受影响。"""
+    from app.services import preferences
+    enabled = preferences.set_financial_sync_enabled(req.financial_sync_enabled)
+    return {"financial_sync_enabled": enabled}
 
 
 @router.get("/minute-refresh/status")
