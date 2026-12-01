@@ -104,3 +104,25 @@ def test_sync_history_all_failed_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(minute, "_WORKERS", 2)
     with pytest.raises(minute.ElTdxError):
         minute.sync_history(None, tmp_path, ["600519.SH", "000001.SZ"])
+
+
+def test_sync_intraday_skips_failed_symbols(tmp_path, monkeypatch):
+    """盘中轮询单只失败跳过 —— 一票拖垮整盘等于全市场丢一分钟。"""
+    def fake_fetch(client, sym, count, a, b):
+        if sym == "BAD":
+            raise RuntimeError("upstream timeout")
+        return _frame(sym, minute.cn_today().isoformat(), 10.0)
+    monkeypatch.setattr(minute, "_fetch_one", fake_fetch)
+    monkeypatch.setattr(minute, "_WORKERS", 2)
+    written = minute.sync_intraday(None, tmp_path, ["600519.SH", "BAD"], [])
+    assert written["intraday_minute"] == 2, "坏票跳过, 好票 2 行照常落盘"
+
+
+def test_sync_intraday_all_failed_raises(tmp_path, monkeypatch):
+    """盘中本轮全部失败 = 上游整体不可用, 上抛让调度记 last_error。"""
+    def fake_fetch(client, sym, count, a, b):
+        raise RuntimeError("upstream down")
+    monkeypatch.setattr(minute, "_fetch_one", fake_fetch)
+    monkeypatch.setattr(minute, "_WORKERS", 2)
+    with pytest.raises(minute.ElTdxError):
+        minute.sync_intraday(None, tmp_path, ["600519.SH", "000001.SZ"], [])

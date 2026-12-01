@@ -62,6 +62,26 @@ def _fetch_one(client: ElTdxClient, symbol: str, count: int,
         schema=contract.MINUTE)
 
 
+def _safe_fetcher(client: ElTdxClient, count: int,
+                  start_dt: datetime | None, end_dt: datetime | None,
+                  failed: list[str], label: str):
+    """worker 工厂: 单只失败吞掉并记入 ``failed``, 返回 None 不毒化整轮。
+
+    全量重修 / 盘中轮询都跑在 ``bounded_map`` 上, 一票抛错会让迭代器整体崩、
+    ``finally`` 丢掉整批 staging。个别票停牌/超时属常态, 让它们跳过、其余照常
+    落盘; merge 只增不减, 下一轮还能补回。极端情况 (全部失败 = 上游整体不可用)
+    由调用方在收尾时判 ``len(failed)`` 决定是否上抛。
+    """
+    def _w(symbol: str) -> pl.DataFrame | None:
+        try:
+            return _fetch_one(client, symbol, count, start_dt, end_dt)
+        except Exception as e:  # noqa: BLE001 — 单只失败跳过, 不毒化整轮
+            failed.append(symbol)
+            logger.warning("%s %s 跳过: %s", label, symbol, str(e)[:200])
+            return None
+    return _w
+
+
 _HISTORY_TABLE = {"stock": "kline_minute", "etf": "kline_etf_minute"}
 
 def sync_history(client: ElTdxClient, data_dir, symbols: list[str], *, days: int = 97,
@@ -89,14 +109,7 @@ def sync_history(client: ElTdxClient, data_dir, symbols: list[str], *, days: int
     # 让 worker 自己吞掉失败并返回 None, 其余照常 merge —— merge 只增不减,
     # 下一轮还能补回这一只。
     failed: list[str] = []
-
-    def _safe_fetch(sym: str) -> pl.DataFrame | None:
-        try:
-            return _fetch_one(client, sym, count, None, None)
-        except Exception as e:  # noqa: BLE001 — 单只失败跳过, 不毒化整轮
-            failed.append(sym)
-            logger.warning("分钟历史 %s 跳过 %s: %s", asset, sym, str(e)[:200])
-            return None
+    _safe_fetch = _safe_fetcher(client, count, None, None, failed, f"分钟历史 {asset}")
 
     try:
         buf: list[pl.DataFrame] = []
@@ -154,16 +167,25 @@ def sync_intraday(client: ElTdxClient, data_dir,
             continue
         # 盘中每几分钟一轮, 全市场帧一次性拼起来是 134 万行 ≈ 数百 MB 的峰值。
         # 走 StageWriter: 边取边按日攒, 收尾时对当日分区只 upsert 一次。
+        # 单只失败跳过不毒化整轮 (盘中每 60s 一轮, 一票拖垮整盘等于全市场丢一分钟)。
         writer = StageWriter(data_dir, table)
+        failed: list[str] = []
         try:
             for frame in bounded_map(
-                lambda s: _fetch_one(client, s, count, start_dt, None),
+                _safe_fetcher(client, count, start_dt, None, failed, f"盘中分钟 {table}"),
                 symbols, workers=_WORKERS,
             ):
-                writer.add(frame)
+                if frame is not None:
+                    writer.add(frame)
             written[table] = writer.commit()
         finally:
             writer.close()
+        # 全部失败 = 上游整体不可用, 上抛让调度记录 last_error (部分失败属常态)。
+        if len(failed) == len(symbols):
+            raise ElTdxError(f"盘中分钟 {table}: 全部 {len(symbols)} 只取数失败")
+        if failed:
+            logger.warning("盘中分钟 %s: %d/%d 只失败已跳过", table, len(failed),
+                           len(symbols))
 
     # 收盘后: 先把当日瞬态分钟并入正式分区, 再清瞬态。
     #
