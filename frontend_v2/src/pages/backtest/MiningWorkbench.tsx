@@ -563,10 +563,6 @@ export function MiningWorkbench() {
       toast('无法核验市场环境数据，请检查数据状态后重试', 'error')
       return
     }
-    if (!regimeLatestQuery.data.row) {
-      toast('尚未计算市场环境数据：挖掘含市场环境分组评估，请先在数据页完成市场环境计算', 'error')
-      return
-    }
     const commissionBps = parseBoundedNumber(draft.commissionBps, '佣金', 0, 500)
     const stampTaxBps = parseBoundedNumber(draft.stampTaxBps, '印花税', 0, 500)
     const slippageBps = parseBoundedNumber(draft.slippageBps, '滑点', 0, 1000)
@@ -590,6 +586,12 @@ export function MiningWorkbench() {
       beam_width: beamWidth!,
       max_finalists: maxFinalists!,
       force: draft.force,
+    }
+    // 市场环境为空: 不阻断, 弹「补算并重跑」对话框 —— 确定后全量重算(不受盘后开关限制)
+    // 再自动开始本次挖掘。start 留空 = 后端从 enriched 最早日全量重算。
+    if (!regimeLatestQuery.data.row) {
+      setRegimeBackfill({ payload })
+      return
     }
     if (realtimeOn) {
       setPendingMining(payload)
