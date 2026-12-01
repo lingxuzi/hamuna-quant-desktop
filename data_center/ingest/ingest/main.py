@@ -188,6 +188,21 @@ def task_financial(client: ElTdxClient, data_dir: Path) -> dict:
         fc.close()
 
 
+def task_financial_history(client: ElTdxClient, data_dir: Path) -> dict:
+    """历史回补 (一次性手动): 三表 + 指标拉到扶摇上限 ~20 期/~5 年。
+
+    不进日程 —— 约 3.7h, 手动 ``--once financial_history`` 触发。
+    """
+    fc = _fuyao_or_skip()
+    if fc is None:
+        return {}
+    try:
+        return financial.sync_financials_history(
+            fc, data_dir, universe(data_dir)["stock"])
+    finally:
+        fc.close()
+
+
 def task_dragon_tiger(client: ElTdxClient, data_dir: Path) -> dict:
     fc = _fuyao_or_skip()
     if fc is None:
@@ -230,6 +245,7 @@ TASKS = {
     "us_overnight": task_us_overnight,
     # 扶摇派生: 财务 (季报频率)、榜单/竞价 (每交易日盘后)、概念行业 (周频)
     "financial": task_financial,
+    "financial_history": task_financial_history,
     "dragon_tiger": task_dragon_tiger,
     "auction_benchmark": task_auction_benchmark,
     "board_membership": task_board_membership,
@@ -313,7 +329,7 @@ def loop(client: ElTdxClient, data_dir: Path) -> None:
 _CHANNEL = {
     "daily_pipeline": "eltdx", "instruments": "eltdx", "minute_history": "eltdx",
     "depth_finalize": "eltdx", "shares": "eltdx",
-    "financial": "fuyao", "dragon_tiger": "fuyao",
+    "financial": "fuyao", "financial_history": "fuyao", "dragon_tiger": "fuyao",
     "auction_benchmark": "fuyao", "board_membership": "fuyao",
     "premarket": "http", "us_overnight": "http", "trading_calendar": "http",
 }

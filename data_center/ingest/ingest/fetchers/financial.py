@@ -27,6 +27,14 @@ logger = logging.getLogger(__name__)
 
 THROTTLE_S = 0.12  # 单标的请求节流 (实测 200+ 连发未触发 4001 限频)
 
+# 扶摇「当日配额用尽」信封码。撞上它后续请求都会被拒, 继续跑毫无意义 ——
+# 中止本轮并报告, 由调用方次日重置后再续 (``skip_done`` 断点避免重拉已完成的票)。
+_QUOTA_CODE = 4001
+
+
+def _is_quota(err: fuyao.FuyaoError) -> bool:
+    return getattr(err, "code", None) == _QUOTA_CODE
+
 # 财务报表类型 → 扶摇 client 的 stmt key
 _STATEMENTS = ("income", "balance_sheet", "cash_flow")
 
@@ -82,14 +90,20 @@ _FIELD_MAPS = {
 def _latest_statements(
     client: fuyao.FuyaoClient, stmt: str, symbols: list[str],
 ) -> pl.DataFrame:
-    """拉取全市场最近 1 期报表, 映射为 canonical 列。"""
+    """拉取全市场最近 1 期报表 (日常增量路径), 映射为 canonical 列。"""
+    return _statements(client, stmt, symbols, limit=1)
+
+def _statements(
+    client: fuyao.FuyaoClient, stmt: str, symbols: list[str], *, limit: int,
+) -> pl.DataFrame:
+    """拉取报表并映射为 canonical 列。limit 期/只 (扶摇硬钳 20)。"""
     field_map = _FIELD_MAPS[stmt]
     rows_out: list[dict] = []
     for i, sym in enumerate(symbols):
         if i:
             time.sleep(THROTTLE_S)
         try:
-            rows = client.financial_statements(stmt, sym, limit=1)
+            rows = client.financial_statements(stmt, sym, limit=limit)
         except fuyao.FuyaoError as e:
             logger.warning("扶摇财务 %s %s 失败: %s", stmt, sym, e)
             continue
@@ -110,53 +124,134 @@ def _latest_statements(
     # Null 列导致后续 append 失败 (backend 同修)。
     return pl.DataFrame(rows_out, infer_schema_length=None) if rows_out else pl.DataFrame()
 
-def _latest_metrics(client: fuyao.FuyaoClient, symbols: list[str]) -> pl.DataFrame:
-    """指标表: 先用利润表 limit=1 反查最新披露期, 再拉该期指标。
+def _statements_stats(
+    client: fuyao.FuyaoClient, stmt: str, symbols: list[str], *, limit: int,
+) -> tuple[pl.DataFrame, dict]:
+    """同 ``_statements`` 但返回 (df, stats) 并撞配额即止 (供历史回补汇报用)。
 
-    bps 由估值快照 pb_mrq 反推 (扶摇无直接 bps 接口)。
+    三表单次调用即拿多期, 故配额中止以「票」为粒度; 已拿到的行照常返回落盘。
     """
-    latest: dict[str, dict] = {}
+    field_map = _FIELD_MAPS[stmt]
+    stats = {"ok": 0, "quota": 0, "failed": 0}
+    rows_out: list[dict] = []
     for i, sym in enumerate(symbols):
         if i:
             time.sleep(THROTTLE_S)
         try:
-            rows = client.financial_statements("income", sym, limit=1)
+            rows = client.financial_statements(stmt, sym, limit=limit)
         except fuyao.FuyaoError as e:
+            if _is_quota(e):
+                stats["quota"] += 1
+                logger.warning("扶摇历史 %s %s 起配额用尽, 中止本表 (已补 %d 只)",
+                               stmt, sym, stats["ok"])
+                break
+            stats["failed"] += 1
+            logger.warning("扶摇财务 %s %s 失败: %s", stmt, sym, e)
+            continue
+        stats["ok"] += 1
+        for r in rows:
+            row: dict = {
+                "symbol": sym,
+                "period_end": fuyao.iso_of_ms(r.get("period_end_ms")),
+                "announce_date": fuyao.iso_of_ms(r.get("report_date_ms")),
+            }
+            for src, dst in field_map.items():
+                row[dst] = fuyao.to_float(r.get(src))
+            for src, value in r.items():
+                if src not in field_map and src not in row and isinstance(value, (int, float)):
+                    row[src] = value
+            rows_out.append(row)
+    df = pl.DataFrame(rows_out, infer_schema_length=None) if rows_out else pl.DataFrame()
+    return df, stats
+
+def _latest_metrics(client: fuyao.FuyaoClient, symbols: list[str]) -> pl.DataFrame:
+    """日常增量: 每只票最新 1 期指标 (bps 仅最新期有效)。"""
+    return _metrics(client, symbols, limit=1)[0]
+
+def _metrics(
+    client: fuyao.FuyaoClient, symbols: list[str], *, limit: int,
+    skip_done: set[str] | None = None,
+) -> tuple[pl.DataFrame, dict]:
+    """指标表: 每只票拉 limit 期利润表, 逐期调 indicators 映射成指标行。
+
+    节流按票 (每票一次 sleep, 票内连发 1 income + limit indicators)。扶摇实测
+    200+ 连发不限频, 故票内连发安全; limit=1 时 cadence 与旧版逐字一致。
+
+    bps 只填每只票**最新期**: 估值快照 pb_mrq 是点时值, 反推来的 bps 只对该
+    最新期成立。历史期 bps 留空 —— 扶摇指标接口无 bps、三表无归母权益,
+    total_equity/total_shares 含少数股东 (实测偏 ~3%), 反推是伪造, 不如不填。
+    eps_basic 来自利润表行本身的 basic_eps, 各期皆有。
+
+    ``skip_done`` 中的 symbol 视为已补满、直接跳过 (断点续补用, 不重复烧配额)。
+    撞 ``_QUOTA_CODE`` 立即中止并返回已累积行 —— 配额耗尽后继续只会全被拒。
+
+    返回 ``(df, stats)``; stats 记 ok/quota/failed/skipped 四计数。``_derive_bps``
+    只对未跳过的票查快照 (浪费配额)。
+    """
+    skip_done = skip_done or set()
+    stats = {"ok": 0, "quota": 0, "failed": 0, "skipped": 0}
+    todo = [s for s in symbols if s not in skip_done]
+    stats["skipped"] = len(symbols) - len(todo)
+    if not todo:
+        return pl.DataFrame(), stats
+    bps_by_sym = _derive_bps(client, todo)
+    rows_out: list[dict] = []
+    for i, sym in enumerate(todo):
+        if i:
+            time.sleep(THROTTLE_S)
+        try:
+            stmt_rows = client.financial_statements("income", sym, limit=limit)
+        except fuyao.FuyaoError as e:
+            if _is_quota(e):
+                stats["quota"] += 1
+                logger.warning("扶摇指标 %s 起配额用尽, 中止本轮 (已补 %d 只/%d)", sym,
+                               stats["ok"], len(todo))
+                break
+            stats["failed"] += 1
             logger.warning("扶摇财务 income %s 失败: %s", sym, e)
             continue
-        if rows:
-            latest[sym] = rows[0]
-    if not latest:
-        return pl.DataFrame()
-
-    bps_by_sym = _derive_bps(client, sorted(latest))
-    rows_out: list[dict] = []
-    for sym, r in latest.items():
-        quarter = _report_quarter(r.get("fiscal_period"))
-        report = f"{r.get('fiscal_year')}-{quarter}" if quarter else None
-        row: dict = {
-            "symbol": sym,
-            "period_end": fuyao.iso_of_ms(r.get("period_end_ms")),
-            "announce_date": fuyao.iso_of_ms(r.get("report_date_ms")),
-            "eps_basic": fuyao.to_float(r.get("basic_eps")),
-            "bps": bps_by_sym.get(sym),
-        }
-        if report:
-            try:
-                abilities = client.financial_indicators(sym, report)
-            except fuyao.FuyaoError as e:
-                logger.warning("扶摇指标 %s %s 失败: %s", sym, report, e)
-                abilities = []
-            for ability in abilities:
-                for ind in ability.get("indicators") or []:
-                    index_id = ind.get("index_id")
-                    if not index_id:
-                        continue
-                    value = fuyao.to_float(ind.get("value"))
-                    if value is not None:
-                        row[_METRICS_FIELD_MAP.get(index_id, index_id)] = value
-        rows_out.append(row)
-    return pl.DataFrame(rows_out, infer_schema_length=None) if rows_out else pl.DataFrame()
+        if not stmt_rows:
+            stats["failed"] += 1
+            continue
+        latest_pe = fuyao.iso_of_ms(stmt_rows[0].get("period_end_ms"))
+        for r in stmt_rows:
+            period_end = fuyao.iso_of_ms(r.get("period_end_ms"))
+            quarter = _report_quarter(r.get("fiscal_period"))
+            report = f"{r.get('fiscal_year')}-{quarter}" if quarter else None
+            row: dict = {
+                "symbol": sym,
+                "period_end": period_end,
+                "announce_date": fuyao.iso_of_ms(r.get("report_date_ms")),
+                "eps_basic": fuyao.to_float(r.get("basic_eps")),
+                "bps": bps_by_sym.get(sym) if period_end == latest_pe else None,
+            }
+            if report:
+                try:
+                    abilities = client.financial_indicators(sym, report)
+                except fuyao.FuyaoError as e:
+                    if _is_quota(e):
+                        # 中途撞配额: 收下已拿到的期, 停止本票与后续。
+                        logger.warning("扶摇指标 %s %s 配额用尽, 中止本轮", sym, report)
+                        row["_quota_cut"] = True
+                        rows_out.append(row)
+                        stats["quota"] += 1
+                        return (
+                            pl.DataFrame(rows_out, infer_schema_length=None).drop("_quota_cut"),
+                            stats,
+                        )
+                    logger.warning("扶摇指标 %s %s 失败: %s", sym, report, e)
+                    abilities = []
+                for ability in abilities:
+                    for ind in ability.get("indicators") or []:
+                        index_id = ind.get("index_id")
+                        if not index_id:
+                            continue
+                        value = fuyao.to_float(ind.get("value"))
+                        if value is not None:
+                            row[_METRICS_FIELD_MAP.get(index_id, index_id)] = value
+            rows_out.append(row)
+        stats["ok"] += 1
+    return pl.DataFrame(rows_out, infer_schema_length=None) if rows_out else pl.DataFrame(), stats
 
 def _report_quarter(fiscal_period) -> int | None:
     """fiscal_period(Q1..Q4/FY) → 季号 N(1..4)。"""
@@ -205,19 +300,21 @@ def _merge_write(data_dir, table: str, df: pl.DataFrame) -> int:
     if df.is_empty():
         return 0
     out = data_dir / "financials" / table / "part.parquet"
+    existing = None
     if out.exists():
         try:
             existing = pl.read_parquet(out)
         except Exception as e:  # noqa: BLE001
             logger.warning("读取 %s 失败, 覆盖写: %s", out, e)
             existing = None
-        if existing is not None and not existing.is_empty():
-            merged = pl.concat([existing, df], how="diagonal_relaxed")
-            merged = _merge_report_rows(merged)
-        else:
-            merged = df
-    else:
-        merged = df
+    # 无论新增还是合并都过一遍 _merge_report_rows: 统一去重 + 排序, 保证
+    # 相同内容幂等 (首写与二次写产出逐字一致, .equals 才能命中跳过 mtime)。
+    frames = [f for f in (existing, df) if f is not None and not f.is_empty()]
+    merged = _merge_report_rows(pl.concat(frames, how="diagonal_relaxed"))
+    # 内容未变不动 mtime: 中心按 mtime 判重读, 每日重抓同一批期不该触发
+    # watcher 全量重建 + 前端 query 失效 (与 store.upsert_partition 同款)。
+    if existing is not None and not existing.is_empty() and existing.equals(merged):
+        return merged.height
     atomic_write_parquet(merged, out)
     return merged.height
 
@@ -253,3 +350,69 @@ def sync_financials(fuyao_client: fuyao.FuyaoClient, data_dir, symbols: list[str
     # shares 扶摇无接口, 不写 (客户端保留存量)
     out.update(stats)
     return out
+
+# 历史回补天花板: 扶摇 financial_statements limit 硬钳 20 期 (~5 年季报), 无翻页。
+_HISTORY_PERIODS = 20
+
+
+def _filled_symbols(data_dir, table: str, *, min_periods: int) -> set[str]:
+    """metrics 表里已至少有 min_periods 期的 symbol (断点续补: 跳过这些票)。
+
+    只看当前 part.parquet 的期数, 不查上游, 零配额成本。
+    """
+    path = data_dir / "financials" / table / "part.parquet"
+    if not path.exists():
+        return set()
+    try:
+        df = pl.read_parquet(path, columns=["symbol", "period_end"])
+    except Exception as e:  # noqa: BLE001
+        logger.warning("读取 %s 失败, 不跳过任何票: %s", path, e)
+        return set()
+    if df.is_empty():
+        return set()
+    counts = df.group_by("symbol").agg(pl.col("period_end").n_unique().alias("n"))
+    return set(counts.filter(pl.col("n") >= min_periods)["symbol"].to_list())
+
+
+def sync_financials_history(
+    fuyao_client: fuyao.FuyaoClient, data_dir, symbols: list[str],
+    periods: int = _HISTORY_PERIODS, *, resume: bool = True,
+) -> dict:
+    """一次性历史回补: 三表 + 指标各拉到扶摇上限 (~20 期/~5 年)。
+
+    ★ 只手动一次性跑 (``--once financial_history``), 不进日常日程 —— 指标按历史
+      各期逐期调 indicators, 全市场约 11 万次请求 (~3.7h), 塞进 16:45 单线程 cron
+      会卡死调度循环并饿死后续任务。日常 ``sync_financials`` 仍只拉最新期。
+
+    三表拉 ``limit=periods`` 与 ``limit=1`` 请求数相同 (一次调用返回多期), 零额外成本。
+    ``_merge_write`` 幂等去重 + 内容未变不刷 mtime, 重复跑安全。
+
+    ★ 配额是 ``daily_limited``: 一轮跑不完很正常, 会中途撞 4001。故:
+      - 返回 ``{"rows": {table: rows}, "summary": {table: {ok/failed/quota/...}}}``,
+        不再用「退码 0」冒充成功 —— 撞配额本轮提前结束但结果如实汇报;
+      - ``resume`` 时 metrics 跳过已满 ``periods`` 期的票, 次日续补只跑缺口,
+        不重复烧配额 (三表一次拿多期, 重拉代价低, 不跳过)。
+      - 某表本轮全空 (整表撞配额) 不写盘, 保持原分区不被空帧覆盖。
+    """
+    out: dict[str, int] = {}
+    summary: dict[str, dict] = {}
+    progress.plan(len(_STATEMENTS) + 1)
+
+    for stmt in _STATEMENTS:
+        progress.step(f"财务历史 {stmt} ({len(symbols)} 只 ×{periods} 期)")
+        df, st = _statements_stats(fuyao_client, stmt, symbols, limit=periods)
+        out[stmt] = _merge_write(data_dir, stmt, df)
+        summary[stmt] = st
+
+    skip = _filled_symbols(data_dir, "metrics", min_periods=periods) if resume else set()
+    progress.step(
+        f"财务历史指标 ({len(symbols)} 只 ×{periods} 期, 已满跳过 {len(skip)})")
+    metrics, m_st = _metrics(fuyao_client, symbols, limit=periods, skip_done=skip)
+    out["metrics"] = _merge_write(data_dir, "metrics", metrics)
+    summary["metrics"] = m_st
+
+    for table, st in summary.items():
+        logger.info("财务历史汇总 %s: ok=%d failed=%d quota=%d skipped=%d%s",
+                    table, st["ok"], st["failed"], st["quota"], st.get("skipped", 0),
+                    "  ⚠ 配额用尽, 待次日续补" if st["quota"] else "")
+    return {"rows": out, "summary": summary}

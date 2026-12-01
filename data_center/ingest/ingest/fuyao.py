@@ -29,7 +29,15 @@ _SH_MS = 8 * 3600 * 1000
 UTC = timezone.utc
 
 class FuyaoError(RuntimeError):
-    """扶摇调用失败 (未配 key / 网络 / 信封 code != 0)。"""
+    """扶摇调用失败 (未配 key / 网络 / 信封 code != 0)。
+
+    ``code`` 为上游信封 code (4001 = 当日配额用尽 daily_limited), 调用方可据此
+    区分「配额耗尽」与「其它失败」, 后者值得重试、前者只能等次日重置。
+    """
+
+    def __init__(self, message: str, *, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 def _api_key() -> str:
     return (os.environ.get("CENTER_FUYAO_KEY") or "").strip()
@@ -73,7 +81,10 @@ class FuyaoClient:
             raise FuyaoError(f"响应不是 JSON: {path}") from e
         code = payload.get("code")
         if code not in (0, "0", None):
-            raise FuyaoError(f"扶摇接口错误 code={code}: {payload.get('message', '')} ({path})")
+            raise FuyaoError(
+                f"扶摇接口错误 code={code}: {payload.get('message', '')} ({path})",
+                code=int(code) if str(code).lstrip("-").isdigit() else None,
+            )
         return payload.get("data") or {}
 
     # ---- 财务 ----
