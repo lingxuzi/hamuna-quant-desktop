@@ -358,9 +358,14 @@ class FinancialScheduler:
         logger.info("FinancialScheduler stopped")
 
     async def _run_loop(self) -> None:
-        """每周执行一次 metrics 同步 (受 preferences.financial_sync_enabled 门控)。
+        """每周执行一次 metrics + shares 同步 (受 preferences.financial_sync_enabled 门控)。
 
         开关在每轮尝试时读取, 用户运行期关掉后下一轮起跳过, 恢复后继续 —— 无需重启。
+
+        自动只跑 metrics + shares: shares (历史股本) 是市值/PE/股本回退的命脉,
+        且变动低频、量小 —— 不自动同步则用户不手动点「同步全部」时股本表长期为空,
+        市值口径整体退化。利润/资产负债/现金流是季报大表, 手动同步按需拉即可,
+        避免每周占满上游配额。
         """
         from app.services import preferences
 
@@ -371,16 +376,16 @@ class FinancialScheduler:
                 if not self._running:
                     break
 
-                # 每周: 只同步 metrics
                 if not preferences.get_financial_sync_enabled():
                     logger.info("FinancialScheduler: 自动同步已关闭, 本轮跳过")
                 else:
-                    try:
-                        rows = sync_metrics(self._data_dir, self._capset)
-                        self._record_sync("metrics")
-                        logger.info("FinancialScheduler: metrics synced, %d rows", rows)
-                    except Exception as e:
-                        logger.warning("FinancialScheduler: metrics sync failed: %s", e)
+                    for name, fn in (("metrics", sync_metrics), ("shares", sync_shares)):
+                        try:
+                            rows = fn(self._data_dir, self._capset)
+                            self._record_sync(name)
+                            logger.info("FinancialScheduler: %s synced, %d rows", name, rows)
+                        except Exception as e:  # noqa: BLE001 — 单表失败不拖垮另一表
+                            logger.warning("FinancialScheduler: %s sync failed: %s", name, e)
 
                 # 等待下一次 (7天)
                 for _ in range(7 * 24 * 60):  # 每分钟检查一次 _running

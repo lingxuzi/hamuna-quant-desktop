@@ -70,6 +70,44 @@ def test_persist_path_pulls_and_persists_per_chunk(monkeypatch):
     assert out.is_empty()
 
 
+def test_persist_path_segments_wide_date_window(monkeypatch):
+    """跨多月的日期窗口按 segment_trading_days 折成多段逐段请求 —— 避免单请求
+    遍历过多分区导致 /v1/minute 超时 (实测 50 只 97 天单请求 40s+)。"""
+    windows: list[tuple[datetime, datetime]] = []
+
+    def fake_try(symbols, **kwargs):
+        windows.append((kwargs["start_time"], kwargs["end_time"]))
+        return _minute_df(symbols), True
+
+    monkeypatch.setattr(kline_sync, "_try_custom_minute", fake_try)
+    monkeypatch.setattr(kline_sync, "_CUSTOM_MINUTE_CHUNK", 50)
+
+    start = datetime(2026, 1, 1)
+    end = datetime(2026, 12, 1)
+    kline_sync.sync_minute_batch(
+        [f"{i:06d}.SZ" for i in range(60)],  # 2 chunk
+        start_time=start, end_time=end,
+        segment_trading_days=20,
+        on_segment=lambda df: None,
+    )
+    # 20 交易日 ≈ 31 自然日 → 一年窗口切成多段; 每段 × 2 chunk
+    assert len(windows) > 2
+    assert all(w[0] < w[1] for w in windows)
+    # 段首尾相接且覆盖全窗口
+    assert windows[0][0] == kline_sync._as_beijing(start)
+    assert windows[-1][1] == kline_sync._as_beijing(end)
+
+
+def test_narrow_window_stays_single_segment():
+    """窄增量窗口 (几天) 不切段, 保持单段行为。"""
+    from datetime import timedelta
+    s = datetime(2026, 11, 28)
+    e = s + timedelta(days=3)
+    assert kline_sync._segment_date_windows(s, e, 20) == [(s, e)]
+    # 缺任一端: 原样返回
+    assert kline_sync._segment_date_windows(None, e, 20) == [(None, e)]
+
+
 def test_persist_path_empty_symbols_no_calls(monkeypatch):
     """空标的池: 不调用 provider, 直接返回空 df。"""
     calls: list[list[str]] = []

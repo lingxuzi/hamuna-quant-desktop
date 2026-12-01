@@ -1219,6 +1219,30 @@ def _try_custom_minute(
     return (df, True)
 
 
+def _segment_date_windows(
+    start: datetime | None, end: datetime | None, trading_days: int,
+) -> list[tuple[datetime | None, datetime | None]]:
+    """把 [start, end] 按约 ``trading_days`` 个交易日折成自然日窗口。
+
+    交易日→自然日按 7/5 系数放大并 +3 天余量覆盖节假日; 只在窗口确实跨多段时才切,
+    窄增量窗口 (几天) 返回单段, 不改变原有行为。任一端为 None 时无法切, 原样返回。
+
+    目的: 中心按符号查询仍遍历日期区间内每张全市场分钟分区 (单分区解码 1~2s),
+    全量补齐跨数月会单请求上百秒必超时; 折成小段后每请求只触及少数分区。
+    """
+    if start is None or end is None or end <= start:
+        return [(start, end)]
+    span_days = max(1, int(trading_days)) * 7 // 5 + 3
+    step = timedelta(days=span_days)
+    windows: list[tuple[datetime | None, datetime | None]] = []
+    cur = start
+    while cur < end:
+        nxt = min(cur + step, end)
+        windows.append((cur, nxt))
+        cur = nxt
+    return windows or [(start, end)]
+
+
 def sync_minute_batch(
     symbols: list[str],
     start_time: datetime | None = None,
@@ -1237,8 +1261,9 @@ def sync_minute_batch(
     优先使用 start_time / end_time 区间, 确保所有标的覆盖同一时间段。
     on_chunk_done(current, total) 每个 chunk 完成后回调。
 
-    segment_trading_days / batch_size / rpm / count: 源侧自带节流与分段,
-    这几个参数保留只为兼容调用方签名。
+    segment_trading_days: 流式落盘路径下把日期窗口折成约 N 个交易日的段, 逐段请求
+    (避免全量补齐时单请求遍历过多分区超时); 其它路径源侧自带节流。
+    batch_size / rpm / count: 源侧自带节流与分段, 保留只为兼容调用方签名。
     on_segment: 每个分段拉完后回调 (传入该段拼接后的 DataFrame)。
         传入时走「流式落盘」: 段内结果累积到 seg_out, 段末 concat 后回调并清空,
         不进入全局 out → 内存峰值从「全量」降到「单段」。适用于 sync_and_persist_minute。
@@ -1254,18 +1279,28 @@ def sync_minute_batch(
         # 中途重启/异常时全量丢弃(实测 2026-09-30: 4h 进度归零)。
         # 源选中后的失败 fail-closed 返回空 df, 不跨源回退。
         # 已落盘块由分区 merge-upsert 幂等去重。
+        #
+        # ★ 日期也要分段: 全量补齐时窗口跨数月, 中心按符号查询仍遍历区间内每张
+        # 全市场分区 (单分区解码 1~2s), 100 天 = 100~200s 单请求, 必超 60s 超时。
+        # 按 segment_trading_days 把窗口折成自然日段, 逐段逐 chunk 请求, 每请求只
+        # 触及少数分区。增量窗口本就窄, 折出来是单段, 行为不变。
+        seg_windows = _segment_date_windows(start_time, end_time, segment_trading_days)
         chunk_list = list(chunked(symbols, _CUSTOM_MINUTE_CHUNK)) or []
-        for idx, chunk_syms in enumerate(chunk_list, start=1):
-            sub_df, resolved = _try_custom_minute(
-                chunk_syms, start_time=start_time, end_time=end_time,
-                asset_type=asset_type, freq="1m", on_chunk_done=None,
-            )
-            if not resolved:
-                return pl.DataFrame()
-            if sub_df is not None and not sub_df.is_empty():
-                on_segment(sub_df)
-            if on_chunk_done is not None:
-                on_chunk_done(idx, len(chunk_list), "custom")
+        total = len(chunk_list) * len(seg_windows)
+        done = 0
+        for w_start, w_end in seg_windows:
+            for chunk_syms in chunk_list:
+                sub_df, resolved = _try_custom_minute(
+                    chunk_syms, start_time=w_start, end_time=w_end,
+                    asset_type=asset_type, freq="1m", on_chunk_done=None,
+                )
+                if not resolved:
+                    return pl.DataFrame()
+                if sub_df is not None and not sub_df.is_empty():
+                    on_segment(sub_df)
+                done += 1
+                if on_chunk_done is not None:
+                    on_chunk_done(done, total, "custom")
         return pl.DataFrame()
 
     df, resolved = _try_custom_minute(
