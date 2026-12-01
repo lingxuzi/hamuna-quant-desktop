@@ -363,7 +363,7 @@
       if (!active && job.message) msg = job.message;
       if (!active && job.seconds != null) msg = (msg ? msg + ' · ' : '') + job.seconds + 's';
       if (!active && job.finished_at) msg = (msg ? msg + ' · ' : '') + fmtTime(job.finished_at);
-      // 自动开关列: 有日程的任务给「自动/手动」切换; 无日程 (minute_history) 标「仅手动」。
+      // 自动开关列: 有日程的任务给「自动/手动」切换; 无日程的标「仅手动」。
       var autoCell;
       if (scheduled.indexOf(name) >= 0) {
         var on = !!auto[name];
