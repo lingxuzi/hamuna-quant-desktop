@@ -75,8 +75,9 @@ import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 import { RailSlotContext, type RailSlotValue } from './RailSlot'
 import { getFrontendExtensionNavigation } from '@/extensions/registry'
 
-// 品牌色 — 只用于 logo / brand 区域,不影响功能语义色
-const BRAND = '#B7410E'
+// 品牌色不再写死: 印泥跟着主题强调色走。宣纸/亮色下 ≈ #923411/#9B3B12 深赭石,
+// 暗色下自动提亮到 #F87416 —— 否则 #8F3A11 在 #0A0A0B 上对比只有 2.6:1。
+// 打包图标仍固定 #8F3A11 (见 packaging/generate_icon.py), 那是印面本体, 不随皮肤变。
 
 // 核心四只指数 — 与后端 index_const.py 单一权威对齐 (前端展示层固定清单)
 export const CORE_INDEXES = [
@@ -902,7 +903,7 @@ export function Layout() {
         {(railMode || !isDesktop) && (
         <div className={cn('toc-brand shrink-0', railMode && 'toc-brand-rail')}>
           <div className={cn('flex items-center', railMode ? 'flex-col gap-1' : 'gap-2.5')}>
-            <Logo size={railMode ? 22 : 24} className="shrink-0" style={{ color: BRAND }} />
+            <Logo size={railMode ? 22 : 24} className="shrink-0 text-accent" />
             {!railMode && (
               <div className="flex min-w-0 flex-col leading-tight">
                 <span className="whitespace-nowrap font-serif text-[13px] font-semibold tracking-[0.14em] text-foreground">

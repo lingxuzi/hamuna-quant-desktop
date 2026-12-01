@@ -71,9 +71,6 @@ import { setCurrentTotal as setAlertTotal, useUnreadAlerts } from '@/lib/monitor
 import { ExtensionSlot } from '@/extensions/ExtensionSlot'
 import { getFrontendExtensionNavigation } from '@/extensions/registry'
 
-// 品牌色 — 只用于 logo / brand 区域,不影响功能语义色
-const BRAND = '#B7410E'
-
 // 核心四只指数 — 与后端 index_const.py 单一权威对齐 (前端展示层固定清单)
 export const CORE_INDEXES = [
   { symbol: '000001.SH', name: '上证指数' },
@@ -787,7 +784,7 @@ export function Layout() {
         <div className={cn('border-b border-border shrink-0', railMode ? 'px-2 pt-3 pb-2' : 'px-5 pt-5 pb-3')}>
           {/* Brand block — 收起时只显 logo 居中 */}
           <div className={cn('flex', railMode ? 'flex-col items-center gap-2' : 'items-center gap-2.5')}>
-            <Logo size={railMode ? 22 : 24} className="shrink-0" style={{ color: BRAND }} />
+            <Logo size={railMode ? 22 : 24} className="shrink-0 text-accent" />
             {!railMode && (
               <div className="flex min-w-0 flex-col leading-tight">
                 <span className="font-serif text-[14px] font-semibold tracking-[0.14em] text-foreground whitespace-nowrap">

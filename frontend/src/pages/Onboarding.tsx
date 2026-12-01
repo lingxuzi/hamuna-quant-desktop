@@ -37,7 +37,9 @@ import { PROJECT_LICENSE_NAME, PROJECT_LICENSE_TEXT, PROJECT_REPO_URL } from '@/
 
 const STEPS = ['使用须知', '功能介绍', '数据源', '能力路由', '完成'] as const
 
-const BRAND = '#B7410E'
+// 品牌色跟主题强调色走, 暗色下自动提亮 (同侧栏 logo)
+const BRAND = 'hsl(var(--accent))'
+const BRAND_WASH = 'hsl(var(--accent) / .13)'
 
 const HIGHLIGHTS = [
   { icon: LineChart,   title: '看板与自选', desc: '市场全景看板、涨跌分布、情绪雷达,自定义自选列表', tint: 'text-accent' },
@@ -261,7 +263,7 @@ function WelcomeStep({ onNext, onSkip }: { onNext: () => void; onSkip: () => voi
         animate={{ scale: 1, opacity: 1 }}
         transition={{ duration: 0.5, ease: [0.16, 1, 0.3, 1] }}
         className="mx-auto w-fit rounded-2xl p-4 border border-border"
-        style={{ background: `linear-gradient(135deg, ${BRAND}22, transparent)` }}
+        style={{ background: `linear-gradient(135deg, ${BRAND_WASH}, transparent)` }}
       >
         <Sparkles className="h-8 w-8" style={{ color: BRAND }} />
       </motion.div>
@@ -889,7 +891,7 @@ function FinishStep({ onNext, onBack, pending }: { onNext: () => void; onBack: (
       >
         <div
           className="relative rounded-2xl p-5 border border-border"
-          style={{ background: `linear-gradient(135deg, ${BRAND}22, transparent)` }}
+          style={{ background: `linear-gradient(135deg, ${BRAND_WASH}, transparent)` }}
         >
           <CheckCircle2 className="h-12 w-12 text-bear" />
           {/* 光晕脉冲 */}

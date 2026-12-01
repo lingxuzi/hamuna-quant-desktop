@@ -33,8 +33,8 @@ FRONTEND_DIST = str(ROOT / "frontend_v2" / "dist")
 RESEARCH_TEMPLATE = str(ROOT / "backend" / "app" / "strategy" / "research")
 # 内置策略种子目录 (strategy_seeds 按路径读文本, frozen 下需落盘, 同 research)
 # 图标按平台选: Windows 用 brand/icon.ico, macOS 用 brand/icon.icns —
-# 两者均由 brand/png/logo-tile-light-512.png 派生 (浅色圆角卡版, 品牌资产唯一来源,
-# 见 brand/README 接入指引), 无需 CI 现场生成。
+# 两者均由 packaging/generate_icon.py 生成 (赭石白文印 -> H), 生成脚本是唯一来源;
+# 改图形改脚本后重跑, 不要手工改 png/ico/icns。
 APP_ICON = str((ROOT / "brand" / "icon.icns") if _IS_MACOS else (ROOT / "brand" / "icon.ico"))
 
 # ── 收集带原生库的依赖 (.libs/ 目录必须完整, 否则启动崩) ─────────────
