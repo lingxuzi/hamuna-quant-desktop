@@ -1,6 +1,8 @@
 package watcher
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -26,6 +28,35 @@ func TestShouldRebuildNeedsQuietAndInterval(t *testing.T) {
 		if got != c.want {
 			t.Fatalf("%s: got %v want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// 财务表 (financials/<table>/part.parquet) 不在 partition/single 清单里,
+// 必须单独纳入 scan —— 否则新写入的财务表永远不触发重建, 客户端一直 404。
+func TestScanTracksFinancialTables(t *testing.T) {
+	root := t.TempDir()
+	write := func(table, name string) {
+		dir := filepath.Join(root, "financials", table)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("shares", "part.parquet")
+
+	w := New(nil, root)
+	seen := w.scan()
+	if _, ok := seen["financial/shares"]; !ok {
+		t.Fatalf("scan 未纳入 financials/shares, got %v", seen)
+	}
+
+	// 新加一张财务表 → changed() 应判定为新增变化
+	w.seed()
+	write("metrics", "part.parquet")
+	if changed, reason := w.changed(); !changed {
+		t.Fatalf("新增财务表 metrics 未触发变更, reason=%q", reason)
 	}
 }
 

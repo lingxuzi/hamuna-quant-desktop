@@ -2,3 +2,5 @@ stress/
 *_test.go
 README.md
 .git
+ingest/.venv
+state/

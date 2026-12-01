@@ -147,6 +147,18 @@ func (w *Watcher) scan() map[string]time.Time {
 			}
 		}
 	}
+	// 财务表是 data/financials/<table>/part.parquet —— 既不是 date 分区也不是
+	// single 文件, 漏扫会让新写/改写的财务表 (shares/metrics…) 永远不被 serve
+	// 装载, 客户端一直 404。逐表按 mtime 纳入监控, key 前缀区分于上面的数据集。
+	if tables, err := w.cat.FinancialTables(); err == nil {
+		for _, t := range tables {
+			if p, err := w.cat.FinancialPath(t); err == nil {
+				if info, err := statMTime(p); err == nil {
+					m["financial/"+t] = info
+				}
+			}
+		}
+	}
 	return m
 }
 
