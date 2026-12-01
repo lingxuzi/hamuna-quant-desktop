@@ -211,3 +211,29 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def _sanitize_no_proxy() -> None:
+    """去掉 NO_PROXY 条目里 IPv6 方括号, 否则 httpx.Client() 构造即崩。
+
+    httpx 0.28.1 把每个 NO_PROXY 条目拼成 URLPattern 匹配用; 带方括号的
+    IPv6 (如 ``[::1]``) 不被 ``is_ipv6_hostname`` 识别, 走通配分支拼出非法
+    pattern ``all://*[::1]``, 在 ``httpx.Client()`` 构造阶段抛
+    ``Invalid port: ':1]'`` —— 还没发出任何请求, 于是所有依赖 httpx 的调用
+    (中心行情 / 新闻 / 盘前) 全部"拉取失败"。脱掉方括号后 httpx 正确识别为
+    IPv6 并生成合法 pattern, 语义等价。
+    """
+    for var in ("NO_PROXY", "no_proxy"):
+        raw = os.environ.get(var)
+        if not raw or "[" not in raw:
+            continue
+        parts = []
+        for entry in raw.split(","):
+            item = entry.strip()
+            if item.startswith("[") and item.endswith("]"):
+                item = item[1:-1]
+            parts.append(item)
+        os.environ[var] = ",".join(parts)
+
+
+_sanitize_no_proxy()
