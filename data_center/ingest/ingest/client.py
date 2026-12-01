@@ -130,6 +130,26 @@ class ElTdxClient:
         )
         return list(block.records) if block is not None else []
 
+    def capital_changes_batch(self, symbols: list[str], *, batch_size: int = 200):
+        """批量除权/股本变迁 → CapitalChangeBlock 列表 (含股本表所需全部事件)。
+
+        入参是契约符号 (``600519.SH``), 内部转 ``sh600519`` —— eltdx 原生 API
+        只认后者, 直接透传点分码会 ``invalid code``。
+
+        单只版 ``capital_changes`` 只取第一页; 股本表要每只**全部**历史事件,
+        必须走序列入参 —— eltdx 内部分块并发 + 自动翻页, 全市场约 20s。
+        """
+        from ingest.normalize import symbol_to_eltdx
+
+        codes = [symbol_to_eltdx(s) for s in symbols]
+        if not codes:
+            return []
+        batch = self._guard(
+            f"股本变迁 {len(codes)} 只",
+            lambda c: c.corporate.capital_changes, codes, batch_size=batch_size,
+        )
+        return list(getattr(batch, "blocks", ()) or ())
+
     # ---- 证券清单 ----
     def all_stocks(self) -> list[str]:
         out = self._guard("全市场代码表", lambda c: c.codes.all_stocks)

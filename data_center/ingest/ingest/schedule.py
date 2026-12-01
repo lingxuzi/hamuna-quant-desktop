@@ -10,7 +10,7 @@ interval 型任务在窗口内每秒轮询、窗口外等下一个窗口。
   | 任务 | 时刻 | 类型 |
   | --- | --- | --- |
   | instruments | 工作日 09:10 | cron |
-  | daily_pipeline | 工作日 15:35 | cron |
+  | daily_pipeline | 工作日 15:35 | cron (含除权因子 + 历史股本) |
   | depth_finalize | 工作日 16:30 | cron |
   | minute_intraday | 09:25–15:05 每 60s | interval |
   | premarket | 每 60s (全天) | interval |

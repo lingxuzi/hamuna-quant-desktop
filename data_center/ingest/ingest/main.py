@@ -30,7 +30,9 @@ import polars as pl
 from ingest import autoctl, contract, fuyao, progress, schedule, store
 from ingest.client import ElTdxClient, ElTdxError
 from ingest.clock import cn_now, cn_today, is_weekend
-from ingest.fetchers import adj_factor, daily, depth5, financial, instruments, minute, special
+from ingest.fetchers import (
+    adj_factor, daily, depth5, financial, instruments, minute, shares, special,
+)
 from ingest.live import calendar, premarket, us_overnight
 
 logger = logging.getLogger("ingest")
@@ -78,16 +80,22 @@ def task_instruments(client: ElTdxClient, data_dir: Path) -> dict:
     }
 
 
+def task_shares(client: ElTdxClient, data_dir: Path) -> dict:
+    """历史股本单独重跑 (bootstrap / 手动)。daily_pipeline 也带一次。"""
+    return shares.sync_shares(client, data_dir, universe(data_dir)["stock"])
+
+
 def task_daily_pipeline(client: ElTdxClient, data_dir: Path) -> dict:
-    """盘后主管道: 维表 → 除权 → 日K (指数/ETF) → 日K (股票)。
+    """盘后主管道: 维表 → 除权/股本 → 日K (指数/ETF) → 日K (股票)。
 
     顺序不能改:
       1. 维表 —— 标的池是后面所有步骤的输入;
       2. **除权因子先拉** —— 客户端 ``indicators.pipeline`` 用这份因子链算前复权,
          因子比日K晚到一天, 客户端那天的复权价就是错的;
       3. 日K —— 股票放最后, 因为它最慢, 前面失败也不阻塞指数/ETF 的可读性。
+    **历史股本**与除权同源 (eltdx 股本变迁), 同为日K下游分母, 与除权同一步拉。
 
-    进度步数在这里统一 plan: 维表(可能跳过) + 除权 + 日K 每个非空资产各一步,
+    进度步数在这里统一 plan: 维表(可能跳过) + (除权+股本) + 日K 每个非空资产各一步,
     fetcher 只负责报「我走到第几步」。
     """
     out: dict = {}
@@ -96,7 +104,7 @@ def task_daily_pipeline(client: ElTdxClient, data_dir: Path) -> dict:
     # plan() 只增不减: task_instruments 自己的 plan(3) 不会把这里算的总数改小。
     need_inst = not u["stock"]
     n_assets = sum(1 for a in ("index", "etf", "stock") if u[a])
-    progress.plan(3 * int(need_inst) + 1 + n_assets)
+    progress.plan(3 * int(need_inst) + 2 + n_assets)
 
     if need_inst:
         progress.step("维表")
@@ -106,6 +114,7 @@ def task_daily_pipeline(client: ElTdxClient, data_dir: Path) -> dict:
     progress.step("除权因子")
     out["adj_factor"] = adj_factor.sync_adj_factor(
         client, data_dir, {"stock": u["stock"], "etf": u["etf"]})
+    out.update(shares.sync_shares(client, data_dir, u["stock"]))
     out["daily"] = daily.sync_daily(client, data_dir, {
         "index": u["index"], "etf": u["etf"], "stock": u["stock"]})
     return out
@@ -212,6 +221,7 @@ def task_board_membership(client: ElTdxClient, data_dir: Path) -> dict:
 TASKS = {
     "instruments": task_instruments,
     "daily_pipeline": task_daily_pipeline,
+    "shares": task_shares,
     "depth_finalize": task_depth_finalize,
     "minute_intraday": task_minute_intraday,
     "minute_history": task_minute_history,
@@ -302,7 +312,7 @@ def loop(client: ElTdxClient, data_dir: Path) -> None:
 #     http  通道容量 3: 盘前/美股夜盘/交易日历都是单次外部 HTTP 小请求。
 _CHANNEL = {
     "daily_pipeline": "eltdx", "instruments": "eltdx", "minute_history": "eltdx",
-    "depth_finalize": "eltdx",
+    "depth_finalize": "eltdx", "shares": "eltdx",
     "financial": "fuyao", "dragon_tiger": "fuyao",
     "auction_benchmark": "fuyao", "board_membership": "fuyao",
     "premarket": "http", "us_overnight": "http", "trading_calendar": "http",
