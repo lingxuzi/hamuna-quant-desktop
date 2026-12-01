@@ -71,6 +71,11 @@ def sync_history(client: ElTdxClient, data_dir, symbols: list[str], *, days: int
     ``days`` 受上游深度限制 (约 97 个交易日), 缺省即取满 —— 中心是客户端的唯一
     数据源, 这里留余量等于给客户端的分钟窗口设了上限。
     ETF 与股票同协议, 只是落不同表。
+
+    除首次回补外, 也作为「每日盘后核验重修」自动跑 (17:10): 全量重拉 97 天再做
+    merge-upsert —— 只增不减, 把盘中增量补不到的残缺口 (某票连续多日缺失、早期
+    爬坡段行数偏少) 按上游权威数据覆盖补全。深度窗口外的老缺口补不回来 (上游
+    没有), 保持原样。merge 的语义保证重拉不会删掉已有行。
     """
     table = _HISTORY_TABLE.get(asset)
     if table is None:

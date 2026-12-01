@@ -39,8 +39,8 @@ def test_set_auto_persists_and_rejects_unscheduled(tmp_path):
     ok, _ = ingest_main.set_auto("daily_pipeline", True, tmp_path)
     assert ok and autoctl.load_disabled(tmp_path) == set()
 
-    # minute_history 无日程, 谈自动没意义
-    ok, msg = ingest_main.set_auto("minute_history", False, tmp_path)
+    # 无日程的任务名 (不存在于 schedule) 拒绝开关自动
+    ok, msg = ingest_main.set_auto("no_such_task", False, tmp_path)
     assert not ok and "无自动调度" in msg
 
 
@@ -50,7 +50,7 @@ def test_job_status_reports_auto_state(tmp_path, monkeypatch):
     autoctl.save_disabled(tmp_path, {"financial"})
     status = ingest_main.job_status()
     assert "daily_pipeline" in status["scheduled"]
-    assert "minute_history" not in status["scheduled"], "无日程任务不该进 scheduled"
+    assert "minute_history" in status["scheduled"], "分钟历史已排 17:10 盘后重修, 应有自动开关"
     assert status["auto"]["financial"] is False
     assert status["auto"]["daily_pipeline"] is True
 
@@ -81,6 +81,30 @@ def test_loop_respects_disabled(tmp_path, monkeypatch, disabled, expect_call):
         assert calls == ["daily_pipeline"], "未关自动应触发 (同分钟去重为 1 次)"
     else:
         assert calls == [], "关自动的任务不该被调度循环触发"
+
+
+def test_loop_dispatches_minute_history_async(tmp_path, monkeypatch):
+    """minute_history 有日程但走后台通道 (start_job), 不阻塞单线程循环。"""
+    ran: list[str] = []
+    dispatched: list[str] = []
+    monkeypatch.setattr(ingest_main, "_STOP", False)
+    monkeypatch.setattr(ingest_main, "needs_bootstrap", lambda d: False)
+    monkeypatch.setattr(ingest_main.schedule, "due_tasks", lambda now: ["minute_history"])
+    monkeypatch.setattr(ingest_main, "run_task", lambda n, c, d: ran.append(n))
+    monkeypatch.setattr(ingest_main, "start_job",
+                        lambda n, c, d: (dispatched.append(n), (True, "已受理"))[1])
+
+    ticks = {"n": 0}
+
+    def fake_sleep(_s):
+        ticks["n"] += 1
+        if ticks["n"] >= 2:
+            ingest_main._STOP = True
+
+    monkeypatch.setattr(ingest_main.time, "sleep", fake_sleep)
+    ingest_main.loop(None, tmp_path)
+    assert ran == [], "长跑任务不该同步阻塞循环"
+    assert dispatched == ["minute_history"], "应走后台通道派发"
 
 
 @pytest.fixture()

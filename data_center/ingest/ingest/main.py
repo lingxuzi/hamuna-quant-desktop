@@ -281,7 +281,13 @@ def loop(client: ElTdxClient, data_dir: Path) -> None:
             if fired.get(name) == key:
                 continue  # 同一分钟内只触发一次
             fired[name] = key
-            run_task(name, client, data_dir)
+            # 有日程但要长跑的 (minute_history: 全量 97 天 ≈ 27 分钟) 走后台通道,
+            # 不占 1s 循环 —— 否则循环卡死, 会漏掉后续的 cron (按分钟判定)。
+            if name in _SCHEDULED_ASYNC:
+                ok, msg = start_job(name, client, data_dir)
+                logger.info("调度(后台) %s: %s", name, msg if ok else "跳过: " + msg)
+            else:
+                run_task(name, client, data_dir)
         time.sleep(1)
 
 
@@ -302,6 +308,10 @@ _CHANNEL = {
     "premarket": "http", "us_overnight": "http", "trading_calendar": "http",
 }
 _CHANNEL_CAP = {"eltdx": 1, "fuyao": 2, "http": 3}
+
+# 有日程但必须后台跑的任务: 全量分钟重修约 27 分钟, 同步跑会卡死 1s 调度循环。
+# 走 _dispatch 后台通道, 与手动同步共用同一套通道互斥/让位逻辑。
+_SCHEDULED_ASYNC = frozenset({"minute_history"})
 
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
@@ -379,7 +389,8 @@ def job_status() -> dict:
     """当前/最近一次手动任务的状态 + 各任务自动开关 (供控制台轮询)。
 
     ``allowed`` 让控制台按它渲染按钮, 不需要在页面里另抄一份任务清单。
-    ``scheduled`` 是有日程自动跑的任务 (可开关自动); 其余 (如 minute_history) 仅手动。
+    ``scheduled`` 是有日程自动跑的任务 (可开关自动)。所有任务都有日程;
+    个别无日程的 (理论上不存在) 才只能手动。
     """
     disabled = _auto_state.disabled() if _auto_state is not None else set()
     scheduled = sorted(schedule.SCHEDULED)
@@ -393,7 +404,7 @@ def job_status() -> dict:
 def set_auto(name: str, enabled: bool, data_dir: Path) -> tuple[bool, str]:
     """开关某任务的「自动调度」。返回 (是否受理, 说明)。
 
-    只对 ``scheduled`` 里的任务开放 —— ``minute_history`` 无日程, 谈自动没意义。
+    只对 ``scheduled`` 里的任务开放 —— 无日程的任务谈自动没意义。
     手动按钮不受影响: 关掉自动只是让调度循环跳过它。
     """
     if name not in schedule.SCHEDULED:

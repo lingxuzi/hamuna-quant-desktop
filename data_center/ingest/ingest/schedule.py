@@ -19,6 +19,7 @@ interval 型任务在窗口内每秒轮询、窗口外等下一个窗口。
   | financial | 工作日 16:45 (盘后) | cron |
   | dragon_tiger / auction_benchmark | 工作日 16:15 (榜单发布后) | cron |
   | board_membership | 工作日 16:50 (周频实际靠幂等) | cron |
+  | minute_history | 工作日 17:10 (盘后全量核验重修) | cron |
 """
 
 from __future__ import annotations
@@ -58,9 +59,14 @@ TASKS: tuple[Task, ...] = (
     Task("auction_benchmark", "cron", at=dtime(16, 15)),
     Task("financial", "cron", at=dtime(16, 45)),
     Task("board_membership", "cron", at=dtime(16, 50)),
+    # 盘后全量核验重修: 重拉 97 天全市场分钟并 merge-upsert, 补齐盘中增量补不到
+    # 的残缺口。放在所有 cron 之后 (17:10)、且走后台通道不占单线程循环 —— 全量
+    # 约 27 分钟, 卡在循环里会让同分钟的其它 cron 漏跑。控制台可一键关。
+    Task("minute_history", "cron", at=dtime(17, 10)),
 )
 
-# 有日程自动跑的任务名。控制台据此区分「可开关自动」与「仅手动」(如 minute_history)。
+# 有日程自动跑的任务名。所有任务都排了日程 (minute_history 亦 17:10 盘后重修),
+# 控制台的「自动/手动」开关对它们全开放。
 SCHEDULED: frozenset[str] = frozenset(t.name for t in TASKS)
 
 
