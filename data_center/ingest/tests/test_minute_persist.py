@@ -81,3 +81,26 @@ def test_commit_transient_skips_missing_day(tmp_path):
     assert minute._commit_transient_to_formal(tmp_path, "2026-11-29") == {}
     assert not (tmp_path / "kline_minute").exists()
 
+
+
+def test_sync_history_skips_failed_symbols(tmp_path, monkeypatch):
+    """单只取数失败跳过, 其余照常 commit —— 不因一只超时丢掉整轮。"""
+    def fake_fetch(client, sym, count, a, b):
+        if sym == "BAD":
+            raise RuntimeError("upstream timeout")
+        return _frame(sym, "2026-11-27", 10.0)
+    monkeypatch.setattr(minute, "_fetch_one", fake_fetch)
+    monkeypatch.setattr(minute, "_WORKERS", 2)
+    n = minute.sync_history(None, tmp_path, ["600519.SH", "BAD", "000001.SZ"])
+    assert n == 4, f"两只成功 × 2 行 = 4 行, 实际 {n}"
+    assert (tmp_path / "kline_minute" / "date=2026-11-27" / "part.parquet").exists()
+
+
+def test_sync_history_all_failed_raises(tmp_path, monkeypatch):
+    """全部失败 = 上游整体不可用, 如实报错 (让调度记 last_error)。"""
+    def fake_fetch(client, sym, count, a, b):
+        raise RuntimeError("upstream down")
+    monkeypatch.setattr(minute, "_fetch_one", fake_fetch)
+    monkeypatch.setattr(minute, "_WORKERS", 2)
+    with pytest.raises(minute.ElTdxError):
+        minute.sync_history(None, tmp_path, ["600519.SH", "000001.SZ"])

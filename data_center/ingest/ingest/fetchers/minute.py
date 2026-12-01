@@ -84,24 +84,44 @@ def sync_history(client: ElTdxClient, data_dir, symbols: list[str], *, days: int
         return 0
     count = _count_for_window(days)
     writer = StageWriter(data_dir, table)
+    # 单只失败不中断整轮: 全量重修每天自动跑, 一次上游超时打死整轮等于当天白跑、
+    # 已有数据也提交不了 (bounded_map 一抛错, finally 就丢掉全部 staging)。
+    # 让 worker 自己吞掉失败并返回 None, 其余照常 merge —— merge 只增不减,
+    # 下一轮还能补回这一只。
+    failed: list[str] = []
+
+    def _safe_fetch(sym: str) -> pl.DataFrame | None:
+        try:
+            return _fetch_one(client, sym, count, None, None)
+        except Exception as e:  # noqa: BLE001 — 单只失败跳过, 不毒化整轮
+            failed.append(sym)
+            logger.warning("分钟历史 %s 跳过 %s: %s", asset, sym, str(e)[:200])
+            return None
+
     try:
         buf: list[pl.DataFrame] = []
-        fetched = bounded_map(
-            lambda sym: _fetch_one(client, sym, count, None, None),
-            symbols, workers=_WORKERS,
-        )
-        for i, frame in enumerate(fetched, 1):
-            buf.append(frame)
-            if len(buf) >= _FRAME_SYMBOLS:
-                writer.add(_frame(buf))
-                buf = []
+        for i, frame in enumerate(
+            bounded_map(_safe_fetch, symbols, workers=_WORKERS), 1
+        ):
+            if frame is not None:
+                buf.append(frame)
+                if len(buf) >= _FRAME_SYMBOLS:
+                    writer.add(_frame(buf))
+                    buf = []
             progress.tick(i, len(symbols), f"分钟历史 {asset} {i}/{len(symbols)}")
         if buf:
             writer.add(_frame(buf))
         total = writer.commit()
     finally:
         writer.close()  # commit 已清理时是幂等 no-op
-    logger.info("%s 历史回补: %d 行 / %d 只", table, total, len(symbols))
+    if failed:
+        logger.warning("%s 历史回补: %d 只失败已跳过 (%s)", table, len(failed),
+                       ", ".join(failed[:10]) + ("…" if len(failed) > 10 else ""))
+        # 全部失败 = 上游整体不可用, 如实报错让调度记录 last_error;
+        # 部分失败属常态 (个别票停牌/超时), 照常成功, merge 下一轮补回。
+        if len(failed) == len(symbols):
+            raise ElTdxError(f"分钟历史 {asset}: 全部 {len(symbols)} 只取数失败")
+    logger.info("%s 历史回补: %d 行 / %d 只 (失败 %d)", table, total, len(symbols), len(failed))
     return total
 
 

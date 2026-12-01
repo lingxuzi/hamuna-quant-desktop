@@ -61,7 +61,8 @@ TASKS: tuple[Task, ...] = (
     Task("board_membership", "cron", at=dtime(16, 50)),
     # 盘后全量核验重修: 重拉 97 天全市场分钟并 merge-upsert, 补齐盘中增量补不到
     # 的残缺口。放在所有 cron 之后 (17:10)、且走后台通道不占单线程循环 —— 全量
-    # 约 27 分钟, 卡在循环里会让同分钟的其它 cron 漏跑。控制台可一键关。
+    # 耗时随上游波动 (实测约 1 小时, 个别票超时会拖长), 卡在循环里会让同分钟的
+    # 其它 cron 漏跑。控制台可一键关。
     Task("minute_history", "cron", at=dtime(17, 10)),
 )
 

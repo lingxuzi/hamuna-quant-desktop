@@ -281,8 +281,8 @@ def loop(client: ElTdxClient, data_dir: Path) -> None:
             if fired.get(name) == key:
                 continue  # 同一分钟内只触发一次
             fired[name] = key
-            # 有日程但要长跑的 (minute_history: 全量 97 天 ≈ 27 分钟) 走后台通道,
-            # 不占 1s 循环 —— 否则循环卡死, 会漏掉后续的 cron (按分钟判定)。
+            # 有日程但要长跑的 (minute_history: 全量 97 天, 实测约 1 小时) 走后台
+            # 通道, 不占 1s 循环 —— 否则循环卡死, 会漏掉后续的 cron (按分钟判定)。
             if name in _SCHEDULED_ASYNC:
                 ok, msg = start_job(name, client, data_dir)
                 logger.info("调度(后台) %s: %s", name, msg if ok else "跳过: " + msg)
@@ -309,7 +309,8 @@ _CHANNEL = {
 }
 _CHANNEL_CAP = {"eltdx": 1, "fuyao": 2, "http": 3}
 
-# 有日程但必须后台跑的任务: 全量分钟重修约 27 分钟, 同步跑会卡死 1s 调度循环。
+# 有日程但必须后台跑的任务: 全量分钟重修耗时随上游波动 (实测约 1 小时),
+# 同步跑会卡死 1s 调度循环。
 # 走 _dispatch 后台通道, 与手动同步共用同一套通道互斥/让位逻辑。
 _SCHEDULED_ASYNC = frozenset({"minute_history"})
 
