@@ -15,6 +15,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -34,8 +35,28 @@ from app.symbols import exchange_of_code
 logger = logging.getLogger(__name__)
 
 # 自定义分钟源流式落盘的块大小(标的数): 每块拉完立即 on_segment 写盘,
-# 长任务中断只丢当前块; 与 cnfree 内部 _HIST_SYMBOL_BATCH 同量级。
-_CUSTOM_MINUTE_CHUNK = 50
+# 长任务中断只丢当前块。
+#
+# ★ 1000 而非 50/500: 中心(当前唯一活跃分钟源)每请求有 ~1.2s 固定开销(开 parquet
+#   footer + 定位行组), 与标的数关系很小。实测(全市场 5520 只, 单日, 2026-12-01):
+#   chunk=500 → 12 请求 31.2s; chunk=1000 → 6 请求 23.6s; chunk=2000 → 3 请求 25.4s。
+#   1000 是单日最优点(请求数减半、单请求仍不算大), 再往上单请求变重收益回落。
+#   与并发叠加后收益更大(见 _MINUTE_FETCH_WORKERS): chunk 大 → 请求数少 → 固定
+#   开销摊薄, 并发再把余下的串行往返延迟抹掉。
+#   中断粒度: 1000 只/块的进度损失 vs 请求数减半的收益权衡, 取 1000 (完整日分区
+#   写入幂等去重, 中断重跑只重拉这 1000 只所在分区的窄读, 成本可控)。
+_CUSTOM_MINUTE_CHUNK = 1000
+
+# 分钟历史回补的内层并发: 同一段窗口内, 多个 symbol chunk 并行拉取(标的互不相交,
+# 结果并集与原串行一致)。实测 6 路达 2.25x 加速(瓶颈是公网串行往返延迟, 非带宽)。
+#
+# 取 4 而非 6: 中心是 8 核 (GOMAXPROCS=8), 并发闸容量 = 核数/2 = 4 (concurrency.go)。
+# 客户端 6 路会有一半重请求被闸 503、退避重试, 反而降低有效吞吐; 6 路同时解码还会
+# 把中心占满, 实测让日常查询慢 ~1.7x。4 路与闸容量对齐: 单客户端不触发 503、
+# 不挤占日常查询余量。实测全市场单日: 串行 26.2s, 4 路 11.7s (2.24x), 6 路 11.3s
+# (2.32x) —— 4 路仅慢 ~3%, 却换来多用户下中心不被单人吃满。
+# 「4-6 路」与「不拖垮日常查询」在 8 核上的折中取 4。
+_MINUTE_FETCH_WORKERS = 4
 _single_minute_work = SharedWork("minute.single", max_pending=128, max_entries=512,
                                max_bytes=16 * 1024 * 1024, size_of=lambda frame: frame.estimated_size())
 
@@ -1289,18 +1310,47 @@ def sync_minute_batch(
         total = len(chunk_list) * len(seg_windows)
         done = 0
         for w_start, w_end in seg_windows:
-            for chunk_syms in chunk_list:
-                sub_df, resolved = _try_custom_minute(
-                    chunk_syms, start_time=w_start, end_time=w_end,
-                    asset_type=asset_type, freq="1m", on_chunk_done=None,
-                )
-                if not resolved:
-                    return pl.DataFrame()
-                if sub_df is not None and not sub_df.is_empty():
-                    on_segment(sub_df)
-                done += 1
-                if on_chunk_done is not None:
-                    on_chunk_done(done, total, "custom")
+            # 段内多 chunk 并发拉取 (标的互不相交), 但**落盘串行** —— 分区 merge-upsert
+            # 是读旧+并+写, 跨 chunk 并发写同一日期分区会竞争 (_write_minute_partition
+            # 虽有写锁, 但按 chunk 串行落盘最简单且内存只驻留单个已完成未落盘的结果)。
+            # 拉取失败即中止; resolved=False 表示无可用源, 整轮回空。
+            if len(chunk_list) <= 1 or _MINUTE_FETCH_WORKERS <= 1:
+                # 单 chunk / 禁用并发: 走原串行路径, 行为与旧版逐字一致。
+                for chunk_syms in chunk_list:
+                    sub_df, resolved = _try_custom_minute(
+                        chunk_syms, start_time=w_start, end_time=w_end,
+                        asset_type=asset_type, freq="1m", on_chunk_done=None,
+                    )
+                    if not resolved:
+                        return pl.DataFrame()
+                    if sub_df is not None and not sub_df.is_empty():
+                        on_segment(sub_df)
+                    done += 1
+                    if on_chunk_done is not None:
+                        on_chunk_done(done, total, "custom")
+                continue
+            with ThreadPoolExecutor(max_workers=_MINUTE_FETCH_WORKERS) as pool:
+                # 全部 chunk 并发提交; 但**按 chunk 原始顺序** result + 落盘 ——
+                # 既拿到并发收益, 又保持「进度单调、fail-closed 语义、落盘顺序」
+                # 与串行路径一致 (as_completed 乱序会让进度/断点语义变复杂)。
+                futs = [
+                    pool.submit(
+                        _try_custom_minute, cs,
+                        start_time=w_start, end_time=w_end,
+                        asset_type=asset_type, freq="1m", on_chunk_done=None,
+                    )
+                    for cs in chunk_list
+                ]
+                for fut in futs:
+                    sub_df, resolved = fut.result()
+                    if not resolved:
+                        # 无可用源: 不跨源、不回退, 整轮回空 (与串行路径语义一致)。
+                        return pl.DataFrame()
+                    if sub_df is not None and not sub_df.is_empty():
+                        on_segment(sub_df)
+                    done += 1
+                    if on_chunk_done is not None:
+                        on_chunk_done(done, total, "custom")
         return pl.DataFrame()
 
     df, resolved = _try_custom_minute(

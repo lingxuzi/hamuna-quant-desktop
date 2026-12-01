@@ -56,6 +56,9 @@ def test_persist_path_pulls_and_persists_per_chunk(monkeypatch):
 
     monkeypatch.setattr(kline_sync, "_try_custom_minute", fake_try)
     monkeypatch.setattr(kline_sync, "_CUSTOM_MINUTE_CHUNK", 50)
+    # 本测试验证「按 chunk 切块 + 逐块落盘 + 进度计数」, 关并发保证 calls 顺序确定
+    # (并发路径的乱序提交由 test_concurrent_* 单独覆盖)。
+    monkeypatch.setattr(kline_sync, "_MINUTE_FETCH_WORKERS", 1)
 
     out = kline_sync.sync_minute_batch(
         [f"{i:06d}.SZ" for i in range(120)],
@@ -81,6 +84,7 @@ def test_persist_path_segments_wide_date_window(monkeypatch):
 
     monkeypatch.setattr(kline_sync, "_try_custom_minute", fake_try)
     monkeypatch.setattr(kline_sync, "_CUSTOM_MINUTE_CHUNK", 50)
+    monkeypatch.setattr(kline_sync, "_MINUTE_FETCH_WORKERS", 1)  # 关并发, windows 顺序确定
 
     start = datetime(2026, 1, 1)
     end = datetime(2026, 12, 1)
@@ -106,6 +110,35 @@ def test_narrow_window_stays_single_segment():
     assert kline_sync._segment_date_windows(s, e, 20) == [(s, e)]
     # 缺任一端: 原样返回
     assert kline_sync._segment_date_windows(None, e, 20) == [(None, e)]
+
+
+def test_concurrent_path_preserves_order_and_progress(monkeypatch):
+    """_MINUTE_FETCH_WORKERS>1: 并发拉取但按 chunk 原序 result+落盘,
+    进度单调 (1,2,3), 落盘覆盖全部标的 —— 与串行路径语义一致。"""
+    import time
+
+    segs: list[pl.DataFrame] = []
+    progress: list[int] = []
+
+    def fake_try(symbols, **kwargs):
+        # 让前一块慢于后一块, 逼出乱序完成, 验证按序 result 不受完成顺序影响。
+        if symbols[0].startswith("0000"):
+            time.sleep(0.01)
+        return _minute_df(symbols), True
+
+    monkeypatch.setattr(kline_sync, "_try_custom_minute", fake_try)
+    monkeypatch.setattr(kline_sync, "_CUSTOM_MINUTE_CHUNK", 50)
+    monkeypatch.setattr(kline_sync, "_MINUTE_FETCH_WORKERS", 3)
+
+    out = kline_sync.sync_minute_batch(
+        [f"{i:06d}.SZ" for i in range(120)],
+        on_chunk_done=lambda c, t, label=None: progress.append(c),
+        on_segment=segs.append,
+    )
+    assert [len(s) for s in segs] == [50, 50, 20]  # 落盘顺序 == chunk 原序
+    assert sum(len(s) for s in segs) == 120
+    assert progress == [1, 2, 3]
+    assert out.is_empty()
 
 
 def test_persist_path_empty_symbols_no_calls(monkeypatch):
@@ -138,7 +171,8 @@ def test_persist_path_fails_closed_on_unresolved_provider(monkeypatch):
         [f"{i:06d}.SZ" for i in range(60)],
         on_segment=segs.append,
     )
-    assert len(calls) == 1  # 首块未解析即中止, 不空打剩余块
+    # 并发拉取下所有块已提交, 但 fail-closed 语义不变: 不落盘、不回退跨源、整轮回空。
+    # (resolved=False 是本地源解析失败, 请求快速返回, 多发几个 chunk 无副作用。)
     assert segs == []
     assert out.is_empty()
 

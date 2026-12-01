@@ -93,6 +93,53 @@ def test_get_raises_when_payload_not_array(provider):
         provider.get_realtime()
 
 
+def test_minute_retries_busy_503_then_succeeds(provider, monkeypatch):
+    """/v1/minute 遇并发闸 503 应退避重试, 退避后成功即返回数据 (不中断回补)。
+
+    重试的 sleep 用 monkeypatch 抹掉, 避免测试真的等退避时长。
+    """
+    monkeypatch.setattr(center_mod.time, "sleep", lambda _s: None)
+    seen = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["n"] += 1
+        if seen["n"] == 1:
+            return httpx.Response(503, headers={"Retry-After": "1"}, text="繁忙")
+        return httpx.Response(200, json=[
+            {"symbol": "600519.SH", "datetime": "2026-12-01 10:00:00",
+             "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0,
+             "volume": 1.0, "amount": 1.0},
+        ])
+
+    _bind(provider, handler)
+    df = provider.get_minute(["600519.SH"], start_time=None, end_time=None)
+    assert seen["n"] == 2          # 第一次 503, 重试一次成功
+    assert df.height == 1
+
+
+def test_non_minute_endpoint_fails_fast_on_503(provider, monkeypatch):
+    """非 /v1/minute 端点 (实时快照等) 的 503 是真故障, 必须立即失败, 不重试。
+
+    否则实时行情遇瞬时 503 会被退避重试卡住 ~23s, 拖垮看盘。
+    """
+    slept = {"n": 0}
+
+    def _fake_sleep(_s):
+        slept["n"] += 1
+
+    monkeypatch.setattr(center_mod.time, "sleep", _fake_sleep)
+    seen = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["n"] += 1
+        return httpx.Response(503, text="上游不可用")
+
+    _bind(provider, handler)
+    assert provider.get_realtime_indices(["000001.SH"]) is None
+    assert seen["n"] == 1          # 只发一次, 不重试
+    assert slept["n"] == 0         # 没有退避等待
+
+
 # ── 2. adj_factor 类型 ─────────────────────────────────────────
 def test_adj_factor_casts_all_null_columns(provider):
     rows = [{
@@ -121,6 +168,24 @@ def test_adj_factor_empty_returns_typed_frame(provider):
     df = provider.get_adj_factors(["000001.SZ"], None, None)
     assert df.is_empty()
     assert df.schema["trade_date"] == pl.Date
+
+
+def test_financial_sparse_column_after_infer_window(provider):
+    """财务宽表: 某指标列前 100 行全 null、之后才有值, 不能整表炸掉。
+
+    polars 默认只采样前 100 行推断 dtype, 稀疏列会被推断成 Null, 后续 float
+    追加即抛 "could not append value ... to the builder", 外层吞成 0 行 ——
+    实测 metrics 表因此恒为空 (前台核心指标全 0/空)。
+    """
+    rows = [{"symbol": f"{i:06d}.SZ", "period_end": "2024-09-30", "gross_margin": None}
+            for i in range(101)]
+    rows.append({"symbol": "600519.SH", "period_end": "2024-09-30", "gross_margin": 91.5})
+    _bind(provider, lambda request: httpx.Response(200, json=rows))
+
+    df = provider.get_financials("metrics", ["600519.SH"])
+    assert df.height == len(rows)
+    assert df.schema["gross_margin"] == pl.Float64
+    assert df.filter(pl.col("symbol") == "600519.SH")["gross_margin"][0] == 91.5
 
 
 # ── 3. depth 形状归一 ──────────────────────────────────────────

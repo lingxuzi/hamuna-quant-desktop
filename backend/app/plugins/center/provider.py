@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -51,6 +52,18 @@ _PAGE_INTERVAL_S = 0.05
 # 单请求最多带多少个标的: 全市场 5584 只拼成一个查询串约 56KB, 服务端拒收
 # ("URL component 'query' too long"), 按批切开。
 _SYMBOLS_PER_REQ = 1000
+
+# 中心分钟并发闸满载时回 503 + Retry-After。客户端最多重试几次、每次退避多久。
+_BUSY_MAX_RETRY = 6
+_BUSY_BASE_DELAY_S = 0.5  # 退避基数, 实际 = base * 2^attempt, 上限 capped
+
+
+def _busy_retry_delay(resp: httpx.Response, attempt: int) -> float:
+    """503 退避时长: 优先用响应 Retry-After 头, 否则指数退避 (封顶 8s)。"""
+    try:
+        return min(float(resp.headers.get("Retry-After", "")), 8.0)
+    except (ValueError, TypeError):
+        return min(_BUSY_BASE_DELAY_S * (2 ** attempt), 8.0)
 
 _ADJ_SCHEMA = {
     "symbol": pl.String, "trade_date": pl.Date, "ex_factor": pl.Float64,
@@ -97,18 +110,36 @@ class CenterProvider:
 
     def __init__(self) -> None:
         self.config = _CenterConfig()
+        # 线程局部 httpx.Client: provider 是全局单例, 回补并发时多线程共享同一
+        # 实例。httpx.Client 的连接池不保证跨线程安全 —— 每线程各自一个 client
+        # (独立连接池) 即可安全并发, 无需把 provider 复制成每线程一份。
+        self._local = threading.local()
+        self._clients: list[httpx.Client] = []
+        self._clients_lock = threading.Lock()
+        # 测试注入点: _http() 优先用这个 (MockTransport), 否则走线程局部。
         self._client: httpx.Client | None = None
 
     def close(self) -> None:
         if self._client is not None:
             self._client.close()
             self._client = None
+        with self._clients_lock:
+            for c in self._clients:
+                c.close()
+            self._clients.clear()
 
     # ---- 传输 ----
     def _http(self) -> httpx.Client:
-        if self._client is None:
-            self._client = httpx.Client(timeout=_TIMEOUT, follow_redirects=True)
-        return self._client
+        # 测试注入 (MockTransport) 优先: 单实例单 client, 不走线程局部。
+        if self._client is not None:
+            return self._client
+        client = getattr(self._local, "client", None)
+        if client is None:
+            client = httpx.Client(timeout=_TIMEOUT, follow_redirects=True)
+            self._local.client = client
+            with self._clients_lock:
+                self._clients.append(client)  # 记录以便 close() 统一关闭
+        return client
 
     def _get(self, path: str, params: dict) -> object:
         base = center_url()
@@ -118,10 +149,20 @@ class CenterProvider:
         token = center_token()
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        try:
-            resp = self._http().get(base + path, params=params, headers=headers)
-        except httpx.HTTPError as e:
-            raise ProviderRequestError(f"中心请求失败 {path}: {e}") from e
+        # 中心对「重分钟请求」有并发闸 (concurrency.go): 满载时快速回 503 + Retry-After。
+        # 只有 /v1/minute 会触发该闸 —— 仅对 minute 路径做退避重试, 其它端点 (实时快照/
+        # 日K/财务…) 的 503 是真实故障, 必须立即失败而非等待 ~23s 重试 (否则实时行情
+        # 遇瞬时 503 会卡住半分钟)。minute 重试按 Retry-After 退避, 让多用户回补叠加时
+        # 偶发 503 不至于中断整轮补数。其余状态码照常抛。
+        retry_busy = path == "/v1/minute"
+        for attempt in range(_BUSY_MAX_RETRY if retry_busy else 1):
+            try:
+                resp = self._http().get(base + path, params=params, headers=headers)
+            except httpx.HTTPError as e:
+                raise ProviderRequestError(f"中心请求失败 {path}: {e}") from e
+            if resp.status_code != 503 or attempt == (_BUSY_MAX_RETRY if retry_busy else 1) - 1:
+                break
+            time.sleep(_busy_retry_delay(resp, attempt))
         if resp.status_code == 401:
             raise ProviderRequestError("中心拒绝了令牌, 检查 CENTER_TOKEN")
         if resp.status_code != 200:
@@ -391,7 +432,12 @@ class CenterProvider:
         if not symbols:
             return pl.DataFrame()
         rows = self._rows("/v1/financial", {"table": table, "symbols": ",".join(symbols)})
-        return pl.DataFrame(rows) if rows else pl.DataFrame()
+        if not rows:
+            return pl.DataFrame()
+        # infer_schema_length=None: 财务表宽且稀疏, 某指标列在前 100 行可能全是 null,
+        # 默认采样式会推断成 Null dtype, 之后出现数值就抛
+        # "could not append value ... to the builder" 整表丢弃 (metrics 因此恒为 0 行)。
+        return pl.DataFrame(rows, infer_schema_length=None)
 
     # ---- instruments ----
     _INSTRUMENT_EXT = (

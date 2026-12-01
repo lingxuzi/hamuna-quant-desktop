@@ -455,6 +455,15 @@ func (s *Server) minute(w http.ResponseWriter, r *http.Request) {
 	start := parseDate(r.URL.Query().Get("start"))
 	end := parseDate(r.URL.Query().Get("end"))
 
+	// 并发闸: 重请求(批量×长窗)才抢槽, 小查询直放。抢不到快速 503 不排队,
+	// 保证客户端回补不拖垮其他用户的日常看盘 (见 concurrency.go)。
+	release, ok := acquireMinuteSlot(minuteRequestHeavy(symbols, start, end))
+	if !ok {
+		writeBusy(w)
+		return
+	}
+	defer release()
+
 	asset := r.URL.Query().Get("asset")
 	internal, ok := store.ResolveDataset("minute", asset)
 	if !ok {
