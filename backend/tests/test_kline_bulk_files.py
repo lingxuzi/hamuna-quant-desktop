@@ -141,6 +141,14 @@ def test_bulk_sync_auth_error_stops_but_keeps_written(no_center):
 
 
 # ── 3. 标的覆盖率闸 (实测 50/5580 只时整文件慢 6 倍) ─────────────
+def test_coverage_threshold_is_ten_percent():
+    """打平点约 8% 覆盖率: 全市场 25.3x 与 50 只慢 6 倍归一后, 取 10% 留一倍边际。
+
+    锁死这个值, 防止有人凭感觉调回去 (30% 会错过 10%-30% 这片正收益区间)。
+    """
+    assert ks._BULK_FILES_MIN_COVERAGE == 0.1
+
+
 def test_symbol_coverage_full_market(monkeypatch):
     class _Repo:
         def get_instruments_asset(self, _a):
