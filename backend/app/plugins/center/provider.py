@@ -15,7 +15,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import tempfile
 import threading
 import time
 from collections.abc import Iterator
@@ -141,28 +143,40 @@ class CenterProvider:
                 self._clients.append(client)  # 记录以便 close() 统一关闭
         return client
 
-    def _get(self, path: str, params: dict) -> object:
-        base = center_url()
-        if not base:
-            raise ProviderRequestError("中心地址未配置 (CENTER_URL)")
-        headers = {}
+    def _headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}  # 无 token 时中心按 open 模式放行
         token = center_token()
         if token:
             headers["Authorization"] = f"Bearer {token}"
-        # 中心对「重分钟请求」有并发闸 (concurrency.go): 满载时快速回 503 + Retry-After。
-        # 只有 /v1/minute 会触发该闸 —— 仅对 minute 路径做退避重试, 其它端点 (实时快照/
-        # 日K/财务…) 的 503 是真实故障, 必须立即失败而非等待 ~23s 重试 (否则实时行情
-        # 遇瞬时 503 会卡住半分钟)。minute 重试按 Retry-After 退避, 让多用户回补叠加时
-        # 偶发 503 不至于中断整轮补数。其余状态码照常抛。
+        return headers
+
+    def _request(self, path: str, params: dict) -> httpx.Response:
+        """发一次 GET, 只对 /v1/minute 的并发闸 503 做退避重试, 返回原始响应。
+
+        中心对「重分钟请求」有并发闸 (concurrency.go): 满载时快速回 503 + Retry-After。
+        只有 /v1/minute 会触发该闸 —— 仅对它重试, 其它端点 (实时快照/日K/财务…) 的
+        503 是真实故障, 必须立即失败而非等待 ~23s (否则实时行情遇瞬时 503 会卡住半分钟)。
+        另两个调用方 (下文的 json 解析与 `iter_minute_files` 的流式下载) 共用同一套
+        鉴权与重试, 不各写一份。
+        """
+        base = center_url()
+        if not base:
+            raise ProviderRequestError("中心地址未配置 (CENTER_URL)")
+        headers = self._headers()
         retry_busy = path == "/v1/minute"
-        for attempt in range(_BUSY_MAX_RETRY if retry_busy else 1):
+        tries = _BUSY_MAX_RETRY if retry_busy else 1
+        for attempt in range(tries):
             try:
                 resp = self._http().get(base + path, params=params, headers=headers)
             except httpx.HTTPError as e:
                 raise ProviderRequestError(f"中心请求失败 {path}: {e}") from e
-            if resp.status_code != 503 or attempt == (_BUSY_MAX_RETRY if retry_busy else 1) - 1:
-                break
+            if resp.status_code != 503 or attempt == tries - 1:
+                return resp
             time.sleep(_busy_retry_delay(resp, attempt))
+        return resp  # pragma: no cover - 循环必然 return
+
+    def _get(self, path: str, params: dict) -> object:
+        resp = self._request(path, params)
         if resp.status_code == 401:
             raise ProviderRequestError("中心拒绝了令牌, 检查 CENTER_TOKEN")
         if resp.status_code != 200:
@@ -305,6 +319,84 @@ class CenterProvider:
         return df.select(keep)
 
     # ---- minute / full_minute ----
+    def iter_minute_files(
+        self,
+        dates: list[str],
+        symbols: list[str],
+        asset_type: str = "stock",
+        on_day_done=None,
+    ) -> Iterator[tuple[str, pl.DataFrame]]:
+        """按日期拉整分区 parquet 并本地过滤。仅用于全量回补 / 补洞。
+
+        对比 `get_minute`: 后者按 symbol 查询, 中心要为过滤遍历窗口内每张全市场
+        分区 (单分区解码 ~1.2s, 后端再叠加), 补齐百来天要几分钟到几十分钟。这里是
+        一次 GET 拿整块 16MB 文件 (实测 13.4MB/s, 单日约 1.2s), 本地 read_parquet
+        过滤, 与 `/v1/minute` 同一份中心 parquet, 产出行完全一致。
+
+        失败语义: 单日失败 (404 / 校验不过 / 解析不了) **不抛**, 该日不出现在结果里;
+        调用方拿返回的日期集合与请求求差, 差集走 API 回退。唯一例外是鉴权失败 ——
+        那是配置错误, 继续循环只会把每一天都失败一遍, 直接抛。
+        """
+        if not symbols:
+            return
+        wanted = set(symbols)
+        for d in dates:
+            try:
+                df = self._fetch_minute_partition(d, asset_type)
+            except ProviderRequestError:
+                raise
+            except Exception as e:  # noqa: BLE001 - 单日失败一律回退 API, 不中断整轮
+                logger.warning("center 分钟整文件 %s 失败, 回退 API: %s", d, e)
+                continue
+            if df is None:
+                continue
+            if not df.is_empty():
+                df = df.filter(pl.col("symbol").is_in(wanted))
+            if on_day_done:
+                on_day_done(d, not df.is_empty())
+            if not df.is_empty():
+                yield d, df
+
+    def _fetch_minute_partition(
+        self, d: str, asset_type: str,
+    ) -> pl.DataFrame | None:
+        """下一天的分区到临时文件, 边下边校验 sha256, 再 read_parquet 过滤。
+
+        为什么要落临时文件: 16MB 压缩 parquet 解压后约 150MB, 多日并发读进内存会
+        撑爆客户端。下载→单文件解析→释放, 内存峰值 = 单文件。
+        """
+        params = {"dataset": "minute", "date": d, **_asset_param(asset_type)}
+        resp = self._request("/v1/files", params)
+        if resp.status_code == 401:
+            # 唯一必须上抛的：配置错误，继续循环只会把每一天都失败一遍。
+            raise ProviderRequestError("中心拒绝了令牌, 检查 CENTER_TOKEN")
+        if resp.status_code == 404:
+            return None  # 中心没有这一天; 不是错误
+        if resp.status_code != 200:
+            logger.warning("center 整文件 %s 返回 %d, 回退 API", d, resp.status_code)
+            return None
+
+        expect = resp.headers.get("X-Content-SHA256", "").lower()
+        h = hashlib.sha256()
+        with tempfile.NamedTemporaryFile(suffix=".parquet", delete=True) as tmp:
+            for chunk in resp.iter_bytes(1 << 20):
+                h.update(chunk)
+                tmp.write(chunk)
+            tmp.flush()
+            got = h.hexdigest()
+            if expect and got != expect:
+                # 坏块 (传输截断 / 中心正在改写该分区)。走回退, 不写坏数据。
+                logger.warning("center 整文件 %s sha256 不符 (%s… != %s…), 回退 API",
+                               d, got[:12], expect[:12])
+                return None
+            tmp.seek(0)
+            try:
+                df = pl.read_parquet(tmp.name)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("center 整文件 %s 解析失败, 回退 API: %s", d, e)
+                return None
+        return df
+
     def get_minute(
         self,
         symbols: list[str],

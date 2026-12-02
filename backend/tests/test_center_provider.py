@@ -294,3 +294,82 @@ def test_index_realtime_failure_returns_none_not_empty(provider):
 
 def test_index_realtime_empty_symbols_returns_empty(provider):
     assert provider.get_realtime_indices([]) == []
+
+
+# ── 5. 整分区文件 (P2: iter_minute_files) ────────────────────────
+def _parquet_bytes(rows: list[dict]) -> bytes:
+    """造真 parquet 字节, 让 read_parquet 走真解析路径。"""
+    import io
+
+    buf = io.BytesIO()
+    pl.DataFrame(rows).write_parquet(buf)
+    return buf.getvalue()
+
+
+def _minute_rows(symbols: list[str]) -> list[dict]:
+    from datetime import datetime
+
+    return [
+        {"symbol": s, "datetime": datetime(2026, 8, 17, 9, 31),
+         "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0,
+         "volume": 1.0, "amount": 2.0}
+        for s in symbols
+    ]
+
+
+def test_iter_minute_files_filters_and_yields(provider):
+    """整文件下载后本地按 symbols 过滤, 一天一帧, 带日期。"""
+    import hashlib
+
+    body = _parquet_bytes(_minute_rows(["600519.SH", "000001.SZ"]))
+    sha = hashlib.sha256(body).hexdigest()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/v1/files"
+        return httpx.Response(200, content=body, headers={"X-Content-SHA256": sha})
+
+    _bind(provider, handler)
+    out = list(provider.iter_minute_files(["2026-08-17"], ["600519.SH"]))
+
+    assert len(out) == 1
+    d, df = out[0]
+    assert d == "2026-08-17"
+    assert df.height == 1
+    assert df["symbol"].to_list() == ["600519.SH"]
+    # datetime 列保持 Datetime, 不因过滤退化成字符串
+    assert str(df.schema["datetime"]).startswith("Datetime")
+
+
+def test_iter_minute_files_sha_mismatch_skips_day(provider):
+    """sha 不符 -> 不产出该日 (留给上层走 API 回退), 不抛。"""
+    import hashlib
+
+    body = _parquet_bytes(_minute_rows(["600519.SH"]))
+    bad = "0" * 64  # 与真实的内容哈希不同
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=body, headers={"X-Content-SHA256": bad})
+
+    _bind(provider, handler)
+    out = list(provider.iter_minute_files(["2026-08-17"], ["600519.SH"]))
+    assert out == []
+    assert hashlib.sha256(body).hexdigest() != bad
+
+
+def test_iter_minute_files_404_returns_nothing(provider):
+    """中心没有该日分区是常态 (非交易日/未落盘), 直接跳过不报错。"""
+    _bind(provider, lambda request: httpx.Response(404))
+    assert list(provider.iter_minute_files(["2026-08-17"], ["600519.SH"])) == []
+
+
+def test_iter_minute_files_auth_error_raises(provider):
+    """鉴权失败是配置错误: 继续循环只会把每一天都失败一遍, 必须直接抛。"""
+    _bind(provider, lambda request: httpx.Response(401, text="no"))
+    with pytest.raises(ProviderRequestError, match="令牌"):
+        list(provider.iter_minute_files(["2026-08-17", "2026-08-18"], ["600519.SH"]))
+
+
+def test_iter_minute_files_empty_symbols_no_request(provider):
+    seen = _bind(provider, lambda request: httpx.Response(500))
+    assert list(provider.iter_minute_files(["2026-08-17"], [])) == []
+    assert seen == []  # 一个请求都不该发
