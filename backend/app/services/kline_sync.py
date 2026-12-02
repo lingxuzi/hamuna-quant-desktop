@@ -14,7 +14,7 @@ import shutil
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -30,6 +30,7 @@ from app.indicators.pipeline import filter_halt_days
 from app.market_time import CN_TZ, cn_now, cn_today
 from app.services import minute_adjust, preferences
 from app.services.shared_work import SharedWork, WorkBusyError
+from app.services.workload import workload
 from app.symbols import exchange_of_code
 
 logger = logging.getLogger(__name__)
@@ -487,8 +488,14 @@ def sync_and_persist_daily_batch(
         )
         bulk_days = _daily_file_windows(start_time, end_time, prefer_bulk_daily)
         if bulk_days is not None:
+            workload.record("bulk.files.daily", "request")
+            _t0 = time.monotonic()
             # 鉴权错误直接上抛 (调用方终止本轮); 其它失败返回 0 才回退逐页 API。
             n = _sync_daily_from_bulk_files(symbols, bulk_days, repo, on_chunk_done)
+            workload.record(
+                "bulk.files.daily", "completed" if n else "fallback",
+                elapsed_s=time.monotonic() - _t0,
+            )
             if n:
                 return _finalize(n)
             logger.warning("日K整文件路径全失败, 回落 /v1/daily 逐页同步")
@@ -1516,8 +1523,14 @@ def sync_minute_batch(
             start_time, end_time, asset_type, prefer_bulk_files,
         )
         if bulk_windows is not None:
+            workload.record("bulk.files.minute", "request")
+            _t0 = time.monotonic()
             n = _sync_minute_from_bulk_files(
                 symbols, bulk_windows, asset_type, on_segment, on_chunk_done,
+            )
+            workload.record(
+                "bulk.files.minute", "completed" if n else "fallback",
+                elapsed_s=time.monotonic() - _t0,
             )
             if n:
                 return pl.DataFrame()  # 已流式落盘, 不走下方的整表返回路径

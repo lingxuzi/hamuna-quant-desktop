@@ -125,8 +125,8 @@ def iter_minute_files(
 | **P1 中心端点** | `/v1/files` + `/v1/files/index` + sha 缓存 | 本机 curl 拉分区 sha 一致 | ✅ 2026-12-02 |
 | **P2 客户端读取** | `iter_minute_files`，临时文件 + 流式 sha | 单测 + 真机：与 `/v1/minute` 产出逐行一致 | ✅ 2026-12-02 |
 | **P3 路由接入** | 全量回补走整文件，失败回退 API | 见下方实测 | ✅ 2026-12-02 |
-| **P4 扩表** | 日K / 除权 / 财务同法 | 各表回补走本路径 | 待做 |
-| **P5 观测** | 回退率、失败日期、单日耗时指标 | 日志 / 控制台可见 | 待做 |
+| **P4 扩表** | 日K / 除权 / 财务同法 | 各表回补走本路径 | ✅ 2026-12-02 |
+| **P5 观测** | 回退率、失败日期、单日耗时指标 | 日志 / 控制台可见 | ✅ 2026-12-02 |
 
 ### P3 实测与路由闸（重要）
 
@@ -164,6 +164,23 @@ force_full_days || extend_backward
 | 客户端内存峰值 | 串行下载 + 逐日释放；并发上限 2–3 |
 | 列名漂移（中心改了 parquet schema） | `read_parquet` 后断言必需列，失败即回退，不静默 |
 | 上游文件被重算（mtime 变） | sha 随之变；客户端校验失败即重下，不会写坏分区 |
+| 中心掉线 / 家宽换 IP | 单日下载 120s 无进展即判该日失败，回落 API，不挂住整轮 |
+
+---
+
+## 5.1 观测（P5）
+
+四组计数器进 `app/services/workload.py`，随 `/api/data/workload` 的 `groups` 一起暴露：
+
+| 组 | 事件 | 含义 |
+| --- | --- | --- |
+| `bulk.files.minute` | `request` / `completed` / `fallback` | 整文件分钟尝试次数、成功次数、一天都没成而回落 API 的次数 |
+| `bulk.files.daily` | 同上 | 日K 同口径 |
+| `bulk.files.adj` | 同上 | 除权单文件 |
+| `bulk.files.financial` | 同上 | 财务单文件 |
+
+回退率 = `fallback / request`。每条都带 `total_ms` / `max_ms`（单次整段耗时），
+单日耗时由日志里的逐日 warning 定位（`center 整文件 %s 失败, 回退 API: %s`）。
 
 ---
 

@@ -302,7 +302,11 @@ class CenterProvider:
             params["end"] = end_time.date().isoformat()
         # 先试整文件 (一张表 212KB), 失败再逐页 JSON。整文件是全量超集,
         # 本地按 symbols + start/end 过滤, 语义与 /v1/adj_factor 一致。
+        from app.services.workload import workload
+
+        workload.record("bulk.files.adj", "request")
         df = self._adj_from_file(symbols, start_time, end_time, asset_type)
+        workload.record("bulk.files.adj", "completed" if df is not None else "fallback")
         if df is None:
             rows = self._rows("/v1/adj_factor", params)
             df = pl.DataFrame(rows) if rows else pl.DataFrame(schema=_ADJ_SCHEMA)
@@ -629,7 +633,13 @@ class CenterProvider:
         if not symbols:
             return pl.DataFrame()
         # 先试整文件 (每表几 MB), 失败再逐页 JSON。
+        from app.services.workload import workload
+
+        workload.record("bulk.files.financial", "request")
         df = self._fetch_single_file("financial", table=table)
+        workload.record(
+            "bulk.files.financial", "completed" if df is not None else "fallback",
+        )
         if df is not None:
             if df.is_empty() or "symbol" not in df.columns:
                 return pl.DataFrame()

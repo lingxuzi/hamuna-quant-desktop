@@ -299,3 +299,43 @@ def test_iter_with_timeout_propagates_inner_error(monkeypatch):
 
     with pytest.raises(RuntimeError, match="boom"):
         list(ks._iter_with_timeout(gen(), "x"))
+
+
+# ── 6. P5 观测: 整文件成败必须进 workload 计数 ────────────────────
+
+
+# ── 6. P5 观测: 整文件成败必须进 workload 计数 ────────────────────
+def test_bulk_minute_records_completed_or_fallback(no_center, monkeypatch):
+    """走整文件且成功 -> completed; 一天都没成 -> fallback 并落回 API。"""
+    from app.services.workload import workload
+
+    class _Store:
+        data_dir = None
+
+    class _Repo:
+        store = _Store()
+
+        def refresh_view(self, *_a, **_k):
+            pass
+
+        def get_instruments_asset(self, _a):
+            return pl.DataFrame({"symbol": [f"{i:06d}.SZ" for i in range(10)]})
+
+    def _run(provider, symbols):
+        _bind(monkeypatch, provider)
+        ks.sync_minute_batch(
+            symbols, start_time=datetime(2026, 8, 1), end_time=datetime(2026, 8, 31),
+            on_segment=lambda _df: None, prefer_bulk_files=True,
+        )
+
+    grp = "bulk.files.minute"
+    # 成功一次
+    _run(_FakeProvider({"2026-08-17": _minute_df()}), [f"{i:06d}.SZ" for i in range(10)])
+    got = workload.snapshot()["groups"].get(grp, {})
+    assert got.get("request", 0) >= 1
+    assert got.get("completed", 0) >= 1
+
+    # 全失败 -> fallback
+    _run(_FakeProvider(fail_all=True), [f"{i:06d}.SZ" for i in range(10)])
+    got = workload.snapshot()["groups"].get(grp, {})
+    assert got.get("fallback", 0) >= 1

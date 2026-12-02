@@ -11,8 +11,14 @@ _GROUPS = frozenset({
     "http.screener", "http.kline", "http.overview", "http.watchlist", "http.backtest",
     "strategy.batch", "strategy.unit", "strategy.single", "screener.custom", "minute.pull", "minute.single", "minute.sync",
     "daily.prepare", "backtest.task", "market.calendar",
+    # 整分区文件分发（P5 观测）: 按数据集分开, 便于算各自的回退率与单日耗时。
+    "bulk.files.minute", "bulk.files.daily", "bulk.files.adj", "bulk.files.financial",
 })
-_EVENTS = frozenset({"request", "executed", "completed", "shared", "cache_hit", "rejected", "failed"})
+_EVENTS = frozenset({
+    "request", "executed", "completed", "shared", "cache_hit", "rejected", "failed",
+    # 整文件路径: request=尝试走整文件, completed=成功, failed=失败, fallback=回落 API
+    "fallback",
+})
 
 
 class WorkloadStats:
