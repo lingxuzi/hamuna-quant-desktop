@@ -1,0 +1,21 @@
+# 公网 VPS 上的节点控制器。与中心 (家宽) 完全解耦：VPS 掉线只影响「新客户端找邻居」，
+# 已建立的 EasyTier p2p 直连与中心 /v1/files 都不受影响。
+name: hquant-tracker
+
+services:
+  tracker:
+    build:
+      context: .
+    image: hquant-tracker:latest
+    container_name: hquant-tracker
+    ports:
+      - "${TRACKER_PORT:-42100}:42100"
+    environment:
+      - TRACKER_TOKEN=${TRACKER_TOKEN:-}
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:42100/healthz"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

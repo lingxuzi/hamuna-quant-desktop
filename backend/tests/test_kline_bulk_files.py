@@ -268,3 +268,34 @@ def test_sync_daily_from_bulk_files_auth_error_propagates(no_center, monkeypatch
         ks._sync_daily_from_bulk_files(
             ["600519.SH"], [datetime(2026, 8, 17)], _Repo(), None,
         )
+
+
+# ── 5. 单日超时 (中心掉线时不无限挂住) ──────────────────────────
+def test_iter_with_timeout_yields_and_ends():
+    def gen():
+        yield 1
+        yield 2
+
+    assert list(ks._iter_with_timeout(gen(), "x")) == [1, 2]
+
+
+def test_iter_with_timeout_raises_on_stall(monkeypatch):
+    import time
+
+    monkeypatch.setattr(ks, "_BULK_FILES_DAY_TIMEOUT_S", 0.05)
+
+    def gen():
+        time.sleep(0.5)
+        yield 1
+
+    with pytest.raises(Exception, match="无进展"):
+        list(ks._iter_with_timeout(gen(), "分钟整文件"))
+
+
+def test_iter_with_timeout_propagates_inner_error(monkeypatch):
+    def gen():
+        raise RuntimeError("boom")
+        yield  # pragma: no cover
+
+    with pytest.raises(RuntimeError, match="boom"):
+        list(ks._iter_with_timeout(gen(), "x"))

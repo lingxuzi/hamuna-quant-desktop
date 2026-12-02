@@ -57,6 +57,9 @@ _BULK_FILES_MIN_DAYS = 20
 # 归一到同一窗口长度, 打平点约 8% 覆盖率, 取 10% 留一倍边际。
 _BULK_FILES_MIN_COVERAGE = 0.1
 
+# 整文件路径单日下载超时 (秒); 超时即判该日无进展, 由上层回落。
+_BULK_FILES_DAY_TIMEOUT_S = 120
+
 # 分钟历史回补的内层并发: 同一段窗口内, 多个 symbol chunk 并行拉取(标的互不相交,
 # 结果并集与原串行一致)。实测 6 路达 2.25x 加速(瓶颈是公网串行往返延迟, 非带宽)。
 #
@@ -1280,6 +1283,44 @@ def _symbol_coverage(repo: KlineRepository, symbols: list[str], asset_type: Asse
     return len(set(symbols)) / total
 
 
+def _iter_with_timeout(it, label: str) -> Iterator:
+    """给逐日下载加单日超时。
+
+    中心掉线时 TCP 连接不会立刻报错, `resp.iter_bytes()` 会卡到 httpx 的默认
+    超时 (远长于一次同步的容忍), 整轮看起来像「卡住」。这里用线程 + 队列超时
+    把「无进展」变成一个可见异常。超时那一天的后台线程会自己跑完, 不累积。
+    """
+    import queue
+    import threading
+
+    q: queue.Queue = queue.Queue(maxsize=1)
+
+    def _pump():
+        try:
+            for item in it:
+                q.put(("ok", item))
+        except BaseException as e:  # noqa: BLE001 - 原样转交消费方
+            q.put(("err", e))
+        finally:
+            q.put(("done", None))
+
+    threading.Thread(target=_pump, daemon=True).start()
+    while True:
+        try:
+            kind, payload = q.get(timeout=_BULK_FILES_DAY_TIMEOUT_S)
+        except queue.Empty:
+            raise ProviderRequestError(
+                f"{label} 单日超过 {_BULK_FILES_DAY_TIMEOUT_S}s 无进展"
+            ) from None
+        if kind == "ok":
+            yield payload
+        elif kind == "err":
+            raise payload
+        elif kind == "done":
+            return
+        # 其它情况不存在; 不写裸 return —— 它会在收到 done 之前就结束迭代。
+
+
 def _bulk_file_windows(
     start: datetime | None, end: datetime | None,
     asset_type: AssetType, prefer: bool,
@@ -1349,7 +1390,9 @@ def _sync_daily_from_bulk_files(
     dates = [dt.date().isoformat() for dt in days]
 
     def _chunks():
-        for _d, df in provider.iter_daily_files(dates, symbols):
+        for _d, df in _iter_with_timeout(
+            provider.iter_daily_files(dates, symbols), "日K整文件",
+        ):
             if on_chunk_done:
                 on_chunk_done(1, 1)  # 中心侧不知道总页数, 进度只前进
             yield df
@@ -1379,7 +1422,10 @@ def _sync_minute_from_bulk_files(
     total = len(date_strs)
     try:
         for i, (d, df) in enumerate(
-            provider.iter_minute_files(date_strs, symbols, asset_type=asset_type), 1,
+            _iter_with_timeout(
+                provider.iter_minute_files(date_strs, symbols, asset_type=asset_type),
+                "分钟整文件",
+            ), 1,
         ):
             if on_chunk_done is not None:
                 on_chunk_done(i, total, "bulk")
