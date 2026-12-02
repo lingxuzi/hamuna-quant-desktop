@@ -72,6 +72,10 @@ func (s *Server) Handler() http.Handler {
 
 	// 数据面：全局 token 或账号 key 任一通过。
 	mux.HandleFunc("GET /v1/partitions", s.guard(s.partitions))
+	// 整分区文件分发：客户端回补历史走这条，绕开逐请求固定开销。
+	mux.HandleFunc("GET /v1/files", s.guard(s.files))
+	mux.HandleFunc("HEAD /v1/files", s.guard(s.files))
+	mux.HandleFunc("GET /v1/files/index", s.guard(s.filesIndex))
 	mux.HandleFunc("GET /v1/instruments", s.guard(s.instruments))
 	mux.HandleFunc("GET /v1/daily", s.guard(s.daily))
 	mux.HandleFunc("GET /v1/adj_factor", s.guard(s.adjFactor))

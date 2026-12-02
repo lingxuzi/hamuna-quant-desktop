@@ -19,6 +19,12 @@ var gzipPool = sync.Pool{
 
 func gzipMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// parquet 已自压缩，再 gzip 只烧 CPU；且 Range / Content-Length /
+		// sha256 校验都依赖原始字节，压缩后全部失真。整分区文件必须直出。
+		if strings.HasPrefix(r.URL.Path, "/v1/files") {
+			next.ServeHTTP(w, r)
+			return
+		}
 		if !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
 			next.ServeHTTP(w, r)
 			return
