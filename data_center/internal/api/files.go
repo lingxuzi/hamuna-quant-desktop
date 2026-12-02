@@ -65,6 +65,9 @@ func sha256Of(p string) (string, error) {
 	return sum, nil
 }
 
+// tableRe 财务表名白名单格式。表名实际拼进路径，必须先过正则。
+var tableRe = regexp.MustCompile(`^[a-z][a-z0-9_]{0,31}$`)
+
 // resolvePartition 把 (dataset, date) 翻译成磁盘路径。
 // 走 Catalog.Partitions 白名单查找，绝不拼接用户输入的路径。
 func (s *Server) resolvePartition(dataset, date string) (string, error) {
@@ -83,18 +86,68 @@ func (s *Server) resolvePartition(dataset, date string) (string, error) {
 	return "", os.ErrNotExist
 }
 
+// resolveSingleFile 取单文件数据集（除权 / 维表 / 财务表）的磁盘路径。
+//
+// 这三类不是 date 分区，走整分区下载对它们是「一次拿全历史」：
+// 除权 212KB、维表几百 KB、财务每表几 MB，都是上游只有全量、没有按日切片。
+// table 只对 dataset=financial 有意义，取白名单目录下已验证存在的文件。
+func (s *Server) resolveSingleFile(dataset, table string) (string, error) {
+	if ds, ok := store.ResolveDataset(dataset, ""); ok {
+		dataset = ds
+	}
+	if dataset == store.DatasetFinancial {
+		if !tableRe.MatchString(table) {
+			return "", errors.New("table 参数非法")
+		}
+		p := filepath.Join(s.cat.DatasetDir(store.DatasetFinancial), table, "part.parquet")
+		if _, err := os.Stat(p); err != nil {
+			return "", os.ErrNotExist
+		}
+		return p, nil
+	}
+	if table != "" {
+		return "", errors.New("只有 dataset=financial 接受 table 参数")
+	}
+	// SingleFile 是写死的 switch，本身即白名单。
+	return s.cat.SingleFile(dataset)
+}
+
+// singleFileDatasets 是可走 `/v1/files?dataset=X`（不带 date）的数据集。
+var singleFileDatasets = map[string]bool{
+	store.DatasetAdjFactor:    true,
+	store.DatasetAdjFactorETF: true,
+	store.DatasetInstruments:  true,
+	store.DatasetFinancial:    true,
+}
+
 // files 按数据集 + 日期下发整分区 parquet。
+//
+// 两种形态：
+//
+//	?dataset=minute&date=2026-08-17   date 分区（分钟 / 日K）
+//	?dataset=adj_factor              单文件数据集，忽略 date（除权 / 维表 / 财务 table=）
 func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 	ds := r.URL.Query().Get("dataset")
 	date := r.URL.Query().Get("date")
-	if ds == "" || date == "" {
-		writeErr(w, http.StatusBadRequest, "缺少 dataset / date 参数")
+	if ds == "" {
+		writeErr(w, http.StatusBadRequest, "缺少 dataset 参数")
 		return
 	}
 	if internal, ok := store.ResolveDataset(ds, r.URL.Query().Get("asset")); ok {
 		ds = internal
 	}
-	p, err := s.resolvePartition(ds, date)
+
+	var p string
+	var err error
+	if singleFileDatasets[ds] && date == "" {
+		p, err = s.resolveSingleFile(ds, r.URL.Query().Get("table"))
+	} else {
+		if date == "" {
+			writeErr(w, http.StatusBadRequest, "缺少 date 参数")
+			return
+		}
+		p, err = s.resolvePartition(ds, date)
+	}
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			writeErr(w, http.StatusNotFound, "分区不存在")
@@ -132,6 +185,9 @@ func (s *Server) files(w http.ResponseWriter, r *http.Request) {
 // filesIndex 返回日期清单 + 已知 sha256。客户端用它决定「还缺哪些天」。
 // sha256 只回已缓存过的（含本次请求触发过的），未算过的留空 —— 客户端下完
 // 用响应头校验即可，不依赖这里。
+//
+// 单文件数据集（除权 / 维表 / 财务）没有日期维度，回 `single: true` 让客户端
+// 知道「直接拉一次就是全量」，别去等 dates。
 func (s *Server) filesIndex(w http.ResponseWriter, r *http.Request) {
 	ds := r.URL.Query().Get("dataset")
 	if ds == "" {
@@ -140,6 +196,19 @@ func (s *Server) filesIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	if internal, ok := store.ResolveDataset(ds, r.URL.Query().Get("asset")); ok {
 		ds = internal
+	}
+	if singleFileDatasets[ds] {
+		p, err := s.resolveSingleFile(ds, r.URL.Query().Get("table"))
+		if err != nil {
+			writeErr(w, http.StatusNotFound, "数据集不存在")
+			return
+		}
+		resp := map[string]any{"dataset": ds, "single": true, "dates": []string{}}
+		if sum, err := sha256Of(p); err == nil {
+			resp["sha256"] = sum
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
 	}
 	parts, err := s.cat.Partitions(ds)
 	if err != nil {

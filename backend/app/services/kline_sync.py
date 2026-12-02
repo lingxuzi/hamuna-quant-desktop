@@ -476,6 +476,19 @@ def sync_and_persist_daily_batch(
     start_time = start_date or (end_time - timedelta(days=days))
     iter_daily = getattr(provider, "iter_daily", None)
     if callable(iter_daily):
+        # 长窗口 + 高覆盖率时走整分区文件: 少发上千次 /v1/daily 分页请求。
+        # 判据与分钟一致 (force 旗标语义由调用方的窗口决定, 这里只看窗口宽度与覆盖率)。
+        prefer_bulk_daily = (
+            end_time - start_time >= timedelta(days=_BULK_FILES_MIN_DAYS)
+            and _symbol_coverage(repo, symbols, "stock") >= _BULK_FILES_MIN_COVERAGE
+        )
+        bulk_days = _daily_file_windows(start_time, end_time, prefer_bulk_daily)
+        if bulk_days is not None:
+            # 鉴权错误直接上抛 (调用方终止本轮); 其它失败返回 0 才回退逐页 API。
+            n = _sync_daily_from_bulk_files(symbols, bulk_days, repo, on_chunk_done)
+            if n:
+                return _finalize(n)
+            logger.warning("日K整文件路径全失败, 回落 /v1/daily 逐页同步")
 
         def _tracking_chunks(chunks):
             for df in chunks:
@@ -1294,6 +1307,56 @@ def _bulk_file_windows(
             days.append(datetime(cur.year, cur.month, cur.day))
         cur += timedelta(days=1)
     return days or None
+
+
+def _daily_file_windows(
+    start: datetime | None, end: datetime | None, prefer: bool,
+) -> list[datetime] | None:
+    """日K 整文件路径适用的日期列表; 不适用返回 None。
+
+    与分钟同理: 只对声明了 iter_daily_files 的生效源开, 没有就照常走 /v1/daily。
+    """
+    if not prefer or start is None or end is None or end <= start:
+        return None
+    provider, _ = _dataset_provider("daily")
+    if provider is None or not callable(getattr(provider, "iter_daily_files", None)):
+        return None
+    days: list[datetime] = []
+    cur, last = start.date(), end.date()
+    while cur <= last:
+        if cur.weekday() < 5:
+            days.append(datetime(cur.year, cur.month, cur.day))
+        cur += timedelta(days=1)
+    return days or None
+
+
+def _sync_daily_from_bulk_files(
+    symbols: list[str],
+    days: list[datetime],
+    repo: KlineRepository,
+    on_chunk_done: Callable[[int, int], None] | None,
+) -> int:
+    """逐日拉整分区日K -> 过滤 -> 走与流式路径相同的 staging 持久化。
+
+    与分钟整文件路径两点不同:
+      - 日K 有内存友好的 `_persist_daily_chunks` (按行数上限合文件再落盘),
+        复用它而不是逐日直写, 免得同一天产生多个碎片;
+      - 鉴权失败保留已落盘部分, 由上层决定是否回退 API。
+    """
+    provider, _ = _dataset_provider("daily")
+    if provider is None or not callable(getattr(provider, "iter_daily_files", None)):
+        return 0
+    dates = [dt.date().isoformat() for dt in days]
+
+    def _chunks():
+        for _d, df in provider.iter_daily_files(dates, symbols):
+            if on_chunk_done:
+                on_chunk_done(1, 1)  # 中心侧不知道总页数, 进度只前进
+            yield df
+
+    # 鉴权失败上抛, 由调用方终止本轮 —— 令牌无效时再逐页打 /v1/daily 只会
+    # 全 401, 白跑几千个请求。已收完的分区在 _persist_daily_chunks 里已提交。
+    return _persist_daily_chunks(_chunks(), repo)
 
 
 def _sync_minute_from_bulk_files(

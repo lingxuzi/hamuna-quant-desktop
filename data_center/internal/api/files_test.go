@@ -89,3 +89,63 @@ func TestFilesIndexListsDates(t *testing.T) {
 		t.Fatalf("未计算 sha 不应出现: %s", body)
 	}
 }
+
+// 单文件数据集（除权 / 财务表）走同一端点，不带 date。
+func TestFilesServesSingleFileDatasets(t *testing.T) {
+	root := t.TempDir()
+	// 除权：data/adj_factor/all.parquet
+	if err := os.MkdirAll(filepath.Join(root, "adj_factor"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "adj_factor", "all.parquet"), []byte("ADJ"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 财务：data/financials/income/part.parquet
+	if err := os.MkdirAll(filepath.Join(root, "financials", "income"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "financials", "income", "part.parquet"), []byte("INC"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{root: root, cat: store.NewCatalog(root)}
+
+	w := &recorder{}
+	s.files(w, httptest.NewRequest("GET", "/v1/files?dataset=adj_factor", nil))
+	if w.status != 200 || string(w.buf) != "ADJ" {
+		t.Fatalf("除权应 200+ADJ, 实际 %d %q", w.status, w.buf)
+	}
+
+	w = &recorder{}
+	s.files(w, httptest.NewRequest("GET", "/v1/files?dataset=financial&table=income", nil))
+	if w.status != 200 || string(w.buf) != "INC" {
+		t.Fatalf("财务应 200+INC, 实际 %d %q", w.status, w.buf)
+	}
+
+	// 表名注入 → 400，且绝不落到磁盘
+	w = &recorder{}
+	s.files(w, httptest.NewRequest("GET", "/v1/files?dataset=financial&table=../../etc/passwd", nil))
+	if w.status != 400 {
+		t.Fatalf("非法 table 应 400, 实际 %d", w.status)
+	}
+
+	// table 只对 financial 有意义
+	w = &recorder{}
+	s.files(w, httptest.NewRequest("GET", "/v1/files?dataset=adj_factor&table=x", nil))
+	if w.status != 400 {
+		t.Fatalf("非财务带 table 应 400, 实际 %d", w.status)
+	}
+
+	// 不存在的财务表 → 404
+	w = &recorder{}
+	s.files(w, httptest.NewRequest("GET", "/v1/files?dataset=financial&table=balance_sheet", nil))
+	if w.status != 404 {
+		t.Fatalf("缺表应 404, 实际 %d", w.status)
+	}
+
+	// index 标明 single，客户端据此不做日期差集
+	w = &recorder{}
+	s.filesIndex(w, httptest.NewRequest("GET", "/v1/files/index?dataset=adj_factor", nil))
+	if w.status != 200 || !strings.Contains(string(w.buf), `"single":true`) {
+		t.Fatalf("单文件 index 应标 single: %d %s", w.status, w.buf)
+	}
+}

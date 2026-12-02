@@ -300,12 +300,16 @@ class CenterProvider:
             params["start"] = start_time.date().isoformat()
         if end_time is not None:
             params["end"] = end_time.date().isoformat()
-        rows = self._rows("/v1/adj_factor", params)
+        # 先试整文件 (一张表 212KB), 失败再逐页 JSON。整文件是全量超集,
+        # 本地按 symbols + start/end 过滤, 语义与 /v1/adj_factor 一致。
+        df = self._adj_from_file(symbols, start_time, end_time, asset_type)
+        if df is None:
+            rows = self._rows("/v1/adj_factor", params)
+            df = pl.DataFrame(rows) if rows else pl.DataFrame(schema=_ADJ_SCHEMA)
         if on_chunk_done:
             on_chunk_done(1, 1)
-        if not rows:
+        if df.is_empty() or "trade_date" not in df.columns:
             return pl.DataFrame(schema=_ADJ_SCHEMA)
-        df = pl.DataFrame(rows)
         # 中心返回 JSON 数值/字符串, 这里显式定类型 —— 全 null 列会被推成 Null dtype,
         # 直接写分区可能和已有 schema 冲突。
         for col in _ADJ_SCHEMA:
@@ -317,6 +321,25 @@ class CenterProvider:
             df = df.with_columns(pl.col(col).cast(target, strict=False))
         keep = [c for c in _ADJ_SCHEMA if c in df.columns]
         return df.select(keep)
+
+    def _adj_from_file(
+        self, symbols: list[str], start_time, end_time, asset_type: str,
+    ) -> pl.DataFrame | None:
+        """整文件取除权因子并按 symbols / 时间窗过滤; 任何失败返回 None。"""
+        ds = "adj_factor" if asset_type != "etf" else "adj_factor_etf"
+        df = self._fetch_single_file(ds)
+        if df is None:
+            return None
+        if df.is_empty() or "trade_date" not in df.columns:
+            return pl.DataFrame(schema=_ADJ_SCHEMA)
+        df = df.filter(pl.col("symbol").is_in(set(symbols)))
+        if df.schema["trade_date"] != pl.Date:
+            df = df.with_columns(pl.col("trade_date").cast(pl.Date, strict=False))
+        if start_time is not None:
+            df = df.filter(pl.col("trade_date") >= start_time.date())
+        if end_time is not None:
+            df = df.filter(pl.col("trade_date") <= end_time.date())
+        return df
 
     # ---- minute / full_minute ----
     def iter_minute_files(
@@ -357,15 +380,96 @@ class CenterProvider:
             if not df.is_empty():
                 yield d, df
 
+    def iter_daily_files(
+        self,
+        days: list[str],
+        symbols: list[str],
+        asset_type: str = "stock",
+        on_day_done=None,
+    ) -> Iterator[tuple[str, pl.DataFrame]]:
+        """按日期拉整分区日K parquet 并本地过滤。仅用于长历史回补。
+
+        中心日K 分区就是存储口径 (symbol/date/open/.../volume Int64), 不做二次
+        归一化 —— 与 `iter_minute_files` 同一套失败语义: 单日失败不抛, 该日不出现
+        在结果里, 由上层拿差集回退 `/v1/daily`。
+        """
+        if not symbols:
+            return
+        wanted = set(symbols)
+        for d in days:
+            try:
+                df = self._fetch_partition("daily", d, asset_type)
+            except ProviderRequestError:
+                raise
+            except Exception as e:  # noqa: BLE001 - 单日失败一律回退 API
+                logger.warning("center 日K整文件 %s 失败, 回退 API: %s", d, e)
+                continue
+            if df is None:
+                continue
+            if not df.is_empty():
+                missing = {"symbol", "date", "open", "high", "low", "close"} - set(df.columns)
+                if missing:
+                    # 中心改了 parquet schema: 回退 API, 不静默产出缺列的帧
+                    logger.warning("center 日K整文件 %s 缺列 %s, 回退 API", d, sorted(missing))
+                    continue
+                df = df.filter(pl.col("symbol").is_in(wanted))
+                if "volume" in df.columns:
+                    df = df.with_columns(pl.col("volume").cast(pl.Int64, strict=False))
+            if on_day_done:
+                on_day_done(d, not df.is_empty())
+            if not df.is_empty():
+                yield d, df
+
     def _fetch_minute_partition(
         self, d: str, asset_type: str,
     ) -> pl.DataFrame | None:
-        """下一天的分区到临时文件, 边下边校验 sha256, 再 read_parquet 过滤。
+        return self._fetch_partition("minute", d, asset_type)
+
+    def _fetch_single_file(
+        self, dataset: str, table: str | None = None,
+    ) -> pl.DataFrame | None:
+        """拉单文件数据集 (除权 / 财务表) 的全量 parquet。
+
+        这些表上游只有全量、没有按日切片: 除权 212KB、财务每表几 MB。走整文件
+        一次拿完再本地过滤, 比 `/v1/*` 逐页 JSON 便宜一个量级。
+        失败一律返回 None 由调用方回落 API, 只有鉴权失败上抛。
+        """
+        params = {"dataset": dataset}
+        if table:
+            params["table"] = table
+        resp = self._request("/v1/files", params)
+        if resp.status_code == 401:
+            raise ProviderRequestError("中心拒绝了令牌, 检查 CENTER_TOKEN")
+        if resp.status_code != 200:
+            logger.warning("center 整文件 %s%s 返回 %d, 回退 API",
+                           dataset, f"/{table}" if table else "", resp.status_code)
+            return None
+        expect = resp.headers.get("X-Content-SHA256", "").lower()
+        h = hashlib.sha256()
+        with tempfile.NamedTemporaryFile(suffix=".parquet", delete=True) as tmp:
+            for chunk in resp.iter_bytes(1 << 20):
+                h.update(chunk)
+                tmp.write(chunk)
+            tmp.flush()
+            if expect and h.hexdigest() != expect:
+                logger.warning("center 整文件 %s sha256 不符, 回退 API", dataset)
+                return None
+            tmp.seek(0)
+            try:
+                return pl.read_parquet(tmp.name)
+            except Exception as e:  # noqa: BLE001
+                logger.warning("center 整文件 %s 解析失败, 回退 API: %s", dataset, e)
+                return None
+
+    def _fetch_partition(
+        self, dataset: str, d: str, asset_type: str,
+    ) -> pl.DataFrame | None:
+        """下一整块分区到临时文件, 边下边校验 sha256, 再 read_parquet。
 
         为什么要落临时文件: 16MB 压缩 parquet 解压后约 150MB, 多日并发读进内存会
         撑爆客户端。下载→单文件解析→释放, 内存峰值 = 单文件。
         """
-        params = {"dataset": "minute", "date": d, **_asset_param(asset_type)}
+        params = {"dataset": dataset, "date": d, **_asset_param(asset_type)}
         resp = self._request("/v1/files", params)
         if resp.status_code == 401:
             # 唯一必须上抛的：配置错误，继续循环只会把每一天都失败一遍。
@@ -373,7 +477,8 @@ class CenterProvider:
         if resp.status_code == 404:
             return None  # 中心没有这一天; 不是错误
         if resp.status_code != 200:
-            logger.warning("center 整文件 %s 返回 %d, 回退 API", d, resp.status_code)
+            logger.warning("center 整文件 %s/%s 返回 %d, 回退 API",
+                           dataset, d, resp.status_code)
             return None
 
         expect = resp.headers.get("X-Content-SHA256", "").lower()
@@ -523,6 +628,12 @@ class CenterProvider:
         """
         if not symbols:
             return pl.DataFrame()
+        # 先试整文件 (每表几 MB), 失败再逐页 JSON。
+        df = self._fetch_single_file("financial", table=table)
+        if df is not None:
+            if df.is_empty() or "symbol" not in df.columns:
+                return pl.DataFrame()
+            return df.filter(pl.col("symbol").is_in(set(symbols)))
         rows = self._rows("/v1/financial", {"table": table, "symbols": ",".join(symbols)})
         if not rows:
             return pl.DataFrame()

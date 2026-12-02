@@ -373,3 +373,82 @@ def test_iter_minute_files_empty_symbols_no_request(provider):
     seen = _bind(provider, lambda request: httpx.Response(500))
     assert list(provider.iter_minute_files(["2026-08-17"], [])) == []
     assert seen == []  # 一个请求都不该发
+
+
+# ── 日K / 除权 / 财务 整文件路径 ──────────────────────────────────
+def _daily_rows(symbols, day="2026-08-17"):
+    import datetime as _dt
+    return pl.DataFrame({
+        "symbol": list(symbols), "date": [_dt.date(2026, 8, 17)] * len(symbols),
+        "open": [1.0] * len(symbols), "high": [1.0] * len(symbols),
+        "low": [1.0] * len(symbols), "close": [1.0] * len(symbols),
+        "volume": [100] * len(symbols), "amount": [1.0] * len(symbols),
+    })
+
+
+def test_iter_daily_files_filters_and_keeps_int_volume(provider, monkeypatch):
+    p = provider
+    df = _daily_rows(["600519.SH", "000001.SZ"]).with_columns(pl.col("volume").cast(pl.Float64))
+    monkeypatch.setattr(p, "_fetch_partition", lambda _ds, _d, _a: df)
+    got = list(p.iter_daily_files(["2026-08-17"], ["600519.SH"]))
+    assert len(got) == 1
+    assert got[0][1]["symbol"].to_list() == ["600519.SH"]
+    # 落盘契约: volume 整数手, 别让 float 漏进分区
+    assert got[0][1].schema["volume"] == pl.Int64
+
+
+def test_iter_daily_files_missing_column_falls_back(provider, monkeypatch):
+    """中心 schema 漂移 (缺 open) → 该日回退 API, 不产出缺列帧。"""
+    p = provider
+    df = _daily_rows(["600519.SH"]).drop("open")
+    monkeypatch.setattr(p, "_fetch_partition", lambda _ds, _d, _a: df)
+    assert list(p.iter_daily_files(["2026-08-17"], ["600519.SH"])) == []
+
+
+def test_get_adj_factors_prefers_single_file(provider, monkeypatch):
+    import datetime as _dt
+    p = provider
+    df = pl.DataFrame({
+        "symbol": ["600519.SH", "000001.SZ"],
+        "trade_date": [_dt.date(2026, 8, 17)] * 2,
+        "ex_factor": [1.0, 2.0],
+    })
+    monkeypatch.setattr(p, "_fetch_single_file", lambda _ds, table=None: df)
+    monkeypatch.setattr(p, "_rows", lambda *_a, **_k: pytest.fail("不该回退 API"))
+    out = p.get_adj_factors(["600519.SH"], None, None)
+    assert out.height == 1
+    assert set(out.columns) <= set(center_mod._ADJ_SCHEMA)
+    assert out["trade_date"].dtype == pl.Date
+
+
+def test_get_adj_factors_falls_back_to_api(provider, monkeypatch):
+    p = provider
+    monkeypatch.setattr(p, "_fetch_single_file", lambda _ds, table=None: None)
+    monkeypatch.setattr(p, "_rows", lambda *_a, **_k: [])
+    out = p.get_adj_factors(["600519.SH"], None, None)
+    assert out.is_empty()
+    assert list(out.columns) == list(center_mod._ADJ_SCHEMA)
+
+
+def test_get_financials_prefers_single_file(provider, monkeypatch):
+    p = provider
+    df = pl.DataFrame({"symbol": ["600519.SH", "000001.SZ"], "revenue": [1.0, 2.0]})
+    monkeypatch.setattr(p, "_fetch_single_file", lambda _ds, table=None: df)
+    monkeypatch.setattr(p, "_rows", lambda *_a, **_k: pytest.fail("不该回退 API"))
+    out = p.get_financials("income", ["000001.SZ"])
+    assert out["symbol"].to_list() == ["000001.SZ"]
+
+
+def test_fetch_single_file_sha_mismatch_returns_none(provider, monkeypatch):
+    p = provider
+    body = _parquet_bytes(_daily_rows(["600519.SH"]))
+    _bind(p, lambda _r: httpx.Response(200, content=body,
+                                       headers={"X-Content-SHA256": "deadbeef"}))
+    assert p._fetch_single_file("adj_factor") is None
+
+
+def test_fetch_single_file_401_raises(provider, monkeypatch):
+    p = provider
+    _bind(p, lambda _r: httpx.Response(401, text="no"))
+    with pytest.raises(Exception, match="令牌"):
+        p._fetch_single_file("adj_factor")

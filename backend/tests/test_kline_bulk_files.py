@@ -172,3 +172,99 @@ def test_symbol_coverage_missing_universe_is_zero():
             raise RuntimeError("disk gone")
 
     assert ks._symbol_coverage(_Boom(), ["600519.SH"], "stock") == 0.0
+
+
+# ── 4. 日K 整文件路径 (P4) ───────────────────────────────────────
+class _FakeDailyProvider:
+    def __init__(self, frames=None):
+        self.frames = frames or {}
+        self.calls: list[tuple] = []
+
+    def iter_daily_files(self, dates, symbols, asset_type="stock", on_day_done=None):
+        self.calls.append((list(dates), list(symbols)))
+        for d, df in self.frames.items():
+            if on_day_done:
+                on_day_done(d, True)
+            yield d, df
+
+
+def _daily_frame(symbols=("600519.SH",)) -> pl.DataFrame:
+    from datetime import date
+    return pl.DataFrame({
+        "symbol": list(symbols), "date": [date(2026, 8, 17)] * len(symbols),
+        "open": [1.0] * len(symbols), "high": [1.0] * len(symbols),
+        "low": [1.0] * len(symbols), "close": [1.0] * len(symbols),
+        "volume": [100] * len(symbols), "amount": [1.0] * len(symbols),
+    })
+
+
+def test_daily_file_windows_require_capable_provider(monkeypatch):
+    start, end = datetime(2026, 1, 1), datetime(2026, 6, 1)
+    # prefer=False (增量) → 不适用
+    monkeypatch.setattr(ks, "_dataset_provider", lambda _ds: (_FakeDailyProvider(), "center"))
+    assert ks._daily_file_windows(start, end, False) is None
+    # 生效源没有 iter_daily_files → 不适用, 不假装支持
+    monkeypatch.setattr(ks, "_dataset_provider", lambda _ds: (object(), "other"))
+    assert ks._daily_file_windows(start, end, True) is None
+    # 生效源不可用 → 不适用
+    monkeypatch.setattr(ks, "_dataset_provider", lambda _ds: (None, "none"))
+    assert ks._daily_file_windows(start, end, True) is None
+
+
+def test_daily_file_windows_weekdays(monkeypatch):
+    _bind(monkeypatch, _FakeDailyProvider())
+    monkeypatch.setattr(ks, "_dataset_provider", lambda _ds: (_FakeDailyProvider(), "center"))
+    days = ks._daily_file_windows(
+        datetime(2026, 8, 14), datetime(2026, 8, 18), True,
+    )
+    assert [d.date().isoformat() for d in days] == ["2026-08-14", "2026-08-17", "2026-08-18"]
+
+
+def test_sync_daily_from_bulk_files_persists(no_center, monkeypatch, tmp_path):
+    """整文件日K 走与流式路径相同的 staging 落盘, 分区文件只有一个 part.parquet。"""
+    from app.data_providers.repository import KlineRepository  # noqa: F401
+
+    class _Store:
+        data_dir = tmp_path
+
+    class _Repo:
+        store = _Store()
+
+        def append_daily(self, df):
+            raise AssertionError("单文件直改名的分支不该走 append_daily")
+
+        def refresh_view(self, *_a, **_k):
+            pass
+
+    p = _FakeDailyProvider({"2026-08-17": _daily_frame()})
+    monkeypatch.setattr(ks, "_dataset_provider", lambda _ds: (p, "center"))
+    n = ks._sync_daily_from_bulk_files(
+        ["600519.SH"], [datetime(2026, 8, 17)], _Repo(), None,
+    )
+    assert n == 1
+    out = tmp_path / "kline_daily" / "date=2026-08-17"
+    files = sorted(x.name for x in out.glob("*.parquet"))
+    assert files == ["part.parquet"]
+    assert pl.read_parquet(out / "part.parquet").height == 1
+
+
+def test_sync_daily_from_bulk_files_auth_error_propagates(no_center, monkeypatch, tmp_path):
+    """鉴权失败必须上抛 (调用方终止本轮), 不能回落 API 白跑几千个 401。"""
+    from app.data_providers.base import ProviderRequestError
+
+    class _Boom:
+        def iter_daily_files(self, *_a, **_k):
+            raise ProviderRequestError("中心拒绝了令牌")
+            yield  # pragma: no cover
+
+    class _Store:
+        data_dir = tmp_path
+
+    class _Repo:
+        store = _Store()
+
+    monkeypatch.setattr(ks, "_dataset_provider", lambda _ds: (_Boom(), "center"))
+    with pytest.raises(ProviderRequestError):
+        ks._sync_daily_from_bulk_files(
+            ["600519.SH"], [datetime(2026, 8, 17)], _Repo(), None,
+        )
