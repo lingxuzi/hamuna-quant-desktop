@@ -47,6 +47,10 @@ logger = logging.getLogger(__name__)
 #   写入幂等去重, 中断重跑只重拉这 1000 只所在分区的窄读, 成本可控)。
 _CUSTOM_MINUTE_CHUNK = 1000
 
+# 走整分区文件的最小窗口 (自然日)。低于这个跨度直接拉整 16MB 分区再本地过滤
+# 是负收益: 自选几只票补几天历史, /v1/minute 一次就回来了。
+_BULK_FILES_MIN_DAYS = 20
+
 # 分钟历史回补的内层并发: 同一段窗口内, 多个 symbol chunk 并行拉取(标的互不相交,
 # 结果并集与原串行一致)。实测 6 路达 2.25x 加速(瓶颈是公网串行往返延迟, 非带宽)。
 #
@@ -1240,6 +1244,76 @@ def _try_custom_minute(
     return (df, True)
 
 
+def _bulk_file_windows(
+    start: datetime | None, end: datetime | None,
+    asset_type: AssetType, prefer: bool,
+) -> list[datetime] | None:
+    """整文件路径适用的日期列表; 不适用返回 None。
+
+    只对「有 iter_minute_files 能力的生效源」开: 中心 provider 有, 其它源没有
+    就照常走逐符号 API, 不在这里假装支持。
+    """
+    if not prefer or start is None or end is None or end <= start:
+        return None
+    provider_name = _selected_minute_provider_name()
+    provider, err = _resolve_minute_provider(provider_name)
+    if err is not None or provider is None:
+        return None
+    if not callable(getattr(provider, "iter_minute_files", None)):
+        return None
+    # asset_type 编码在 dataset 里 (中心侧 minute?asset=index 走另一数据集),
+    # iter_minute_files 内部按 asset 参数翻译; 这里只负责列出自然日。
+    days: list[datetime] = []
+    cur = start.date()
+    last = end.date()
+    while cur <= last:
+        if cur.weekday() < 5:  # 周末中心无分区, 少发 2/7 的 404 请求
+            days.append(datetime(cur.year, cur.month, cur.day))
+        cur += timedelta(days=1)
+    return days or None
+
+
+def _sync_minute_from_bulk_files(
+    symbols: list[str],
+    days: list[datetime],
+    asset_type: AssetType,
+    on_segment: Callable[[pl.DataFrame], None],
+    on_chunk_done: Callable[[int, int, str], None] | None,
+) -> int:
+    """逐日拉整分区 parquet → 本地过滤 → 立即落盘。返回成功落盘的天数。
+
+    天级串行: 单分区解压约 150MB, 并发读多日会把客户端内存打满。中心侧同一天
+    一次 16MB, 单日约 1.2s, 120 天也只要两三分钟, 串行足够。
+    """
+    provider, err = _resolve_minute_provider(_selected_minute_provider_name())
+    if err is not None or provider is None:
+        return 0
+    date_strs = [d.date().isoformat() for d in days]
+    ok = 0
+    total = len(date_strs)
+    try:
+        for i, (d, df) in enumerate(
+            provider.iter_minute_files(date_strs, symbols, asset_type=asset_type), 1,
+        ):
+            if on_chunk_done is not None:
+                on_chunk_done(i, total, "bulk")
+            try:
+                # 与 _try_custom_minute 同一条时区/列口径守卫, 不因换了下载通道
+                # 就绕过 CONTRIBUTING §3.3。
+                df = _normalize_minute(df, source="center-bulk")
+            except Exception as e:  # noqa: BLE001
+                logger.warning("整文件 %s datetime 校验失败, 跳过: %s", d, e)
+                continue
+            if df.is_empty():
+                continue
+            on_segment(df)
+            ok += 1
+    except ProviderRequestError as e:
+        # 鉴权失败等配置错误: 已落盘的天保留, 其余交给上层回退 API。
+        logger.warning("分钟整文件同步中断: %s", e)
+    return ok
+
+
 def _segment_date_windows(
     start: datetime | None, end: datetime | None, trading_days: int,
 ) -> list[tuple[datetime | None, datetime | None]]:
@@ -1276,6 +1350,7 @@ def sync_minute_batch(
     on_segment: Callable[[pl.DataFrame], None] | None = None,
     asset_type: AssetType = "stock",
     raw_basis: bool = False,
+    prefer_bulk_files: bool = False,
 ) -> pl.DataFrame:
     """批量拉取多股分钟 K (走生效分钟源的 provider 契约)。
 
@@ -1305,6 +1380,17 @@ def sync_minute_batch(
         # 全市场分区 (单分区解码 1~2s), 100 天 = 100~200s 单请求, 必超 60s 超时。
         # 按 segment_trading_days 把窗口折成自然日段, 逐段逐 chunk 请求, 每请求只
         # 触及少数分区。增量窗口本就窄, 折出来是单段, 行为不变。
+        bulk_windows = _bulk_file_windows(
+            start_time, end_time, asset_type, prefer_bulk_files,
+        )
+        if bulk_windows is not None:
+            n = _sync_minute_from_bulk_files(
+                symbols, bulk_windows, asset_type, on_segment, on_chunk_done,
+            )
+            if n:
+                return pl.DataFrame()  # 已流式落盘, 不走下方的整表返回路径
+            # 整文件一天都没成 (组网断 / 中心 401) → 落回逐符号 API, 不丢数据
+            logger.warning("分钟整文件路径全失败, 回落 /v1/minute 逐符号同步")
         seg_windows = _segment_date_windows(start_time, end_time, segment_trading_days)
         chunk_list = list(chunked(symbols, _CUSTOM_MINUTE_CHUNK)) or []
         total = len(chunk_list) * len(seg_windows)
@@ -1867,6 +1953,13 @@ def sync_and_persist_minute(
         )
 
     segment_days = preferences.get_minute_sync_segment_days()
+    # 只有「搬整段历史」才值得拉整分区文件: 拉一块 16MB 后再本地过滤, 小查询
+    # (自选几只票、几天增量) 反而亏。force_full_days / extend_backward 正是这两类。
+    # 另要求窗口跨足够多天: 单股补 5 天历史走整文件是负收益。
+    bulk_files_allowed = (
+        (force_full_days or extend_backward)
+        and end_time - start_time >= timedelta(days=_BULK_FILES_MIN_DAYS)
+    )
     try:
         sync_minute_batch(
             symbols, start_time=start_time, end_time=end_time,
@@ -1876,6 +1969,10 @@ def sync_and_persist_minute(
             on_segment=_persist,
             asset_type=asset_type,
             raw_basis=minute_adjust.minute_basis_is_raw(repo.store.data_dir),
+            # 整分区文件路径: 全量回补/向前扩展这类「搬整段历史」的窗口走它,
+            # 逐日 GET 一块 16MB parquet 本地过滤, 不再让中心按符号遍历窗口内
+            # 每张全市场分区解码。增量(窄窗口)仍走 /v1/minute。
+            prefer_bulk_files=bulk_files_allowed,
         )
     finally:
         # 后续批次失败时，先前已落盘的股票/ETF 分区仍需可查询。

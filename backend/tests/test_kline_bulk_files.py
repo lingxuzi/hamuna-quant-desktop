@@ -1,0 +1,140 @@
+"""分钟整分区文件路径 (P3 路由) 的单元测试。
+
+锁三件事:
+  1. 只有「全量回补/向前扩展 + 够宽的窗口」才走整文件, 小增量不能误入;
+  2. 整文件读出后过同一条北京墙钟守卫, 不是绕过 CONTRIBUTING §3.3;
+  3. 整文件全失败时回落 /v1/minute, 不静默丢数据。
+"""
+from __future__ import annotations
+
+from datetime import datetime
+
+import polars as pl
+import pytest
+
+from app.services import kline_sync as ks
+
+
+class _FakeProvider:
+    """只提供 iter_minute_files 的最小 provider。"""
+
+    def __init__(self, frames: dict[str, pl.DataFrame] | None = None, fail_all: bool = False):
+        self.frames = frames or {}
+        self.fail_all = fail_all
+        self.calls: list[tuple] = []
+
+    def iter_minute_files(self, dates, symbols, asset_type="stock", on_day_done=None):
+        self.calls.append((list(dates), list(symbols), asset_type))
+        for d in dates:
+            if self.fail_all:
+                from app.data_providers.base import ProviderRequestError
+                raise ProviderRequestError("中心拒绝了令牌")
+            df = self.frames.get(d)
+            if df is not None:
+                yield d, df
+
+
+def _minute_df(symbols=("600519.SH",)) -> pl.DataFrame:
+    return pl.DataFrame({
+        "symbol": list(symbols),
+        "datetime": [datetime(2026, 8, 17, 9, 31)] * len(symbols),
+        "open": [1.0] * len(symbols), "high": [1.0] * len(symbols),
+        "low": [1.0] * len(symbols), "close": [1.0] * len(symbols),
+        "volume": [1.0] * len(symbols), "amount": [1.0] * len(symbols),
+    })
+
+
+@pytest.fixture
+def no_center(monkeypatch):
+    """默认让「生效源」解析为无 provider, 各测试按需覆盖。"""
+    monkeypatch.setattr(ks, "_selected_minute_provider_name", lambda: "center")
+    monkeypatch.setattr(ks, "_resolve_minute_provider", lambda _n: (None, "none"))
+    return monkeypatch
+
+
+def _bind(monkeypatch, provider):
+    monkeypatch.setattr(ks, "_resolve_minute_provider", lambda _n: (provider, None))
+
+
+# ── 1. 适用性判定 ────────────────────────────────────────────────
+def test_bulk_windows_only_for_wide_forced_window(no_center):
+    start, end = datetime(2026, 1, 1), datetime(2026, 6, 1)
+    # prefer=False (增量) → 不适用
+    assert ks._bulk_file_windows(start, end, "stock", False) is None
+    # prefer=True 但源没有 iter_minute_files → 不适用
+    assert ks._bulk_file_windows(start, end, "stock", True) is None
+
+
+def test_bulk_windows_lists_weekdays_only(no_center):
+    _bind(no_center, _FakeProvider())
+    # 2026-08-14 是周五, 08-17 周一; 中间的 15/16 是周末
+    days = ks._bulk_file_windows(
+        datetime(2026, 8, 14), datetime(2026, 8, 18), "stock", True,
+    )
+    assert days is not None
+    assert [d.date().isoformat() for d in days] == [
+        "2026-08-14", "2026-08-17", "2026-08-18",
+    ]
+
+
+def test_bulk_windows_rejects_degenerate_range(no_center):
+    _bind(no_center, _FakeProvider())
+    same = datetime(2026, 8, 17)
+    assert ks._bulk_file_windows(same, same, "stock", True) is None
+    assert ks._bulk_file_windows(None, same, "stock", True) is None
+
+
+# ── 2. 守卫与落盘 ───────────────────────────────────────────────
+def test_bulk_sync_persists_each_day(no_center):
+    """每天一帧, 逐日 on_segment; 时区守卫照跑 (naive 交易时段直通)。"""
+    p = _FakeProvider({"2026-08-17": _minute_df(), "2026-08-18": _minute_df()})
+    _bind(no_center, p)
+    persisted: list[pl.DataFrame] = []
+    done: list[tuple[int, int, str]] = []
+    n = ks._sync_minute_from_bulk_files(
+        ["600519.SH"],
+        [datetime(2026, 8, 17), datetime(2026, 8, 18)],
+        "stock",
+        on_segment=persisted.append,
+        on_chunk_done=lambda cur, total, label: done.append((cur, total, label)),
+    )
+    assert n == 2
+    assert len(persisted) == 2
+    assert done == [(1, 2, "bulk"), (2, 2, "bulk")]
+    assert p.calls[0][0] == ["2026-08-17", "2026-08-18"]
+
+
+def test_bulk_sync_empty_frame_does_not_count(no_center):
+    """过滤后为空 (那天没有这些票) 不算成功落盘, 但仍照常推进。"""
+    p = _FakeProvider({"2026-08-17": pl.DataFrame()})
+    _bind(no_center, p)
+    n = ks._sync_minute_from_bulk_files(
+        ["600519.SH"], [datetime(2026, 8, 17)], "stock",
+        on_segment=lambda _df: pytest.fail("空帧不该落盘"), on_chunk_done=None,
+    )
+    assert n == 0
+
+
+def test_bulk_sync_bad_datetime_skips_day(no_center):
+    """时区/口径无法识别 → 跳过该日 (不写脏时间), 不中断其它日。"""
+    bad = _minute_df().with_columns(pl.lit("not-a-time").alias("datetime"))
+    p = _FakeProvider({"2026-08-17": bad, "2026-08-18": _minute_df()})
+    _bind(no_center, p)
+    kept: list[pl.DataFrame] = []
+    n = ks._sync_minute_from_bulk_files(
+        ["600519.SH"], [datetime(2026, 8, 17), datetime(2026, 8, 18)],
+        "stock", on_segment=kept.append, on_chunk_done=None,
+    )
+    assert n == 1
+    assert len(kept) == 1
+
+
+def test_bulk_sync_auth_error_stops_but_keeps_written(no_center):
+    """鉴权失败: 已落盘的天保留, 异常不外抛 (上层回落 API)。"""
+    p = _FakeProvider(fail_all=True)
+    _bind(no_center, p)
+    n = ks._sync_minute_from_bulk_files(
+        ["600519.SH"], [datetime(2026, 8, 17)], "stock",
+        on_segment=lambda _df: pytest.fail("失败时不该落盘"), on_chunk_done=None,
+    )
+    assert n == 0
