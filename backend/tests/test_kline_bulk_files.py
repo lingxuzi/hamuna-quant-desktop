@@ -138,3 +138,29 @@ def test_bulk_sync_auth_error_stops_but_keeps_written(no_center):
         on_segment=lambda _df: pytest.fail("失败时不该落盘"), on_chunk_done=None,
     )
     assert n == 0
+
+
+# ── 3. 标的覆盖率闸 (实测 50/5580 只时整文件慢 6 倍) ─────────────
+def test_symbol_coverage_full_market(monkeypatch):
+    class _Repo:
+        def get_instruments_asset(self, _a):
+            return pl.DataFrame({"symbol": [f"{i:06d}.SZ" for i in range(100)]})
+
+    assert ks._symbol_coverage(_Repo(), [f"{i:06d}.SZ" for i in range(100)], "stock") == 1.0
+    assert ks._symbol_coverage(_Repo(), [f"{i:06d}.SZ" for i in range(50)], "stock") == 0.5
+    assert ks._symbol_coverage(_Repo(), [f"{i:06d}.SZ" for i in range(10)], "stock") == 0.1
+
+
+def test_symbol_coverage_missing_universe_is_zero():
+    """维表读不到 → 0, 保守走 API, 不拿整文件当默认。"""
+    class _Repo:
+        def get_instruments_asset(self, _a):
+            return pl.DataFrame()
+
+    assert ks._symbol_coverage(_Repo(), ["600519.SH"], "stock") == 0.0
+
+    class _Boom:
+        def get_instruments_asset(self, _a):
+            raise RuntimeError("disk gone")
+
+    assert ks._symbol_coverage(_Boom(), ["600519.SH"], "stock") == 0.0

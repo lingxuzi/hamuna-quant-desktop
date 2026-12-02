@@ -51,6 +51,10 @@ _CUSTOM_MINUTE_CHUNK = 1000
 # 是负收益: 自选几只票补几天历史, /v1/minute 一次就回来了。
 _BULK_FILES_MIN_DAYS = 20
 
+# 走整分区文件的最小标的覆盖率 (请求标的 / 该资产全部标的)。整文件永远下载
+# 全市场一块 16MB, 只取少量票时不如 API 的窄读; 实测 50/5580 只时慢 6 倍。
+_BULK_FILES_MIN_COVERAGE = 0.3
+
 # 分钟历史回补的内层并发: 同一段窗口内, 多个 symbol chunk 并行拉取(标的互不相交,
 # 结果并集与原串行一致)。实测 6 路达 2.25x 加速(瓶颈是公网串行往返延迟, 非带宽)。
 #
@@ -1244,6 +1248,23 @@ def _try_custom_minute(
     return (df, True)
 
 
+def _symbol_coverage(repo: KlineRepository, symbols: list[str], asset_type: AssetType) -> float:
+    """请求标的占该资产全部标的的比例; 维表缺失时按 0 处理 (保守走 API)。"""
+    if not symbols:
+        return 0.0
+    try:
+        universe = repo.get_instruments_asset(asset_type)
+        if universe.is_empty() or "symbol" not in universe.columns:
+            return 0.0
+        total = universe["symbol"].n_unique()
+    except Exception as e:  # noqa: BLE001 - 维表读失败不该阻断补数
+        logger.warning("读取标的维表失败, 整文件路径按不可用处理: %s", e)
+        return 0.0
+    if total <= 0:
+        return 0.0
+    return len(set(symbols)) / total
+
+
 def _bulk_file_windows(
     start: datetime | None, end: datetime | None,
     asset_type: AssetType, prefer: bool,
@@ -1956,9 +1977,14 @@ def sync_and_persist_minute(
     # 只有「搬整段历史」才值得拉整分区文件: 拉一块 16MB 后再本地过滤, 小查询
     # (自选几只票、几天增量) 反而亏。force_full_days / extend_backward 正是这两类。
     # 另要求窗口跨足够多天: 单股补 5 天历史走整文件是负收益。
+    #
+    # ★ 标的覆盖率同样关键。整文件永远是「全市场 16MB」, 只取 50 只时 API 侧
+    # 只读约 2MB —— 实测 25 天 50 只: API 4.7s vs 整文件 30.9s (慢 6 倍)。
+    # 整文件只在「要的是全市场(或大半)」时才划算, 所以按覆盖率设闸。
     bulk_files_allowed = (
         (force_full_days or extend_backward)
         and end_time - start_time >= timedelta(days=_BULK_FILES_MIN_DAYS)
+        and _symbol_coverage(repo, symbols, asset_type) >= _BULK_FILES_MIN_COVERAGE
     )
     try:
         sync_minute_batch(
