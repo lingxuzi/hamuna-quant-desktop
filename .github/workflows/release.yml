@@ -159,11 +159,15 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
-      # lite 前端没有更新检查模块 (frontend_lite/src 里没有任何 VITE_ 引用),
-      # 故不注入清单地址; 版本号显示走后端 /api/settings。
+      # lite 有自己的一套更新清单 (latest-lite.json), 不能和完整版共用:
+      # 两套安装包文件名不同, 共用一份会让 lite 用户下到 HQuant-Setup-*.exe,
+      # 装上就变成另一个应用 (AppId 不同, 等于并排多装一个)。
       - name: 构建前端 (lite)
         if: matrix.edition == 'lite'
         working-directory: frontend_lite
+        env:
+          VITE_UPDATE_MANIFEST_URL: ${{ format('{0}/latest-lite.json', vars.HQUANT_UPDATE_BASE_URL) }}
+          VITE_DOWNLOAD_PAGE_URL: ${{ vars.HQUANT_DOWNLOAD_PAGE_URL }}
         run: |
           pnpm install --frozen-lockfile
           pnpm build
@@ -464,31 +468,38 @@ jobs:
           version = tag[1:] if tag.startswith("v") else tag
 
           # 资产文件名 → 渠道名 (客户端按渠道取下载地址); 文件名带版本号, 按当前 tag 拼。
-          # 只列完整版: latest.json 是完整版客户端的更新契约。lite 版不读清单
-          # (frontend_lite 没有 updateCheck 模块), 它的包照样传 R2 供直接下载,
-          # 但不进这里 —— 否则完整版客户端可能按渠道拿到 Lite 包装上去。
-          channels_cfg = {
+          # 完整版与 lite 各一份清单, 绝不共用: 两套包文件名不同 (HQuant-* 与
+          # HQuantLite-*), 共用一个 channels 会让某一版用户下到另一版的安装包 ——
+          # 两者 AppId 不同, 装上去是并排多一个应用, 不是升级。
+          by_name = {a["name"]: a for a in rel.get("assets", [])}
+
+          def build_channels(fmt: dict) -> dict:
+              out = {}
+              for name, channel in fmt.items():
+                  if not (Path("assets") / name).exists():
+                      continue  # 本次未构建该平台 (分批发布), 清单只列实际存在的
+                  sha = hashlib.sha256((Path("assets") / name).read_bytes()).hexdigest()
+                  out[channel] = {
+                      "name": name,
+                      "url": by_name[name]["browser_download_url"],
+                      "size": by_name[name]["size"],
+                      "sha256": sha,
+                  }
+              return out
+
+          channels = build_channels({
               f"HQuant-Setup-x64-{version}.exe": "windows",
               f"HQuant-macos-arm64-{version}.dmg": "macos-arm64",
               f"HQuant-linux-x64-{version}.tar.gz": "linux-x64",
-          }
-          by_name = {a["name"]: a for a in rel.get("assets", [])}
+          })
+          lite_channels = build_channels({
+              f"HQuantLite-Setup-x64-{version}.exe": "windows",
+              f"HQuantLite-macos-arm64-{version}.dmg": "macos-arm64",
+              f"HQuantLite-linux-x64-{version}.tar.gz": "linux-x64",
+          })
 
-          channels = {}
-          for name, channel in channels_cfg.items():
-              local = Path("assets") / name
-              if not local.exists():
-                  continue  # 本次未构建该平台 (分批发布), 清单只列实际存在的
-              sha = hashlib.sha256(local.read_bytes()).hexdigest()
-              channels[channel] = {
-                  "name": name,
-                  "url": by_name[name]["browser_download_url"],
-                  "size": by_name[name]["size"],
-                  "sha256": sha,
-              }
-
-          if not channels:
-              print("::warning::Release 上没有任何安装包资产, 跳过 latest.json 生成")
+          if not channels and not lite_channels:
+              print("::warning::Release 上没有任何安装包资产, 跳过清单生成")
               sys.exit(0)
 
           # 下载地址指向 R2 公开基址 (与 latest.json 同桶同域名)。
@@ -497,27 +508,40 @@ jobs:
           # 环境变量缺失时退回 GitHub 资产地址, 保证清单照样可用。
           base = os.environ.get("UPDATE_BASE_URL", "").rstrip("/")
           if base:
-              for ch in channels.values():
+              for ch in list(channels.values()) + list(lite_channels.values()):
                   ch["url"] = f"{base}/{ch['name']}"
 
           # 更新内容直接内嵌, 客户端在应用内显示 —— 不引导用户去 GitHub
           # (国内访问不了)。notes 是 commit 标题列表, notes_url 仅作兜底跳转。
           notes = json.loads(os.environ.get("NOTES_JSON") or "[]")
 
-          manifest = {
-              "version": version,
-              "tag": tag,
-              "released_at": rel.get("published_at") or rel.get("created_at"),
-              "prerelease": bool(rel.get("prerelease")),
-              "notes": notes,
-              "notes_url": f"https://github.com/{repo}/releases/tag/{tag}",
-              "channels": channels,
-          }
-          Path("latest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-          print(json.dumps(manifest, indent=2))
+          def write(name: str, chans: dict) -> None:
+              if not chans:
+                  print(f"::notice::{name} 本次没有资产, 跳过")
+                  return
+              manifest = {
+                  "version": version,
+                  "tag": tag,
+                  "released_at": rel.get("published_at") or rel.get("created_at"),
+                  "prerelease": bool(rel.get("prerelease")),
+                  "notes": notes,
+                  "notes_url": f"https://github.com/{repo}/releases/tag/{tag}",
+                  "channels": chans,
+              }
+              Path(name).write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+              print(f"--- {name} ---")
+              print(json.dumps(manifest, indent=2))
+
+          # 两份清单各自独立: latest.json (完整版) / latest-lite.json (lite)。
+          # 客户端按自己构建时注入的 URL 读对应那份, 互不影响。
+          write("latest.json", channels)
+          write("latest-lite.json", lite_channels)
           EOF
           # --clobber: 同名资产覆盖 (重跑同一版本时更新清单而不是追加 _01 副本)
-          gh release upload "$TAG" latest.json --repo "$GITHUB_REPOSITORY" --clobber
+          # 两份清单都传 Release, 但客户端实际读的是 R2 那份 (下一环节)。
+          for f in latest.json latest-lite.json; do
+            [ -f "$f" ] && gh release upload "$TAG" "$f" --repo "$GITHUB_REPOSITORY" --clobber || true
+          done
 
       - name: 发布更新清单到 Cloudflare R2
         # 客户端「检查更新」只读 R2 上的固定 URL, 不碰 GitHub API:
@@ -630,8 +654,7 @@ jobs:
           # 先传安装包再传清单: 顺序反了会出现「清单已更新、安装包还没到」的空窗,
           # 客户端点下载就 404。
           shopt -s nullglob
-          # 完整版 + lite 版都传 R2: lite 包没有自己的清单, 用户从官网直链下载,
-          # 所以它必须在这里, 不能只留在 GitHub Release。
+          # 完整版 + lite 版安装包都进 R2 —— 两份清单里的下载地址都指向这里。
           for f in assets/HQuant-Setup-x64-*.exe assets/HQuant-macos-arm64-*.dmg \
                    assets/HQuant-linux-x64-*.tar.gz \
                    assets/HQuantLite-Setup-x64-*.exe assets/HQuantLite-macos-arm64-*.dmg \
@@ -644,41 +667,48 @@ jobs:
           done
           shopt -u nullglob
 
-          aws s3 cp latest.json "s3://$R2_BUCKET/latest.json" \
-            --endpoint-url "$EP_HOST" \
-            --content-type "application/json" \
-            --cache-control "public, max-age=300"
+          # 两份清单各自上传 (存在才传: 本次只发了其中一版时另一份保持原样)
+          for m in latest.json latest-lite.json; do
+            [ -f "$m" ] || continue
+            aws s3 cp "$m" "s3://$R2_BUCKET/$m" \
+              --endpoint-url "$EP_HOST" \
+              --content-type "application/json" \
+              --cache-control "public, max-age=300"
+          done
 
           # 公网自检 —— 客户端就是从这个地址读清单, 浏览器直连必须带 CORS 头,
           # 否则 fetch 被浏览器拦掉, "检查更新"永远失败 (R2 的 token 只有对象
           # 读写权限, 改不了桶的 CORS 策略, 只能在这里验 + 报错指路)。
           hdr="$(mktemp)"
-          if ! curl -fsS -D "$hdr" -o /dev/null \
-               -H "Origin: http://127.0.0.1:3018" "$UB/latest.json"; then
-            echo "::error::上传成功, 但公网地址读不到清单: $UB/latest.json —— 检查桶是否公开、r2.dev 域名是否已启用。"
-            exit 1
-          fi
-          if ! grep -qi '^access-control-allow-origin:' "$hdr"; then
-            echo "::error::清单已上传, 但 R2 桶没开 CORS —— 浏览器直连会被拦, 客户端「检查更新」拿不到版本。"
-            echo "::error::在 R2 控制台 → ${R2_BUCKET} → 设置 → CORS 策略, 粘贴: [{\"AllowedOrigins\":[\"*\"],\"AllowedMethods\":[\"GET\",\"HEAD\"],\"AllowedHeaders\":[\"*\"],\"MaxAgeSeconds\":3600}]"
-            exit 1
-          fi
-          # 清单里的下载地址必须指向 R2 且真的存在 —— 上一版只把 latest.json
-          # 传了上去, 安装包留在 GitHub, 客户端点下载走的是境外地址。
-          grep -q "$UB/" latest.json || {
-            echo "::error::latest.json 里的下载地址没指向更新基址 $UB —— 检查生成清单那一步的 UPDATE_BASE_URL。"
-            exit 1
-          }
-          for url in $(python3 -c "
-          import json
-          m = json.load(open('latest.json'))
+          for m in latest.json latest-lite.json; do
+            [ -f "$m" ] || continue
+            if ! curl -fsS -D "$hdr" -o /dev/null \
+                 -H "Origin: http://127.0.0.1:3018" "$UB/$m"; then
+              echo "::error::上传成功, 但公网地址读不到清单: $UB/$m —— 检查桶是否公开、r2.dev 域名是否已启用。"
+              exit 1
+            fi
+            if ! grep -qi '^access-control-allow-origin:' "$hdr"; then
+              echo "::error::清单已上传, 但 R2 桶没开 CORS —— 浏览器直连会被拦, 客户端「检查更新」拿不到版本。"
+              echo "::error::在 R2 控制台 → ${R2_BUCKET} → 设置 → CORS 策略, 粘贴: [{\"AllowedOrigins\":[\"*\"],\"AllowedMethods\":[\"GET\",\"HEAD\"],\"AllowedHeaders\":[\"*\"],\"MaxAgeSeconds\":3600}]"
+              exit 1
+            fi
+            # 清单里的下载地址必须指向 R2 且真的存在 —— 上一版只把清单
+            # 传了上去, 安装包留在 GitHub, 客户端点下载走的是境外地址。
+            grep -q "$UB/" "$m" || {
+              echo "::error::$m 里的下载地址没指向更新基址 $UB —— 检查生成清单那一步的 UPDATE_BASE_URL。"
+              exit 1
+            }
+            for url in $(M="$m" python3 -c "
+          import json, os
+          m = json.load(open(os.environ['M']))
           print('\n'.join(c['url'] for c in m.get('channels', {}).values()))
           "); do
-            code=$(curl -s -o /dev/null -w '%{http_code}' -I --max-time 60 "$url" || echo 000)
-            case "$code" in
-              200|206) echo "安装包可下载: $url" ;;
-              *) echo "::error::清单里的安装包地址不可用 (http $code): $url"
-                 exit 1 ;;
-            esac
+              code=$(curl -s -o /dev/null -w '%{http_code}' -I --max-time 60 "$url" || echo 000)
+              case "$code" in
+                200|206) echo "安装包可下载: $url" ;;
+                *) echo "::error::$m 里的安装包地址不可用 (http $code): $url"
+                   exit 1 ;;
+              esac
+            done
+            echo "::notice::更新清单已发布: $UB/$m"
           done
-          echo "::notice::更新清单已发布: $UB/latest.json"

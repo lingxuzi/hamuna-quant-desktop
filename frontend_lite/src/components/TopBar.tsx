@@ -1,6 +1,9 @@
+import { useState } from 'react'
 import { Link, useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { api } from '../lib/api'
+import { useUpdateCheck } from '../lib/updateCheck'
+import { UpdateDialog } from './UpdateDialog'
 
 /**
  * 顶栏。所有页面共用这一个组件。
@@ -20,6 +23,9 @@ export function TopBar() {
 
   const latest = status?.daily?.latest_date ?? null
   const pending = status?.stats_pending
+  const update = useUpdateCheck()
+  const [updateOpen, setUpdateOpen] = useState(false)
+  const hasUpdate = update.status === 'found'
 
   return (
     <header className="topbar">
@@ -36,6 +42,13 @@ export function TopBar() {
         {pending ? '数据统计中' : latest ? `数据就绪 · ${latest}` : '暂无数据'}
       </div>
 
+      {/* 有新版本才出现：平时不占位置，也不做常驻「已是最新」的噪音 */}
+      {hasUpdate && update.info && (
+        <button className="btn upd-badge" onClick={() => setUpdateOpen(true)}>
+          {update.info.latest} 可用
+        </button>
+      )}
+
       <div className="sep" />
       {/* 按钮样式相同，位置是唯一线索 —— 当前页必须实心，否则用户不知道自己在哪 */}
       <NavBtn to="/" path={pathname}>回测</NavBtn>
@@ -45,6 +58,14 @@ export function TopBar() {
       <NavBtn to="/data" path={pathname}>数据</NavBtn>
       <NavBtn to="/paper" path={pathname}>模拟盘</NavBtn>
       <NavBtn to="/settings" path={pathname}>设置</NavBtn>
+
+      {updateOpen && update.info && (
+        <UpdateDialog
+          info={update.info}
+          current={update.current}
+          onClose={() => setUpdateOpen(false)}
+        />
+      )}
     </header>
   )
 }

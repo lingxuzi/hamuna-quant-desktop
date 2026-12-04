@@ -9,7 +9,6 @@ app/extensions/loader.py 用 importlib.import_module + pkgutil.iter_modules 在
     保 pkgutil.iter_modules 可枚举(与 fuyao 插件同一处理方式)。
 """
 
-import re
 from pathlib import Path
 from xml.etree import ElementTree
 
@@ -49,18 +48,21 @@ def test_installer_launches_desktop_only_once():
     section = text.split("[Run]", 1)[1].split("[UninstallRun]", 1)[0]
     launches = [
         line for line in section.splitlines()
-        if line.startswith("Filename:") and "{#MyAppExeName}" in line
+        if line.startswith("Filename:") and "{#MyExeName}" in line
     ]
     assert len(launches) == 1
 
 
 def test_installer_deploys_dotnet_config_beside_executable():
-    """.NET 只读取 EXE 同目录的配置，放进 _internal 无法解除组件来源限制。"""
+    """.NET 只读取 EXE 同目录的配置，放进 _internal 无法解除组件来源限制。
+
+    配置属于完整的 HQuant.exe（给旧版 TSP 入口用），lite 版不装 —— 它的
+    exe 叫 HQuantLite.exe，没有对应 .config。所以这里钉死完整版文件名，
+    并要求该条目落在 `#if MyVariant == "full"` 守卫内。
+    """
     installer = REPO_ROOT / "packaging" / "hquant.iss"
     text = installer.read_text(encoding="utf-8")
-    exe_name = re.search(r'#define MyAppExeName\s+"([^"]+)"', text)
-    assert exe_name is not None
-    config_name = f"{exe_name.group(1)}.config"
+    config_name = "HQuant.exe.config"
     section = text.split("[Files]", 1)[1].split("[Icons]", 1)[0]
     entries = [
         line for line in section.splitlines()
@@ -69,6 +71,12 @@ def test_installer_deploys_dotnet_config_beside_executable():
     assert len(entries) == 1, "Windows 安装包必须显式携带 EXE 配置文件"
     assert 'DestDir: "{app}";' in entries[0]
     assert "ignoreversion" in entries[0]
+
+    # lite 版不装它：条目必须被 full 守卫包住，否则 lite 安装包里会多一个
+    # 指向不存在的 HQuant.exe 的孤儿配置。
+    guard_at = section.index('#if MyVariant == "full"')
+    assert section.index(f'Source: "{config_name}";') > guard_at
+    assert section.index("#endif", guard_at) > section.index(f'Source: "{config_name}";')
 
     config = ElementTree.parse(installer.parent / config_name)
     assert config.getroot().tag == "configuration"
@@ -105,8 +113,8 @@ def test_installer_kills_running_app_before_writing_files():
 
     assert "function PrepareToInstall(" in code, "缺少安装前钩子, 应用运行时会装不上"
     hook = _pascal_function(code, "PrepareToInstall")
-    assert "taskkill /IM {#MyAppExeName}" in hook, "先发正常关闭请求, 不能用 /F 直接杀"
-    assert "taskkill /F /IM {#MyAppExeName}" in hook, "正常关闭失败要有 /F 兜底"
+    assert "taskkill /IM {#MyExeName}" in hook, "先发正常关闭请求, 不能用 /F 直接杀"
+    assert "taskkill /F /IM {#MyExeName}" in hook, "正常关闭失败要有 /F 兜底"
     assert hook.index("taskkill /IM") < hook.index("taskkill /F"), "强行结束必须在正常关闭之后"
 
     # CloseApplications 交给 Restart Manager, 与本钩子重复且会先弹窗询问
@@ -131,7 +139,7 @@ def test_installer_force_kill_is_not_gated_on_soft_kill_success():
         "这个分支永远不会进"
     )
     # 强杀必须存在且出现在软杀之后
-    assert "taskkill /F /IM {#MyAppExeName}" in body
+    assert "taskkill /F /IM {#MyExeName}" in body
     assert body.index("taskkill /IM") < body.index("taskkill /F /IM")
 
     # 必须有独立于 taskkill 返回码的运行检测

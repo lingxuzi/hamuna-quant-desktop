@@ -3910,3 +3910,61 @@ table.cmp .th-sort .dir {
   cursor: not-allowed;
   opacity: 0.4;
 }
+
+/* ───────── 更新弹窗（components/UpdateDialog.tsx） ─────────
+ * 复用 Modal 骨架，只补正文排版：副标题一行说明当前版本，notes 是 commit
+ * 标题列表，可能很长 —— 定高滚动，别把底部按钮挤出去。 */
+.upd-sub {
+  margin: 0;
+  padding: 10px 16px 2px;
+  font-size: 12px;
+  color: var(--tx-3);
+}
+.upd-note {
+  margin: 0;
+  padding: 10px 16px 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--tx-2);
+}
+.upd-err {
+  margin: 0;
+  padding: 10px 16px 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--err);
+  word-break: break-word;
+}
+.upd-notes {
+  margin: 8px 0 0;
+  padding: 0 16px;
+  max-height: 220px;
+  overflow-y: auto;
+  list-style: none;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--tx-2);
+}
+.upd-notes li {
+  display: flex;
+  gap: 8px;
+  padding: 3px 0;
+  word-break: break-word;
+}
+.upd-notes li::before {
+  content: '·';
+  color: var(--tx-3);
+  flex: 0 0 auto;
+}
+/* 新版本徽标：只有真的有更新才渲染，颜色用 accent 实心 —— 与导航当前页
+   同一套强调口径，且它出现在顶栏时不会被误认为一个导航入口。 */
+.topbar .btn.upd-badge {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-tx);
+  font-weight: 500;
+}
+.topbar .btn.upd-badge:hover {
+  background: var(--accent);
+  filter: brightness(1.08);
+}

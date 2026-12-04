@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types test/pyHighlight.test.ts && node --experimental-strip-types test/pyError.test.ts && node --experimental-strip-types test/metaPatch.test.ts && node --experimental-strip-types test/draft.test.ts && node --experimental-strip-types test/strategyList.test.ts && node --experimental-strip-types test/paperCompare.test.ts && node --experimental-strip-types src/lib/dataRows.test.ts && node --experimental-strip-types src/lib/autoSync.test.ts && node --experimental-strip-types src/lib/paramSweep.test.ts"
+    "test": "node --experimental-strip-types test/pyHighlight.test.ts && node --experimental-strip-types test/pyError.test.ts && node --experimental-strip-types test/metaPatch.test.ts && node --experimental-strip-types test/draft.test.ts && node --experimental-strip-types test/strategyList.test.ts && node --experimental-strip-types test/paperCompare.test.ts && node --experimental-strip-types src/lib/dataRows.test.ts && node --experimental-strip-types src/lib/autoSync.test.ts && node --experimental-strip-types src/lib/paramSweep.test.ts && node --experimental-strip-types test/updateVersion.test.ts"
   },
   "dependencies": {
     "@fontsource-variable/noto-sans-sc": "^5.3.1",
