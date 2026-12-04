@@ -195,6 +195,73 @@ jobs:
         working-directory: backend
         run: uv pip install pyinstaller
 
+      - name: 准备 EasyTier 组网组件
+        # packaging/easytier/ 在 .gitignore 里 (每个平台 8–25MB, 随版本变),
+        # 构建机必须自己备料。以前这步靠人肉按 README-easytier.md 做, 没人做 ——
+        # 线上包一直不含 easytier-core, 客户端启动只能报「安装包缺少 easytier-core
+        # 组件」, 用户得手填 CENTER_URL。现在搁进 CI, 谁构建谁备料。
+        #
+        # 版本必须与现网一致 (README-easytier.md「版本约束」: VPS / 中心 / 客户端
+        # 三方同版本), 故钉死而非取 latest。
+        env:
+          ET_VERSION: v2.6.4
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$PLATFORM" in
+            windows) PKG="easytier-windows-x86_64" ;;
+            macos)   PKG="easytier-macos-aarch64" ;;   # 只发 Apple Silicon
+            linux)   PKG="easytier-linux-x86_64" ;;
+            *) echo "::error::未知平台: $PLATFORM"; exit 1 ;;
+          esac
+          url="https://github.com/EasyTier/EasyTier/releases/download/$ET_VERSION/$PKG-$ET_VERSION.zip"
+          echo "下载 $url"
+          # --retry: 国内到 GitHub release 常半路断流 (实测 20MB 包断一次),
+          # 断点续传 + 重试能救回来。
+          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -C - \
+            --max-time 600 -o "$RUNNER_TEMP/easytier.zip" "$url"
+
+          # 用 Python 的标准库解压, 不用 unzip:
+          #   - windows runner 是 pwsh, Git Bash 里没有 unzip; 切 shell 又会让
+          #     下面这段在三个平台走不同代码路径。
+          #   - 只取 easytier-core + Windows 的 TUN/抓包依赖 —— easytier-web /
+          #     easytier-cli 用不到, 带上只是把安装包撑大 50MB。
+          #   - zip 内层目录名随版本变, 按 basename 匹配, 不写死路径。
+          ET_ZIP="$RUNNER_TEMP/easytier.zip" PLATFORM="$PLATFORM" \
+          uv run --no-project python - <<'PY'
+          import os, sys, zipfile
+          from pathlib import Path
+
+          platform = os.environ["PLATFORM"]
+          want = ({"easytier-core.exe", "wintun.dll", "WinDivert64.sys", "Packet.dll"}
+                  if platform == "windows" else {"easytier-core"})
+          dest = Path("packaging/easytier")
+          dest.mkdir(parents=True, exist_ok=True)
+
+          got = set()
+          with zipfile.ZipFile(os.environ["ET_ZIP"]) as z:
+              for info in z.infolist():
+                  base = os.path.basename(info.filename)
+                  if info.is_dir() or base not in want:
+                      continue
+                  # -j 语义: 只取文件本体, 丢掉 zip 内的顶层目录
+                  with z.open(info) as src, open(dest / base, "wb") as out:
+                      out.write(src.read())
+                  if platform != "windows":
+                      os.chmod(dest / base, 0o755)   # zip 不带 x 位
+                  got.add(base)
+
+          # 缺料时 spec 只打警告继续打包, 产出启动即残废。这里显式拦住,
+          # 让构建红在 easytier 这一步, 而不是发出去才发现。
+          missing = want - got
+          if missing:
+              sys.exit(f"::error::zip 里缺少 {sorted(missing)}; 实际可取: {sorted(got)}")
+          for f in sorted(got):
+              print(f"  {f}  {(dest / f).stat().st_size:,} bytes")
+          PY
+          rm -f "$RUNNER_TEMP/easytier.zip"
+
       - name: 打包 (PyInstaller)
         # 在 backend 目录跑 (用该目录的 venv: pywebview/polars 等依赖)。
         # 产物输出到 backend/dist/<appdir>/ (PyInstaller 默认路径), appdir 由
