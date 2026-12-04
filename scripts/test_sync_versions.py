@@ -3,8 +3,9 @@
 跑法: python3 scripts/test_sync_versions.py
 
 重点验两件事:
-1. 四处伴生标记 (VERSION / pyproject / _FALLBACK_VERSION / release.yml 的发版
-   输入默认值) 都被写成权威版本号 —— 漏掉 release.yml 就是发版直接失败的那次。
+1. 五处伴生标记 (VERSION / pyproject / _FALLBACK_VERSION / lite package.json /
+   release.yml 的发版输入默认值) 都被写成权威版本号 —— 漏掉 release.yml
+   就是发版直接失败的那次。
 2. release.yml 里另外两个 input 的默认值 (platforms='windows', prerelease=False)
    不能被误伤 —— 只按 "以 v 开头的 default" 命中。
 """
@@ -44,6 +45,12 @@ jobs:
 
 def _make_repo(root: Path) -> None:
     (root / "VERSION").write_text("v0.3.17\n", encoding="utf-8")
+    (root / "frontend_lite").mkdir()
+    (root / "frontend_lite" / "package.json").write_text(
+        '{\n  "name": "hquant-frontend-lite",\n  "private": true,\n'
+        '  "version": "0.1.0",\n  "type": "module"\n}\n',
+        encoding="utf-8",
+    )
     (root / "backend" / "app").mkdir(parents=True)
     (root / "backend" / "pyproject.toml").write_text(
         '[project]\nname = "x"\nversion = "0.3.17"\n', encoding="utf-8"
@@ -66,11 +73,17 @@ def main() -> int:
             "VERSION",
             "backend/app/__init__.py",
             "backend/pyproject.toml",
+            "frontend_lite/package.json",
         ]), changed
 
         assert (root / "VERSION").read_text() == "v0.3.31\n"
         assert 'version = "0.3.31"' in (root / "backend" / "pyproject.toml").read_text()
         assert '_FALLBACK_VERSION = "0.3.31"' in (root / "backend" / "app" / "__init__.py").read_text()
+        lite_pkg = (root / "frontend_lite" / "package.json").read_text()
+        assert '"version": "0.3.31"' in lite_pkg, lite_pkg
+        # 只动 version 那一行, name/private/type 原样
+        assert '"name": "hquant-frontend-lite"' in lite_pkg, lite_pkg
+        assert '"private": true' in lite_pkg, lite_pkg
 
         wf = (root / ".github" / "workflows" / "release.yml").read_text()
         assert "default: 'v0.3.31'" in wf, wf
@@ -82,15 +95,17 @@ def main() -> int:
         # 幂等: 再跑一次没有变更
         assert sync("0.3.31", root=root) == []
         # --check 模式只报告不写
+        # 顺序即 targets 声明顺序, 不用排序断言
         assert sync("0.3.99", root=root, check=True) == [
             "VERSION",
             "backend/pyproject.toml",
             "backend/app/__init__.py",
+            "frontend_lite/package.json",
             ".github/workflows/release.yml",
         ]
         assert (root / "VERSION").read_text() == "v0.3.31\n"
 
-    print("sync_versions 自检通过: 四处标记同步 + 幂等 + check 模式")
+    print("sync_versions 自检通过: 五处标记同步 + 幂等 + check 模式")
     return 0
 
 
