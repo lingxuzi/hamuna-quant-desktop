@@ -44,8 +44,9 @@
   #define MyExeName         "HQuant.exe"
   #define MyOutputName      "HQuant-Setup"
 #endif
-#define MyAppNameEN       {#MyAppName}
-#define MyAppExeName      {#MyExeName}
+; 别给上面这些宏再套一层别名: ISPP 的 #define 值位置不认内联插入符,
+; 别名套别名会报 "Expression expected but opening brace found"。
+; 模板里直接用 MyExeName / MyAppName 即可。
 #define MyAppPublisher    "H-Quant"
 
 ; 版本号: 从 frontend_v2/package.json 读取, 与 Release tag 保持一致
@@ -89,7 +90,7 @@ DisableReadyPage=no
 ; 安装向导/卸载图标: 直接引用品牌资产唯一来源 (brand/README 接入指引),
 ; 不再使用 packaging/icon.ico 的旧手绘版本, 避免两处漂移
 SetupIconFile=..\brand\icon.ico
-UninstallDisplayIcon={app}\{#MyAppExeName}
+UninstallDisplayIcon={app}\{#MyExeName}
 
 ; 卸载相关
 Uninstallable=yes
@@ -130,11 +131,11 @@ Type: filesandordirs; Name: "{app}\_internal"
 
 [Icons]
 ; 开始菜单
-Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
+Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyExeName}"
 Name: "{group}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 
 ; 桌面 (可选, 由 Task 控制)
-Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
+Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyExeName}"; Tasks: desktopicon
 
 [Run]
 ; 安装完成后启动应用
@@ -143,11 +144,11 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 ; asInvoker 场景行为不变。
 ; 不加 skipifsilent: 应用内自动更新以 /SILENT 跑安装器, 装完必须自己把新版本
 ; 拉起来 (用户点的是「立即更新」, 期望的是自动重启, 不是回来自己找图标)。
-Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall shellexec
+Filename: "{app}\{#MyExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall shellexec
 
 [UninstallRun]
 ; 卸载前先关闭正在运行的应用 (否则 exe 被占用删不掉)
-Filename: "{cmd}"; Parameters: "/C taskkill /F /IM {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillApp"
+Filename: "{cmd}"; Parameters: "/C taskkill /F /IM {#MyExeName}"; Flags: runhidden; RunOnceId: "KillApp"
 
 ; [UninstallDelete] 故意不删 {app}:
 ; 用户数据在 {app}\data\, 若这里写 Type: filesandordirs; Name: "{app}" 会连数据一起删。
@@ -164,7 +165,7 @@ var
   ResultCode: Integer;
 begin
   Exec(ExpandConstant('{cmd}'),
-       '/C tasklist /FI "IMAGENAME eq {#MyAppExeName}" /NH | find /I "{#MyAppExeName}" >nul',
+       '/C tasklist /FI "IMAGENAME eq {#MyExeName}" /NH | find /I "{#MyExeName}" >nul',
        '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := (ResultCode = 0);
   Log(Format('HQuant 运行检测: %d (True=仍在运行)', [ResultCode]));
@@ -196,7 +197,7 @@ begin
   Cmd := ExpandConstant('{cmd}');
   // 1) 请求正常关闭: 不加 /F, 应用收到窗口关闭会走正常退出流程 (停后端、落盘)。
   //    强行 /F 可能打断正在写的 parquet, 所以先给一次机会。
-  Exec(Cmd, '/C taskkill /IM {#MyAppExeName} /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec(Cmd, '/C taskkill /IM {#MyExeName} /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Log(Format('软关闭返回码 %d', [ResultCode]));
   if ResultCode = 0 then
     Sleep(4000);
@@ -206,7 +207,7 @@ begin
   begin
     if not IsAppRunning() then
       Exit;
-    Exec(Cmd, '/C taskkill /F /IM {#MyAppExeName} /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(Cmd, '/C taskkill /F /IM {#MyExeName} /T', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
     Log(Format('强制结束第 %d 次, 返回码 %d', [I, ResultCode]));
     Sleep(1000);
   end;
