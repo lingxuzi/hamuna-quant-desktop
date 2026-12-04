@@ -342,6 +342,16 @@ class MinuteRefreshService:
             )
             write_ms = (time.perf_counter() - write_started) * 1000
 
+        # 写盘后必须失效 minute 的状态统计缓存, 否则 /api/data/status 会一直返回
+        # 旧读数直到 TTL 到期 (minute 的 TTL 是 120s, 其它表 30s)。后果不只是数字
+        # 滞后: 缓存失效时该接口返回旧值并置 stats_pending=true, 前端 DataPage 的
+        # refetchInterval 会对 pending 每 2s 跟一次 —— 于是每个 TTL 周期都刷出一串
+        # /api/data/status 请求。只有真写了行才失效: 空轮改不了统计, 失效只会让
+        # 后台线程白算一遍。
+        if written > 0:
+            from app.api.data import invalidate_data_cache
+            invalidate_data_cache("minute")
+
         self._state.rounds += 1
         self._state.last_round_at = time.time()
         self._state.last_round_ms = (time.perf_counter() - t0) * 1000

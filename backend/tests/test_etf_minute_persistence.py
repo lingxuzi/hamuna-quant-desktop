@@ -119,6 +119,12 @@ def test_partial_etf_sync_is_readable_and_retry_preserves_stock_data(market, mon
 
 @pytest.mark.parametrize("extend_backward", [False, True])
 def test_etf_sync_uses_its_own_minute_window(market, monkeypatch, extend_backward):
+    """ETF 的窗口取自 ETF 自己的分区, 不串到 stock 的表。
+
+    增量: 起点 = ETF 最落后标的的末根 K。
+    向前扩展: 起点由 ETF 最早分区往前推, 终点是今天此刻 —— 两端都不能借
+    stock 表 (stock 比 ETF 晚一天, 借用会让起点错位、且永远不补到今天)。
+    """
     repo, request, _ = market
     previous = date(2026, 11, 4)
     for asset, symbol, day in (("stock", STOCK, DAY), ("etf", ETF, previous)):
@@ -135,6 +141,13 @@ def test_etf_sync_uses_its_own_minute_window(market, monkeypatch, extend_backwar
     kline_sync.sync_and_persist_minute(
         [ETF], repo, request.app.state.capabilities, asset_type="etf", extend_backward=extend_backward,
     )
-    boundary = windows[0]["end_time" if extend_backward else "start_time"]
-    assert boundary.date() == previous
-    assert boundary.minute == (31 if extend_backward else 32)
+    start, end = windows[0]["start_time"], windows[0]["end_time"]
+    if extend_backward:
+        # days=5 → 7 自然日; 起点是 ETF 最早 (11-04 09:31) 往前推,
+        # 若误用 stock 的最早 (11-05) 会得到 10-29。
+        assert start.date() == date(2026, 10, 28)
+        assert start.minute == 31
+        assert end.date() == kline_sync.cn_now().date(), "向前扩展必须覆盖到今天"
+    else:
+        assert start.date() == previous
+        assert start.minute == 32

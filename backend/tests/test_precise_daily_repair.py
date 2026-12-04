@@ -153,6 +153,37 @@ def test_empty_source_cannot_remove_unconfirmed_activity(env, monkeypatch, colum
     assert not (env.root / "integrity_backups").exists()
 
 
+def test_source_dropped_bad_symbol_gets_pruned(env, monkeypatch):
+    """源返回了当日数据、唯独缺这只, 且本地全是坏值 → 删掉, 不再死锁。
+
+    现场: 中心按同一判据过滤后不再返回 880006/880016, 客户端若坚持「缺票即
+    报错」, 分区永远过不了自检, 修补永远失败 —— 取数→判坏→拒绝入库的死循环。
+    """
+    path = env.root / f"kline_daily/date={BAD_DAY}/part.parquet"
+    before = path.read_bytes()
+    # A 的本地 close=999 > high 是坏值 (由 env 夹具写入); 源这次只给 B。
+    monkeypatch.setattr(kline_sync, "iter_daily_frames",
+                        lambda *a, **kw: iter([frame(BAD_DAY, (B,), (20.0,))]))
+
+    report = integrity_check.run_check(env.root, asset_types=["stock"])
+    result = integrity_check.run_repair(env.repo, env.caps, report["id"])
+
+    assert result["status"] == "clean"
+    remaining = pl.read_parquet(path)
+    assert remaining["symbol"].to_list() == [B]
+    backups = list((env.root / "integrity_backups").rglob("*.parquet"))
+    assert len(backups) == 1 and backups[0].read_bytes() == before
+
+
+def test_repository_prune_requires_all_rows_invalid(env):
+    """保守口径: 该标的有任何一条合法行就不能删 —— 那说明是缺数据, 能补。"""
+    # 追加一条 A 的合法行 (不同分区日期), 使 A 不再「全坏」
+    other = env.root / f"kline_daily/date={BAD_DAY + timedelta(days=1)}/part.parquet"
+    assert other.exists()
+    assert env.repo.daily_repair_invalid_symbols("stock", BAD_DAY, [A, B]) == {A}
+    assert env.repo.daily_repair_invalid_symbols("stock", BAD_DAY, [B]) == set()
+
+
 def test_mixed_real_repair_and_nontrading_cleanup_preserve_healthy_rows(env, monkeypatch):
     placeholder = "600003.SH"
     path = env.root / f"kline_daily/date={BAD_DAY}/part.parquet"
@@ -246,8 +277,10 @@ def test_repository_rejects_unconfirmed_or_whole_day_cleanup(env):
     path = env.root / f"kline_daily/date={BAD_DAY}/part.parquet"
     before = path.read_bytes()
     backup = env.root / "integrity_backups" / "test"
+    # B 的本地记录合法 → 没有任何证据支持删除它 (A 的 close=999 是坏值, 可以删)
     with pytest.raises(ValueError, match="无法确认"):
-        env.repo.replace_daily_rows("stock", BAD_DAY, empty, symbols=[A], backup_dir=backup, remove_symbols=[A])
+        env.repo.replace_daily_rows("stock", BAD_DAY, empty, symbols=[A, B], backup_dir=backup,
+                                    remove_symbols=[A, B])
     assert path.read_bytes() == before and not backup.exists()
     pl.read_parquet(path).with_columns(
         pl.lit(0.0).alias("volume"), pl.lit(0.0).alias("amount"),

@@ -23,12 +23,22 @@ import (
 	"github.com/hmcz/hquant-data-center/internal/store"
 )
 
+// AccountStore 是鉴权所需的最小账号面。中心的权威账号库在 tracker 上,
+// 生产实现是 accountmirror.Mirror (只读镜像); 测试/单机部署可直接喂本地库。
+type AccountStore interface {
+	VerifyKey(key string) (string, bool)
+	Len() int
+	List() []account.Account
+	Revoke(username string, revoked bool) error
+	Delete(username string) error
+}
+
 // Options 是服务配置。
 type Options struct {
-	Token       string         // 全局令牌（admin）；空 = 该通道关闭
-	Accounts    *account.Store // nil = 账号面关闭（登录/注册 503）
-	RealtimeURL string         // Python ingest 的实时端点基址，如 http://127.0.0.1:3019
-	DepthTTL    time.Duration  // depth5 缓存 TTL，默认 3s
+	Token       string        // 全局令牌（admin）；空 = 该通道关闭
+	Accounts    AccountStore  // nil = 账号面关闭; 生产是 tracker 镜像, 测试可用本地库
+	RealtimeURL string        // Python ingest 的实时端点基址，如 http://127.0.0.1:3019
+	DepthTTL    time.Duration // depth5 缓存 TTL，默认 3s
 }
 
 type Server struct {
@@ -38,10 +48,7 @@ type Server struct {
 	opt  Options
 	rt   *realtimeCache
 
-	stats        *clientStats
-	loginLimiter *rateLimiter  // 5 次失败 / 5 分（按 IP）
-	regLimiter   *rateLimiter  // 5 次 / 小时（按 IP）
-	bcryptSem    chan struct{} // 限 bcrypt 并发，防登录风暴打满 CPU
+	stats *clientStats
 }
 
 func New(snap *snapshot.Snapshot, root string, opt Options) *Server {
@@ -49,15 +56,12 @@ func New(snap *snapshot.Snapshot, root string, opt Options) *Server {
 		opt.DepthTTL = 3 * time.Second
 	}
 	return &Server{
-		snap:         snap,
-		cat:          store.NewCatalog(root),
-		root:         root,
-		opt:          opt,
-		rt:           newRealtimeCache(opt.RealtimeURL, opt.DepthTTL),
-		stats:        newClientStats(),
-		loginLimiter: newRateLimiter(5*time.Minute, 5),
-		regLimiter:   newRateLimiter(time.Hour, 5),
-		bcryptSem:    make(chan struct{}, 4),
+		snap:  snap,
+		cat:   store.NewCatalog(root),
+		root:  root,
+		opt:   opt,
+		rt:    newRealtimeCache(opt.RealtimeURL, opt.DepthTTL),
+		stats: newClientStats(),
 	}
 }
 
@@ -67,8 +71,8 @@ func (s *Server) Handler() http.Handler {
 	// 公开：探活、账号自助、控制台页面本身（页面内自带 token 输入）。
 	mux.HandleFunc("GET /healthz", s.healthz)
 	mux.HandleFunc("GET /console", s.consolePage)
-	mux.HandleFunc("POST /v1/account/register", s.register)
-	mux.HandleFunc("POST /v1/account/login", s.login)
+	// 账号注册/登录与入网配置都在 tracker 上: 客户端只配 tracker 地址。
+	// 这里不再提供公开账号端点; 中心只做数据面与镜像后的鉴权。
 
 	// 数据面：全局 token 或账号 key 任一通过。
 	mux.HandleFunc("GET /v1/partitions", s.guard(s.partitions))
@@ -76,6 +80,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/files", s.guard(s.files))
 	mux.HandleFunc("HEAD /v1/files", s.guard(s.files))
 	mux.HandleFunc("GET /v1/files/index", s.guard(s.filesIndex))
+	mux.HandleFunc("HEAD /v1/files/index", s.guard(s.filesIndex))
 	mux.HandleFunc("GET /v1/instruments", s.guard(s.instruments))
 	mux.HandleFunc("GET /v1/daily", s.guard(s.daily))
 	mux.HandleFunc("GET /v1/adj_factor", s.guard(s.adjFactor))

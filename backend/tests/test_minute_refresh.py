@@ -172,6 +172,51 @@ def test_run_round_writes_partition_and_updates_status(tmp_path, monkeypatch):
     assert st["capability_ok"] is True
 
 
+def test_run_round_invalidates_minute_status_cache(tmp_path, monkeypatch):
+    """写盘后必须失效 minute 状态缓存。
+
+    不失效的后果不只是数字滞后: /api/data/status 在缓存过期时返回旧值并置
+    stats_pending=true, 前端 DataPage 对 pending 每 2s 跟一次 —— 每个 TTL
+    周期都刷出一串请求。空轮 (written=0) 不该失效, 否则后台线程白算一遍。
+    """
+    minute_df = pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "datetime": [datetime(2026, 8, 25, 1, 30)],
+        "open": [10.0], "high": [10.5], "low": [9.9], "close": [10.2],
+        "volume": [1000.0], "amount": [10200.0],
+    })
+    provider = _FakeCustomProvider(batch=True)
+    provider.get_intraday_batch = (
+        lambda symbols, count=300, asset_type="stock":
+        (provider.calls.update({"batch": list(symbols)}), minute_df)[1]
+    )
+    svc = _svc(tmp_path, monkeypatch, custom=provider)
+
+    invalidated: list[str | None] = []
+    import app.api.data as data_api
+    monkeypatch.setattr(
+        data_api, "invalidate_data_cache",
+        lambda table=None, **kw: invalidated.append(table),
+    )
+
+    # 真写 1 行 → 必须失效 minute
+    monkeypatch.setattr(
+        "app.services.kline_sync._write_minute_partition",
+        lambda df, d, **kw: df.height,
+    )
+    svc._run_round()
+    assert invalidated == ["minute"], f"写盘后应失效 minute, 实际 {invalidated}"
+
+    # 空轮 → 不得失效 (改不了统计, 失效只会让后台线程白算)
+    invalidated.clear()
+    monkeypatch.setattr(
+        "app.services.kline_sync._write_minute_partition",
+        lambda df, d, **kw: 0,
+    )
+    svc._run_round()
+    assert invalidated == [], f"空轮不该失效, 实际 {invalidated}"
+
+
 def test_run_round_records_error_when_burst_empty(tmp_path, monkeypatch):
     provider = _FakeCustomProvider(batch=True)
     provider.get_intraday_batch = lambda symbols, count=300, asset_type="stock": pl.DataFrame()

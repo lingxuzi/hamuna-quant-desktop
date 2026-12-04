@@ -16,6 +16,7 @@
 10. 后端按规则自选：只有当日快照条件 → `polars_expr`；含上穿/下穿/金叉/死叉、
     连续 N 日、N 日新高、前高前低、最近 N 天内出现过等任何多日比较 → `python_history_legacy`。
     跨日条件写进 `filter()` 必然失败。
+    若限定 QMT 可导出后端：多日比较改用 `matrix_native` + `valid_shift`，不生成 `filter_history()`。
 
 ## 文件结构
 
@@ -24,25 +25,14 @@
 import polars as pl
 
 META = {
-    "id": "ai_xxxxxxxxxxxx",
-    "name": "策略中文名",
-    "description": "一句话说明策略逻辑",
-    "tags": ["标签"],
-    "asset_types": ["stock"],
-    "timeframes": ["1d"],
+    "id": "ai_xxxxxxxxxxxx", "name": "策略中文名", "description": "一句话说明策略逻辑",
+    "tags": ["标签"], "asset_types": ["stock"], "timeframes": ["1d"],
     "basic_filter": {
-        "price_min": 3,
-        "price_max": 200,
-        "market_cap_min": 10e8,
-        "amount_min": 0.5e8,
-        "exclude_st": True,
-        "exclude_new_days": 30,
+        "price_min": 3, "price_max": 200, "market_cap_min": 10e8,
+        "amount_min": 0.5e8, "exclude_st": True, "exclude_new_days": 30,
     },
     "params": [],  # type: float/int/bool/select/date/string；float/int 带 min/max/step
-    "scoring": {},
-    "order_by": "score",
-    "descending": True,
-    "limit": 100,
+    "scoring": {}, "order_by": "score", "descending": True, "limit": 100,
 }
 
 EXECUTION_BACKEND = "polars_expr"
@@ -68,12 +58,9 @@ def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
 
 ## 何时使用 filter_history
 
-普通 `filter()` 只判断当日数据。规则涉及以下场景时必须使用 `filter_history(df, params) -> pl.DataFrame`：
-
-- 最近 N 天内出现过某事件。
-- 涨停后的第 X 天、上次涨停价、前高、前低。
-- 连续 N 天阴跌/阳线等时序逻辑。
-- 任何需要多日数据才能判断的条件。
+普通 `filter()` 只判断当日数据。规则涉及以下场景时必须用 `filter_history(df, params) -> pl.DataFrame`：
+最近 N 天内出现过某事件；涨停后第 X 天、上次涨停价、前高前低；连续 N 天阴跌/阳线等
+时序逻辑；以及任何需要多日数据才能判断的条件。
 
 历史窗口策略要声明：
 
@@ -110,23 +97,15 @@ enriched 只内置 ma5/10/20/30/60，没有 MA100 等其它均线：窗口内自
 ```python
 import numpy as np
 from app.backtest.matrix import (
-    MarketDataMatrix,
-    SignalMatrix,
-    make_signal_matrix,
-    matrix_feature,
+    MarketDataMatrix, SignalMatrix, make_signal_matrix, matrix_feature,
+    valid_shift as shift,  # 跨日比较按有效观测平移, 停牌行不占位
+    valid_rolling_mean,    # 自定义窗口均线; 手搓 cumsum 会差一行
 )
 
 META = {
-    "id": "custom_matrix_example",
-    "name": "矩阵示例",
-    "description": "...",
-    "asset_types": ["stock"],
-    "timeframes": ["1d"],
-    "params": [],
-    "scoring": {},
-    "order_by": "score",
-    "descending": True,
-    "limit": 100,
+    "id": "custom_matrix_example", "name": "矩阵示例", "description": "...",
+    "asset_types": ["stock"], "timeframes": ["1d"], "params": [], "scoring": {},
+    "order_by": "score", "descending": True, "limit": 100,
 }
 EXECUTION_BACKEND = "matrix_native"
 
@@ -138,26 +117,25 @@ class ExampleMatrixStrategy:
         return 60
 
     def compute_signals(self, market: MarketDataMatrix, params: dict) -> SignalMatrix:
-        entry = market.close > matrix_feature(market, "ma20")
+        ma5, ma20 = matrix_feature(market, "ma5"), matrix_feature(market, "ma20")
+        entry = (ma5 > ma20) & (shift(ma5, 1) <= shift(ma20, 1))  # 上穿
         return make_signal_matrix(market.shape, entry=entry.astype(np.uint8))
 
 MATRIX_STRATEGY = ExampleMatrixStrategy()
 ```
 
-**date 参数先转换再与 Polars Date 列比较**（JSON 值是字符串）：
+自定义窗口均线/极值一律用 `valid_rolling_mean(close, valid, N)`（另有
+`valid_rolling_max/min/std/sum`）；手搓 `np.cumsum` 差分必然差一行，报
+`operands could not be broadcast together`。内置 `ma5..ma60` 用 `matrix_feature`。
 
-```python
-from datetime import date as _date
-anchor_raw = params.get("anchor_date", "2024-01-01")
-anchor_date = _date.fromisoformat(anchor_raw) if isinstance(anchor_raw, str) else anchor_raw
-# 之后才能: pl.col("date") == anchor_date  或  pl.col("date") > anchor_date
-```
+**date 参数先转换再比较**（JSON 值是字符串）：
+`anchor = params.get("anchor_date", "2024-01-01")`，字符串时 `date.fromisoformat(anchor)`
+再与日期列比较；直接拿字符串比会永远不命中。
 
 ## minute_filter 分钟策略
 
-分钟条件使用独立入口，当前仅支持 A 股。输入是当日分钟 K 窗口，列为
-`symbol/datetime/open/high/low/close/volume/amount`，按 `symbol/datetime` 排序。
-datetime 是北京时间墙钟，volume 为手，amount 为元，价格沿用仓库的复权口径。
+仅支持 A 股。输入是当日分钟 K 窗口，列为 `symbol/datetime/open/high/low/close/volume/amount`，
+按 `symbol/datetime` 排序；datetime 是北京时间墙钟，volume 为手，amount 为元，价格沿用仓库复权口径。
 
 ```python
 import polars as pl
@@ -179,10 +157,10 @@ def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 - 返回每标的一行，含 symbol、close、last_datetime；条件公式在函数内计算。
 - 单分钟涨幅用本分钟收盘/上一分钟收盘-1；前20分钟均量用 volume.shift(1).rolling_mean(20)，分组后计算，不含当前根。
 - 窗口按标的、交易日、上下午会话分组；不足根数、零基准或缺口时不触发。
-- 运行数据可能含未完成分钟，实盘需按北京时间过滤当前分钟；回测只能使用触发时刻及以前的数据。
+- 实盘需按北京时间过滤当前分钟；回测只能用触发时刻及以前的数据。
 - 日线指标不在分钟帧中。需要日线条件时声明 META.daily_history_bars（1..250），入口增加关键字参数 daily=None；由引擎注入日线窗口。
-- 分钟 scoring 可引用函数返回的数值列，权重仍须和为1；不要直接使用分钟帧没有的日线评分字段。
-- 编写、单次执行与持续监控是不同入口：持续分钟提醒尚未接入监控中心，保存/运行成功不等于已开始监听。
+- 分钟 scoring 可引用函数返回的数值列，权重仍须和为1；不要用分钟帧没有的日线评分字段。
+- 保存/运行成功不等于已开始监听：持续分钟提醒尚未接入监控中心。
 
 ## 日线常用字段
 
@@ -208,29 +186,19 @@ def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 
 信号列是布尔值，用 `.fill_null(False)`；名字只能用下列的 (及自定义 `csg_*`/`csgi_*`)，编造的名字运行时报错。
 
-- `signal_ma_golden_5_20`: MA5 上穿 MA20
-- `signal_ma_dead_5_20`: MA5 下穿 MA20
-- `signal_ma_golden_5_60` / `signal_ma_dead_5_60`: MA5 上穿/下穿 MA60
-- `signal_ma_golden_20_60`: MA20 上穿 MA60
-- `signal_macd_golden`: MACD 金叉
-- `signal_macd_dead`: MACD 死叉
-- `signal_ma20_breakout`: 突破 MA20
-- `signal_ma20_breakdown`: 跌破 MA20
-- `signal_n_day_high`: 60 日新高
-- `signal_n_day_low`: 60 日新低
-- `signal_boll_breakout_upper`: 突破布林上轨
-- `signal_boll_breakdown_lower`: 跌破布林下轨
-- `signal_volume_surge`: 放量
-- `signal_limit_up`: 涨停
-- `signal_limit_down`: 跌停
-- `signal_limit_down_recovery`: 跌停翘板
-- `signal_broken_limit_up`: 炸板
+- 均线交叉：`signal_ma_golden_5_20` / `signal_ma_dead_5_20`（MA5 上穿/下穿 MA20）、
+  `signal_ma_golden_5_60` / `signal_ma_dead_5_60`、`signal_ma_golden_20_60`
+- MACD：`signal_macd_golden` 金叉 / `signal_macd_dead` 死叉
+- 均线突破：`signal_ma20_breakout` / `signal_ma20_breakdown`
+- 新高低：`signal_n_day_high`（60 日新高）/ `signal_n_day_low`
+- 布林：`signal_boll_breakout_upper` / `signal_boll_breakdown_lower`
+- 量价与涨跌停：`signal_volume_surge` 放量、`signal_limit_up` 涨停、
+  `signal_limit_down` 跌停、`signal_limit_down_recovery` 跌停翘板、
+  `signal_broken_limit_up` 炸板
 
-没有现成信号的条件就在 filter_history 里算指标,
-别用「缺列回退 True」兜底 (会静默变成买全市场)。
-
+没有现成信号就在 filter_history 里算, 别用「缺列回退 True」兜底 (会静默买全市场)。
 涨跌停策略优先用 `consecutive_limit_ups >= 1`。
 
 ## 不可直接引用的数据
 
-以下数据不在 enriched DataFrame 中，不能直接引用：财务数据、扩展数据、概念/行业/人气排名/资金流向、盘中分时价、五档盘口。
+不在 enriched 中, 不能引用：财务、扩展数据、概念/行业/人气排名/资金流向、盘中分时价、五档盘口。

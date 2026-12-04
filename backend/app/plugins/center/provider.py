@@ -150,6 +150,29 @@ class CenterProvider:
             headers["Authorization"] = f"Bearer {token}"
         return headers
 
+    def _available_dates(self, dataset: str) -> set[str] | None:
+        """中心现有分区日期清单 (`/v1/files/index`); 拿不到返回 None。
+
+        整文件回补前先问一次「你到底有哪些天」: 中心没有的日期逐日发 HEAD+GET
+        全是 404, 一天的浪费是 2 次请求, 一年就是 730 次。索引一次请求就换掉。
+        返回 None 表示索引不可用 (旧版中心 / 网络问题), 调用方退回盲发 ——
+        这个优化不能成为正确性依赖。
+        """
+        try:
+            resp = self._request("/v1/files/index", {"dataset": dataset})
+            if resp.status_code != 200:
+                return None
+            body = resp.json()
+        except Exception as e:  # noqa: BLE001 - 索引失败不影响主流程
+            logger.debug("center 索引 %s 不可用, 整文件盲发: %s", dataset, e)
+            return None
+        if not isinstance(body, dict):
+            return None
+        dates = body.get("dates")
+        if not isinstance(dates, list):
+            return None
+        return {str(d) for d in dates}
+
     def _request(self, path: str, params: dict) -> httpx.Response:
         """发一次 GET, 只对 /v1/minute 的并发闸 503 做退避重试, 返回原始响应。
 
@@ -367,7 +390,14 @@ class CenterProvider:
         if not symbols:
             return
         wanted = set(symbols)
+        available = self._available_dates(_canonical_dataset("minute", asset_type))
         for d in dates:
+            # 中心没有这一天就别发请求了 —— 盲发是每天 2 次 404 (HEAD + GET)。
+            # 索引不可用 (available is None) 时保持原行为, 照常尝试。
+            if available is not None and d not in available:
+                if on_day_done:
+                    on_day_done(d, False)
+                continue
             try:
                 df = self._fetch_minute_partition(d, asset_type)
             except ProviderRequestError:
@@ -400,7 +430,12 @@ class CenterProvider:
         if not symbols:
             return
         wanted = set(symbols)
+        available = self._available_dates(_canonical_dataset("daily", asset_type))
         for d in days:
+            if available is not None and d not in available:
+                if on_day_done:
+                    on_day_done(d, False)
+                continue
             try:
                 df = self._fetch_partition("daily", d, asset_type)
             except ProviderRequestError:
@@ -465,26 +500,41 @@ class CenterProvider:
                 logger.warning("center 整文件 %s 解析失败, 回退 API: %s", dataset, e)
                 return None
 
-    def _fetch_partition(
+    def _peer_partition(
         self, dataset: str, d: str, asset_type: str,
     ) -> pl.DataFrame | None:
-        """下一整块分区到临时文件, 边下边校验 sha256, 再 read_parquet。
+        """从最快的对等节点拉分区。任何问题都返回 None, 由调用方回落中心。
 
-        为什么要落临时文件: 16MB 压缩 parquet 解压后约 150MB, 多日并发读进内存会
-        撑爆客户端。下载→单文件解析→释放, 内存峰值 = 单文件。
+        dataset 已经过 `_canonical_dataset` 规范化 (daily/minute/daily_etf/
+        minute_etf/daily_index), 只处理「按日期分区」的历史数据集。单文件表
+        (除权/财务/维表) 与实时类不走这里, 直接中心。
         """
-        params = {"dataset": dataset, "date": d, **_asset_param(asset_type)}
-        resp = self._request("/v1/files", params)
-        if resp.status_code == 401:
-            # 唯一必须上抛的：配置错误，继续循环只会把每一天都失败一遍。
-            raise ProviderRequestError("中心拒绝了令牌, 检查 CENTER_TOKEN")
-        if resp.status_code == 404:
-            return None  # 中心没有这一天; 不是错误
-        if resp.status_code != 200:
-            logger.warning("center 整文件 %s/%s 返回 %d, 回退 API",
-                           dataset, d, resp.status_code)
+        if dataset not in ("daily", "minute", "daily_etf", "minute_etf", "daily_index"):
             return None
+        try:
+            from app.services.peer_source import pick_peer
+        except Exception:  # noqa: BLE001 - 选源模块出问题不该影响数据获取
+            return None
+        from app.services.peer_source import fetch_partition
 
+        base = pick_peer(dataset, d)
+        if not base:
+            return None
+        # 协议分派 (中心 /v1/files vs 从属 /api/node/files) 放在 peer_source。
+        resp = fetch_partition(base, dataset, d)
+        if resp is None or resp.status_code != 200:
+            return None
+        df = self._parquet_from_response(resp, dataset, d)
+        if df is not None:
+            from app.services.workload import workload
+
+            workload.record("peer.files.hit", "completed")
+        return df
+
+    def _parquet_from_response(
+        self, resp: httpx.Response, dataset: str, d: str,
+    ) -> pl.DataFrame | None:
+        """校验 sha256 → 落临时文件 → read_parquet。对等与中心两条路共用。"""
         expect = resp.headers.get("X-Content-SHA256", "").lower()
         h = hashlib.sha256()
         with tempfile.NamedTemporaryFile(suffix=".parquet", delete=True) as tmp:
@@ -494,17 +544,51 @@ class CenterProvider:
             tmp.flush()
             got = h.hexdigest()
             if expect and got != expect:
-                # 坏块 (传输截断 / 中心正在改写该分区)。走回退, 不写坏数据。
-                logger.warning("center 整文件 %s sha256 不符 (%s… != %s…), 回退 API",
-                               d, got[:12], expect[:12])
+                logger.warning("%s 整文件 %s sha256 不符 (%s… != %s…), 回落中心",
+                               dataset, d, got[:12], expect[:12])
                 return None
             tmp.seek(0)
             try:
-                df = pl.read_parquet(tmp.name)
+                return pl.read_parquet(tmp.name)
             except Exception as e:  # noqa: BLE001
-                logger.warning("center 整文件 %s 解析失败, 回退 API: %s", d, e)
+                logger.warning("%s 整文件 %s 解析失败, 回落中心: %s", dataset, d, e)
                 return None
-        return df
+
+    def _fetch_partition(
+        self, dataset: str, d: str, asset_type: str,
+    ) -> pl.DataFrame | None:
+        """下一整块分区到临时文件, 边下边校验 sha256, 再 read_parquet。
+
+        为什么要落临时文件: 16MB 压缩 parquet 解压后约 150MB, 多日并发读进内存会
+        撑爆客户端。下载→单文件解析→释放, 内存峰值 = 单文件。
+
+        选源顺序: 对等节点 (同网段的其它客户端, 往往同运营商更快) → 中心。
+        对等节点拿不到、校验不过、解析失败, 一律无声回落中心 —— 加速层不能
+        成为正确性依赖。
+
+        parquet 路径用规范 dataset 名 (daily_etf/minute_etf/daily_index),
+        **不用 asset 参数**: 这两条协议 (中心 /v1/files 与从属 /api/node/files)
+        都以内部名为准, 传 asset 会让对等请求拿到错资产的分区 (串数据)。
+        """
+        ds = _canonical_dataset(dataset, asset_type)
+        peer = self._peer_partition(ds, d, asset_type)
+        if peer is not None:
+            return peer
+
+        params = {"dataset": ds, "date": d}
+        resp = self._request("/v1/files", params)
+        if resp.status_code == 401:
+            # 唯一必须上抛的：配置错误，继续循环只会把每一天都失败一遍。
+            raise ProviderRequestError("中心拒绝了令牌, 检查 CENTER_TOKEN")
+        if resp.status_code == 404:
+            return None  # 中心没有这一天; 不是错误
+        if resp.status_code != 200:
+            logger.warning("center 整文件 %s/%s 返回 %d, 回退 API",
+                           ds, d, resp.status_code)
+            return None
+
+        # 坏块 (传输截断 / 中心正在改写该分区) → 返回 None 走回退, 不写坏数据。
+        return self._parquet_from_response(resp, ds, d)
 
     def get_minute(
         self,
@@ -825,6 +909,25 @@ def _asset_param(asset_type: str | None) -> dict:
     if not asset_type or asset_type == "stock":
         return {}
     return {"asset": asset_type}
+
+
+def _canonical_dataset(dataset: str, asset_type: str | None) -> str:
+    """(dataset, asset_type) → 中心内部规范数据集名。
+
+    整分区路径 (中心 /v1/files 与从属 /api/node/files) 都以内部名为准:
+    ETF 日K = daily_etf, ETF 分钟 = minute_etf, 指数日K = daily_index。
+    其余 (stock 日K/分钟、指数分钟) 原样。指数分钟是中心按 symbol 现拉的瞬态
+    数据, 没有全市场日期分区, 这里保持 "minute_index" 无对应做种目录, 由调用方
+    的 404 自然回落 — 不会串到股票分钟。
+    """
+    a = asset_type or "stock"
+    if a == "stock":
+        return dataset
+    if dataset == "daily":
+        return {"etf": "daily_etf", "index": "daily_index"}.get(a, dataset)
+    if dataset == "minute":
+        return {"etf": "minute_etf", "index": "minute_index"}.get(a, dataset)
+    return dataset
 
 
 def _zipped(prices, volumes) -> list[list[float]]:

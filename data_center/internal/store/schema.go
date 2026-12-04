@@ -30,6 +30,11 @@ const (
 	DatasetETFIntradayMin = "etf_intraday_minute" // 盘中瞬态 .etf_intraday_minute
 	DatasetInstrumentsIdx = "instruments_index"
 	DatasetInstrumentsETF = "instruments_etf"
+
+	// eltdx 汇总三表（整市场维度，无 symbol 批量语义）
+	DatasetMarketStat = "market_stat"
+	DatasetPriceLimit = "price_limit"
+	DatasetMoneyFlow  = "money_flow"
 )
 
 // MarketDatasets 是需要 asset 参数的历史数据集 → 各资产对应的内部数据集名。

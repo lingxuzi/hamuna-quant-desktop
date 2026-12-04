@@ -126,3 +126,20 @@ def test_sync_intraday_all_failed_raises(tmp_path, monkeypatch):
     monkeypatch.setattr(minute, "_WORKERS", 2)
     with pytest.raises(minute.ElTdxError):
         minute.sync_intraday(None, tmp_path, ["600519.SH", "000001.SZ"], [])
+
+
+def test_minute_depth_is_pinned_to_upstream_hard_limit():
+    """分钟窗口 = 上游硬上限, 不是可以调大的参数。
+
+    2026-12-03 实测: sh600519 / sh510050 的 1 分钟线, max_pages 从 200 加到 800
+    (翻 4 倍请求量) 返回仍是 21840 根 = 91 个交易日, 最早固定 2026-07-22;
+    anchor_date 往前锚 (2023-12 / 2024-06) 直接返回 0 根。
+
+    所以「分钟要 2 年」在现上游无法实现 —— 这个断言防止有人把 97 当成保守值
+    调大, 那只会让翻页空转、耗时翻几倍却一根不多。
+    """
+    assert minute._MINUTE_HISTORY_DAYS == 97
+    # 240 根/日 × 91 交易日 = 21840, 与实测返回根数一致
+    assert minute._MINUTE_BARS_PER_DAY == 240
+    # 窗口换算必须封顶, 传多大的 span_days 都不能超过上游上限
+    assert minute._count_for_window(10**6) == 97 * 240

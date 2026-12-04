@@ -1,7 +1,7 @@
 """访问认证 API。
 
 两套模式 (见 services/auth.mode()):
-  - center: 登录/注册委托 data_center 账号体系; 登录成功把中心 API Key 落盘。
+  - center: 登录/注册直连 tracker 账号体系; 成功把 api_key 落盘 (数据面+心跳共用)。
   - local: 本地单用户密码 (未配 CENTER_URL 时降级)。
 
 端点:
@@ -245,6 +245,11 @@ def register(req: RegisterIn, request: Request, response: Response) -> dict:
     _secrets_save({"center_api_key": acct.api_key})
     _clear_login_fails(ip)
     logger.info("center register ok: %s", acct.username)
+    # 新装客户端注册前没有 key, 启动阶段建不了网; 拿到 key 后后台补建一次。
+    from app.mesh_bootstrap import ensure_mesh_async
+    from app.services.auth import mesh_cfg_dict
+
+    ensure_mesh_async(acct.api_key, mesh_cfg_dict(acct))
     _set_session_cookie(response, auth.create_session())
     return {"ok": True, "authenticated": True, "mode": "center", "username": acct.username}
 
@@ -264,9 +269,10 @@ def _set_session_cookie(response: Response, token: str) -> None:
 
 @router.post("/logout")
 def logout(request: Request, response: Response) -> dict:
-    """注销当前会话。center 模式额外清掉中心 Key (本地数据保留)。
+    """注销当前会话。center 模式额外清掉本地 key (本地数据保留)。
 
-    登出不吊销中心 Key: 后台无人值守同步要继续用同一把 key 拉数, 吊销会连累它。
+    登出不吊销账号: key 在 tracker 上, 后台无人值守同步与做种都要继续用它,
+    真正吊销要走 tracker 管理面。
     """
     token = request.cookies.get(COOKIE_NAME)
     if token:
@@ -281,7 +287,7 @@ def logout(request: Request, response: Response) -> dict:
 def change_password(req: ChangePasswordIn, request: Request) -> dict:
     """修改密码: 需验证旧密码, 成功后所有会话失效(含当前, 需重新登录)。"""
     if auth.mode() == "center":
-        raise HTTPException(status_code=400, detail="密码由团队数据中心管理, 请到数据中心修改")
+        raise HTTPException(status_code=400, detail="密码由节点控制器账号体系管理, 请到 tracker 修改")
 
     token = request.cookies.get(COOKIE_NAME)
     if not (token and auth.is_valid_session(token)):

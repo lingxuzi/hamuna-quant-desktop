@@ -34,7 +34,6 @@ def _matrix_native_ids() -> list[str]:
         if s.execution_backend == "matrix_native"
         and not s.meta.get("research_only")
         and s.matrix_strategy is not None
-        and "FactorRank" not in type(s.matrix_strategy).__name__
     ]
 
 
@@ -85,7 +84,9 @@ def test_script_has_no_repository_imports_or_annotations(strategy_id: str) -> No
 def test_script_declares_required_constants(strategy_id: str) -> None:
     text = _build(strategy_id).decode("gbk")
     for name in ("PARAMS =", "CONFIG =", "SCORING =", "STOP_LOSS =",
-                 "MAX_HOLD_DAYS =", "MATRIX_STRATEGY ="):
+                 "MAX_HOLD_DAYS =", "TAKE_PROFIT =", "TRAILING_STOP =",
+                 "TRAILING_TAKE_PROFIT_ACTIVATE =",
+                 "TRAILING_TAKE_PROFIT_DRAWDOWN =", "MATRIX_STRATEGY ="):
         assert name in text, (strategy_id, name)
     assert 'print("[dry-run]' in text
 
@@ -104,11 +105,59 @@ def test_script_has_no_python37_syntax(strategy_id: str) -> None:
     assert ":=" not in text
 
 
+def test_qmt_script_parses_as_python36() -> None:
+    """QMT 内嵌 3.6: 导出的整份脚本 (含 shim) 必须能被 3.6 语法解析。
+
+    ``feature_version=(3, 6)`` 拦语法层面的 3.7+ 特性 (海象运算符、位置-only
+    参数、match)。注解已被 ``_strip_module`` 全剥掉, 由
+    ``test_script_has_no_repository_imports_or_annotations`` 覆盖。
+    """
+    for strategy_id in ("ma_golden_cross", "macd_golden"):
+        text = _build(strategy_id).decode("gbk")
+        ast.parse(text, feature_version=(3, 6))
+
+
 @pytest.mark.parametrize("strategy_id", ["ma_golden_cross", "macd_golden", "near_limit_up"])
 def test_script_embeds_strategy_class(strategy_id: str) -> None:
     text = _build(strategy_id).decode("gbk")
     assert "def compute_signals(" in text
     assert "matrix_feature(" in text
+
+
+def test_factor_rank_strategy_exports_and_executes(tmp_path) -> None:
+    """挖掘发布的因子排名策略必须能真的导出并执行。
+
+    回归: 渲染出的策略文件只有 ``MATRIX_STRATEGY = FactorRankResearchMatrixStrategy(...)``
+    一行, 类定义在仓库模块里, 导出剥掉 import 后会 NameError —— 脚本能过 lint
+    却一跑就崩。shim 现在同名复刻了这个类。
+    """
+    from app.strategy.factor_rank_render import render_factor_rank_strategy
+
+    data_dir = tmp_path / "data"
+    for sub in ("ai", "custom", "composite"):
+        (data_dir / "strategies" / sub).mkdir(parents=True)
+    source = render_factor_rank_strategy(
+        strategy_id="factor_rank_pub",
+        name="因子排名发布",
+        description="d",
+        scoring={"momentum_20d": 0.6, "vol_ratio_5d": 0.4},
+        directions={"momentum_20d": "high", "vol_ratio_5d": "low"},
+        basic_filter=None,
+        stop_loss=-0.08,
+        max_hold_days=20,
+    )
+    (data_dir / "strategies" / "custom" / "factor_rank_pub.py").write_text(
+        source, encoding="utf-8")
+
+    text = _build_from(data_dir, "factor_rank_pub").decode("gbk")
+    assert "class FactorRankResearchMatrixStrategy" in text
+    assert "MATRIX_STRATEGY = FactorRankResearchMatrixStrategy" in text
+    # 关键: 剥掉 import 后仍可执行, 且能实例化策略类
+    ns: dict = {}
+    exec(compile(text, "<qmt-factor-rank>", "exec"), ns)
+    assert callable(ns["_signals"])
+    strategy = ns["MATRIX_STRATEGY"]
+    assert strategy.required_warmup_bars({}) == 60
 
 
 def test_aliases_present_in_script() -> None:
@@ -147,7 +196,6 @@ def test_strip_annotations_handles_annotated_assign() -> None:
 
 @pytest.mark.parametrize("backend,strategy_id", [
     ("python_history_legacy", None),
-    ("factor_rank", "factor_rank_research"),
     ("minute_filter", None),
     ("composite", None),
 ])
@@ -217,7 +265,7 @@ def test_config_round_trips_into_script() -> None:
     assert ": true" not in text and ": false" not in text and ": null" not in text
 
 # ── 驱动层: 从生成产物里 exec 出真实函数, 验刚修过的持仓语义 ──
-_DRIVER_FUNCS = {"_held_bars", "_exit_holds", "_lots", "_ranked_entries",
+_DRIVER_FUNCS = {"_held_bars", "_exit_holds", "_trade", "_lots", "_ranked_entries",
                  "_instrument_detail", "_shares", "_stock_meta",
                  "_live_price_row", "_xt", "_fetch", "_sector_codes"}
 _DRIVER_CLASSES = {"_State"}
@@ -233,6 +281,9 @@ def _driver_ns(strategy_id: str = "ma_golden_cross") -> dict:
     ]
     ns: dict = {"np": __import__("numpy"), "STOP_LOSS": -0.07,
                 "MAX_HOLD_DAYS": 20, "CONFIG": {"amount": 10000},
+                "TAKE_PROFIT": None, "TRAILING_STOP": None,
+                "TRAILING_TAKE_PROFIT_ACTIVATE": None,
+                "TRAILING_TAKE_PROFIT_DRAWDOWN": None,
                 "xtdata": None}
     exec(compile(ast.Module(body=keep, type_ignores=[]), "<driver>", "exec"), ns)
     # 驱动层的模块级常量 (_BAR_FIELDS) 不在函数过滤器里, 单独取出
@@ -293,6 +344,93 @@ def test_exit_holds_stop_loss_by_cost() -> None:
     reasons = ns["_exit_holds"](
         market, np.zeros(1, bool), np.array([9.0]), positions, 20260102)
     assert reasons == {"600000.SH": "stop-loss"}
+
+
+def test_exit_holds_stop_loss_accepts_positive_pct() -> None:
+    """设置界面存正数 (abs/100), 种子策略写负数 —— 两种都要按 -abs 比。
+
+    只按 `pnl <= STOP_LOSS` 比, 正数 0.05 会让任何持仓 (pnl > -1) 立刻止损。
+    """
+    import numpy as np
+    ns = _driver_ns()
+    ns["STOP_LOSS"] = 0.05
+    market = _Market(["600000.SH"], [20260101, 20260102], np.zeros((2, 1)))
+    positions = {"600000.SH": {"volume": 100, "cost": 10.0}}
+    ns["_STATE"].held_since = {"600000.SH": 20260102}
+    # -1% 未到 -5%, 不该卖
+    assert ns["_exit_holds"](
+        market, np.zeros(1, bool), np.array([9.9]), positions, 20260102) == {}
+    # -6% 越过阈值
+    assert ns["_exit_holds"](
+        market, np.zeros(1, bool), np.array([9.4]), positions, 20260102) == {
+            "600000.SH": "stop-loss"}
+
+def test_exit_holds_take_profit() -> None:
+    import numpy as np
+    ns = _driver_ns()
+    ns["TAKE_PROFIT"] = 0.10
+    market = _Market(["600000.SH"], [20260101, 20260102], np.zeros((2, 1)))
+    positions = {"600000.SH": {"volume": 100, "cost": 10.0}}
+    ns["_STATE"].held_since = {"600000.SH": 20260102}
+    reasons = ns["_exit_holds"](
+        market, np.zeros(1, bool), np.array([11.5]), positions, 20260102)
+    assert reasons == {"600000.SH": "take-profit"}
+
+def test_exit_holds_trailing_stop_tracks_peak() -> None:
+    import numpy as np
+    ns = _driver_ns()
+    ns["TRAILING_STOP"] = 0.05
+    market = _Market(["600000.SH"], [20260101, 20260102], np.zeros((2, 1)))
+    positions = {"600000.SH": {"volume": 100, "cost": 10.0}}
+    ns["_STATE"].held_since = {"600000.SH": 20260101}
+    # 先涨到 +20% 记下峰值, 再回落到 +12% —— 距峰值 8 个点, 超过 5 点阈值
+    ns["_exit_holds"](market, np.zeros(1, bool), np.array([12.0]), positions, 20260101)
+    reasons = ns["_exit_holds"](
+        market, np.zeros(1, bool), np.array([11.2]), positions, 20260102)
+    assert reasons == {"600000.SH": "trailing-stop"}
+
+def test_exit_holds_trailing_take_profit() -> None:
+    import numpy as np
+    ns = _driver_ns()
+    ns["TRAILING_TAKE_PROFIT_ACTIVATE"] = 0.20
+    ns["TRAILING_TAKE_PROFIT_DRAWDOWN"] = 0.05
+    market = _Market(["600000.SH"], [20260101, 20260102], np.zeros((2, 1)))
+    positions = {"600000.SH": {"volume": 100, "cost": 10.0}}
+    ns["_STATE"].held_since = {"600000.SH": 20260101}
+    # 峰值 +30% 越过激活线, 回落到 +22% 回撤 8 点 > 5 点
+    ns["_exit_holds"](market, np.zeros(1, bool), np.array([13.0]), positions, 20260101)
+    reasons = ns["_exit_holds"](
+        market, np.zeros(1, bool), np.array([12.2]), positions, 20260102)
+    assert reasons == {"600000.SH": "trailing-take-profit"}
+
+def test_trade_clears_peak_on_sell_and_resets_on_rebuy() -> None:
+    """卖出清峰值、重新买入归零 —— 否则上一轮的 +30% 会立刻触发移动止损。
+
+    峰值清理发生在 _trade 里, 不在 _exit_holds 里, 所以必须走 _trade 验证。
+    """
+    import numpy as np
+    ns = _driver_ns()
+    ns["TRAILING_STOP"] = 0.05
+    ns["CONFIG"].update({"max_positions": 5, "live_trade": False,
+                         "strategy_name": "t", "amount": 10000})
+    ns["_STATE"].peak["600000.SH"] = 0.30
+    ns["_STATE"].held_since["600000.SH"] = 20260101
+
+    market = _Market(["600000.SH"], [20260101, 20260102], np.zeros((2, 1)))
+    last_row = np.array([10.0])
+    # 信号离场 → 卖掉 → 峰值必须随之清掉
+    ns["_positions"] = lambda C: {"600000.SH": {"volume": 100, "cost": 10.0}}
+    ns["_available_cash"] = lambda C: 1e6
+    ns["_sell"] = lambda C, code, price, volume: None
+    ns["_trade"](None, market, np.zeros(1, bool), np.ones(1, bool), last_row, 20260102)
+    assert "600000.SH" not in ns["_STATE"].peak
+
+    # 空仓再买回 → 峰值从 0 起算, 不继承上一轮
+    ns["_positions"] = lambda C: {}
+    ns["_buy"] = lambda C, code, price, cash: 10000.0
+    ns["_ranked_entries"] = lambda C, m, entry_row, score_row: ["600000.SH"]
+    ns["_trade"](None, market, np.ones(1, bool), np.zeros(1, bool), last_row, 20260102)
+    assert ns["_STATE"].peak["600000.SH"] == 0.0
 
 
 class _LegacyClient:
@@ -546,6 +684,40 @@ def _build_from(data_dir: Path, strategy_id: str) -> bytes:
         engine=engine, data_dir=data_dir, strategy_id=strategy_id,
         config={"amount": 10000, "max_positions": 5},
     )[0]
+
+
+def test_risk_overrides_reach_exported_script(tmp_path) -> None:
+    """策略设置里改的风控必须进导出脚本 —— 否则回测按 A 算、实盘按 B 卖。"""
+    data_dir, strategy_id = _install_polars_strategy(tmp_path, _POLARS_STRATEGY)
+    override_dir = data_dir / "user_data" / "strategy_overrides"
+    override_dir.mkdir(parents=True)
+    (override_dir / f"{strategy_id}.json").write_text(
+        '{"stop_loss": -0.05, "max_hold_days": 7, "take_profit": 0.25,'
+        ' "trailing_stop": 0.08, "trailing_take_profit_activate": 0.30,'
+        ' "trailing_take_profit_drawdown": 0.06}',
+        encoding="utf-8",
+    )
+    ns: dict = {}
+    exec(compile(_build_from(data_dir, strategy_id).decode("gbk"), "<qmt-risk>", "exec"), ns)
+    assert ns["STOP_LOSS"] == -0.05
+    assert ns["MAX_HOLD_DAYS"] == 7
+    assert ns["TAKE_PROFIT"] == 0.25
+    assert ns["TRAILING_STOP"] == 0.08
+    assert ns["TRAILING_TAKE_PROFIT_ACTIVATE"] == 0.30
+    assert ns["TRAILING_TAKE_PROFIT_DRAWDOWN"] == 0.06
+
+
+def test_explicit_null_risk_override_disables_risk(tmp_path) -> None:
+    """override 里显式存 null = 用户清空了风控, 不能回落源文件默认值复活。"""
+    data_dir, strategy_id = _install_polars_strategy(tmp_path, _POLARS_STRATEGY)
+    override_dir = data_dir / "user_data" / "strategy_overrides"
+    override_dir.mkdir(parents=True)
+    (override_dir / f"{strategy_id}.json").write_text(
+        '{"stop_loss": null, "take_profit": null}', encoding="utf-8")
+    ns: dict = {}
+    exec(compile(_build_from(data_dir, strategy_id).decode("gbk"), "<qmt-risk>", "exec"), ns)
+    assert ns["STOP_LOSS"] is None
+    assert ns["TAKE_PROFIT"] is None
 
 
 def test_polars_expr_strategy_exports_declared_signals(tmp_path) -> None:

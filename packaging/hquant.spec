@@ -11,7 +11,9 @@
 构建 (在项目根目录):
   cd frontend_v2 && pnpm build                  # 先构建前端到 frontend_v2/dist
   pyinstaller packaging/hquant.spec                # 产物在 dist/HQuant/
+  HQUANT_FRONTEND=lite 时改打 frontend_lite/dist-lite (精简版: 策略+回测+QMT+模拟盘)
 """
+import os
 import sys
 from importlib.util import find_spec
 from pathlib import Path
@@ -29,7 +31,9 @@ block_cipher = None
 
 # ── 资源路径基准: 项目根 (spec 文件在 packaging/ 下) ──────────────────
 ROOT = Path(SPECPATH).parent
-FRONTEND_DIST = str(ROOT / "frontend_v2" / "dist")
+# HQUANT_FRONTEND=lite 打包前端精简版; 未设置时与原来完全一致
+_FRONTEND = os.environ.get("HQUANT_FRONTEND", "v2").lower()
+FRONTEND_DIST = str(ROOT / ("frontend_lite/dist-lite" if _FRONTEND == "lite" else "frontend_v2/dist"))
 RESEARCH_TEMPLATE = str(ROOT / "backend" / "app" / "strategy" / "research")
 # 内置策略种子目录 (strategy_seeds 按路径读文本, frozen 下需落盘, 同 research)
 # 图标按平台选: Windows 用 brand/icon.ico, macOS 用 brand/icon.icns —
@@ -145,6 +149,15 @@ datas += [(str(ROOT / "frontend_v2" / "package.json"), ".")]
 datas += [(RESEARCH_TEMPLATE, "app/strategy/research")]
 # 策略种子 → app/strategy/seeds/ (启动时按路径读取种入 custom, 不进 PYZ)
 datas += [(str(ROOT / "backend" / "app" / "strategy" / "seeds"), "app/strategy/seeds")]
+
+# EasyTier 组网组件 → easytier/ (app/mesh_bootstrap.py 按 _MEIPASS/easytier 读)。
+# 按当前构建平台选二进制; CI 的 matrix.os 天然对应, 不需要显式传参。
+# 目录来源见 packaging/README-easytier.md (从官方 release 解压, 不入 Git)。
+_et_dir = ROOT / "packaging" / "easytier"
+if _et_dir.exists():
+    datas += [(str(_et_dir), "easytier")]
+else:
+    print("警告: packaging/easytier 不存在, 打出的包不含组网组件", file=sys.stderr)
 
 # ── 排除不需要的重型依赖 (主包不含 vectorbt 回测链) ──────────────────
 excludes = [

@@ -160,10 +160,25 @@ class Settings(BaseSettings):
     duckdb_memory_limit: str = "4GB"
 
     # 中心数据服务 (团队自建的统一取数服务, 见 app/plugins/center)。
-    # 客户端以数据中心为唯一内置行情源 (eltdx 已移除), 此项**必需**: 未配则启动
-    # 期硬退出 (见 app/main.py lifespan)。令牌走 CENTER_TOKEN 环境变量或设置页
-    # 写入 secrets.json (不放在这里, 避免落进 config 快照)。
-    center_url: str = ""
+    # 客户端以数据中心为唯一内置行情源 (eltdx 已移除)。令牌走 CENTER_TOKEN
+    # 环境变量或设置页写入 secrets.json (不放在这里, 避免落进 config 快照)。
+    #
+    # 默认值只在**打包桌面版**指向 EasyTier 新网段里的中心: 客户端启动时
+    # mesh_bootstrap 先建 TUN 接入 10.144.0.0/16, 所以默认值可直接用。
+    #
+    # 非打包 (开发 / 服务器 / 自建内网) 必须保持空: auth.mode() 以「center_url
+    # 是否非空」判定认证模式, 若这里给默认值, 所有自建部署都会被误判成中心模式,
+    # 本地密码模式 (AUTH_PASSWORD bootstrap / setup) 全部失效。两者用 CENTER_URL
+    # 覆盖 (pydantic-settings 环境变量优先于默认值)。
+    center_url: str = "http://10.144.0.2:3020" if _IS_FROZEN else ""
+
+    # 公网节点控制器 (tracker)。客户端向它报心跳、从它拿邻居 IP 列表,
+    # 再直连邻居整文件拉分区。与 center_url 是两件事: 中心给数据 (兜底),
+    # tracker 只告诉你「谁在线」, 不存数据也不转发数据。
+    #
+    # 打包版有默认值 (公网 VPS); 源码运行默认空 → 不报心跳、不做种, 只从中心取数,
+    # 这样开发机不会在别人的候选列表里冒出来。要联调对等时显式设 TRACKER_URL。
+    tracker_url: str = "http://116.62.181.59:42100" if _IS_FROZEN else ""
     # 已废弃: 客户端恒以 center 为内置源, 不再需要切流开关。保留字段仅为兼容
     # 旧 .env/env 变量不报错, 值不再影响路由。
     center_primary: bool = False
@@ -178,6 +193,11 @@ class Settings(BaseSettings):
 
     # 静态文件(前端 dist) — frozen: 资源目录的 static/; 非 frozen: frontend_v2/dist
     static_dir: Path = _RESOURCE_ROOT / "static" if _IS_FROZEN else (_PROJECT_ROOT / "frontend_v2" / "dist")
+
+    # 部署档位: full = 全部核心域; lite = 只留策略/回测/QMT 导出/模拟盘
+    # (见 app/main.py 的 _LITE_ROUTERS 白名单与 docs/lite-build-plan.md)。
+    # lite 只影响「注册哪些 router」与前端 dist, 不改任何数据/落盘口径。
+    profile: str = "full"
 
     @model_validator(mode="after")
     def _resolve_paths(self) -> Settings:

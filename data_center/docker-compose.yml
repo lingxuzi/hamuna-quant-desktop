@@ -21,15 +21,19 @@ services:
     environment:
       # 实时快照回源到 ingest 容器 (容器网络内固定地址, 不受 .env.center 旧值影响)
       - CENTER_REALTIME_URL=http://ingest:3019
-      # 账号库文件 (唯一写入口: 注册/吊销); 空 = 账号功能关闭
+      # 本地账号文件: 仅在未配 tracker 时作为离线开发兜底; 生产以镜像为准。
       - CENTER_ACCOUNTS=${CENTER_ACCOUNTS:-/state/accounts.json}
-      # 注册邀请码 (可选); 空 = 开放注册 (仍受客户端本机/内网门禁限制)
-      - CENTER_INVITE_CODE=${CENTER_INVITE_CODE:-}
       # 分区行数据 LRU 内存预算 (MB); 服务器 7.6G 且多容器共存, 默认 1024 保守
       - CENTER_SNAPSHOT_BUDGET_MB=${CENTER_SNAPSHOT_BUDGET_MB:-1024}
       # Go GC 软上限: LRU 预算约束"存活集", 但被淘汰切片要等 GC 才还给 OS,
       # 不设 GOMEMLIMIT 时 RSS 会冲到 ~2× 存活集。设成略高于预算即可钉住 RSS。
       - GOMEMLIMIT=${CENTER_GOMEMLIMIT:-1536MiB}
+      # 公网 tracker: 账号权威在这里。中心每 60s 拉一次账号镜像做数据面鉴权,
+      # 并以 kind=center 报心跳 (拓扑可视 + 参与选源排队)。
+      - CENTER_TRACKER_URL=${CENTER_TRACKER_URL:-}
+      - CENTER_TRACKER_TOKEN=${CENTER_TRACKER_TOKEN:-}
+      # 中心在网段内的地址, 心跳上报用; 空 = 不报到
+      - CENTER_MESH_IP=${CENTER_MESH_IP:-10.144.0.2}
     depends_on:
       ingest:
         condition: service_started

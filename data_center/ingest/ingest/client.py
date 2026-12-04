@@ -190,6 +190,38 @@ class ElTdxClient:
         page = self._guard(f"盘口 {len(full_codes)} 只", lambda c: c.quotes.get_depth, full_codes)
         return list(getattr(page, "records", ()) or ())
 
+    # ---- 市场统计 / 涨跌停价 / 资金流 ----
+    def market_stat(self) -> Any:
+        """整市场当日的涨跌家数 / 涨停家数 / 总成交额。
+
+        ★ 没有 trade_date 参数: 上游只给「当下」这一份, 历史必须每日落盘积累。
+        """
+        return self._guard("市场统计", lambda c: c.helpers.market_stat)
+
+    def daily_price_limits(self, full_codes: list[str], *, trade_date):
+        """指定交易日的涨跌停价。返回 ``.rows`` (DailyPriceLimit 列表)。
+
+        ★ 带 trade_date, 是本仓库唯一能**回填历史**的新数据源。
+        """
+        if not full_codes:
+            return []
+        table = self._guard(
+            f"涨跌停价 {len(full_codes)} 只 {trade_date}",
+            lambda c: c.helpers.stock_daily_price_limits,
+            full_codes, trade_date=trade_date,
+        )
+        return list(getattr(table, "rows", ()) or ())
+
+    def money_flow_daily(self, full_codes: list[str], *, batch_size: int = 75):
+        """当日资金流。返回各只的 ``MoneyFlowBlock`` (``.records[0]`` 是当日行)。"""
+        if not full_codes:
+            return []
+        batch = self._guard(
+            f"资金流 {len(full_codes)} 只", lambda c: c.money_flow.daily,
+            full_codes, batch_size=batch_size,
+        )
+        return list(getattr(batch, "blocks", ()) or ())
+
     def st(self) -> set[str]:
         """ST 代码集合 (本库符号格式)。latest_st 返回 SecurityCode 对象。"""
         return self._code_set("ST 清单", lambda c: c.codes.latest_st)

@@ -28,6 +28,11 @@ from app.indicators.pipeline import filter_halt_days, run_pipeline
 from app.market_time import cn_today
 from app.services import index_sync, instrument_sync, kline_sync, watchlist
 from app.services import preferences as _prefs
+from app.services.sync_window import (
+    daily_backfill_window,
+    minute_backfill_trading_days,
+    minute_needs_backfill,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -324,9 +329,18 @@ def run_now(
         # 有历史 → batch 补齐缺口。
         # 也覆盖"今天已有数据但无实时行情权限(free/none)"的降级场景:
         #   此时 start_date = latest_daily = today,batch 刷新当天日K。
-        # 完整性修复场景: start_date = min(本地最新日, 最早坏日) —
-        #   today_exists 时 latest_daily=今天, 不取 min 会漏掉坏日。
-        start_date = min(d for d in (latest_daily, stale_day) if d is not None)
+        #
+        # 两条路径的起点语义不同, 不能混:
+        #   完整性修复 (stale_day 非空): 起点 = min(本地最新日, 最早坏日)。用户
+        #     要的是"修坏掉的那几天", 顺手做 5 年回补会让一次盘中快照修复变成
+        #     5 年全市场重拉。
+        #   常规补齐: 历史不足 5 年退到 5 年前, 否则等于最新日 (只续拉增量)。
+        if stale_day is not None:
+            start_date = min(d for d in (latest_daily, stale_day) if d is not None)
+        else:
+            start_date = daily_backfill_window(
+                repo.earliest_daily_date(), latest_daily, today,
+            )[0].date()
         daily_range_start = start_date
         emit("sync_daily", 12, f"获取日K [{start_date} ~ {today}]…")
         logger.info("sync_daily: [%s ~ %s] %s", start_date, today,
@@ -346,8 +360,8 @@ def run_now(
         emit("sync_daily", 45, f"日K 完成,覆盖 {gap_days} 天")
         logger.info("sync_daily: [%s ~ %s] done, %d days", start_date, today, gap_days)
     else:
-        # 首次：无任何数据 → batch 拉 1 年
-        start_date = today - _td(days=365)
+        # 首次：无任何数据 → batch 拉满 5 年 (与数据页「补齐」同口径)
+        start_date = daily_backfill_window(None, None, today)[0].date()
         daily_range_start = start_date
         emit("sync_daily", 12, f"获取日K [{start_date} ~ {today}]…")
         logger.info("sync_daily: [%s ~ %s] initial fetch", start_date, today)
@@ -361,7 +375,7 @@ def run_now(
             end_date=_dt.combine(today, _dt.min.time()),
             on_chunk_done=_daily_chunk_progress,
         )
-        new_daily_days = 365
+        new_daily_days = (today - start_date).days
         emit("sync_daily", 45, "日K 完成")
         logger.info("sync_daily: [%s ~ %s] done", start_date, today)
     _invalidate("daily")
@@ -565,20 +579,19 @@ def run_now(
                 emit("sync_index", 88, "同步指数维表…")
                 index_count = index_sync.sync_index_instruments(repo, pull_index=True, pull_etf=False)
                 emit("sync_index", 88, f"指数维表完成,{index_count} 只")
-                index_dir = repo.store.data_dir / "kline_index_enriched"
-                index_dates = sorted(
-                    d.name[5:] for d in index_dir.glob("date=*")
-                    if d.is_dir() and d.name.startswith("date=")
-                ) if index_dir.exists() else []
-                # 数据修正模式下用传入起点; 否则用本地指数最新日期补到今天;
-                # 完整性修复时起点再提前到最早坏日 (实时写过今天的指数分区时,
-                # "最新日期=今天"会让停机日的快照/缺口永久留存)
+                # 数据修正模式下用传入起点; 完整性修复时起点 = 最早坏日;
+                # 其余情况与个股/ETF 同一套「至少 5 年」窗口 (不足 5 年从 5 年前
+                # 补起, 已满足只续拉增量)。
+                # 修复路径不能用 5 年窗口: 用户要的是"修坏掉的那几天", 顺手回补
+                # 5 年会让一次完整性修复变成 5 年全市场重拉。
                 if override_start_date:
                     index_start = override_start_date
-                else:
-                    index_start = _date.fromisoformat(index_dates[-1]) if index_dates else today - _td(days=365)
-                if index_stale_day is not None and index_start > index_stale_day:
+                elif index_stale_day is not None:
                     index_start = index_stale_day
+                else:
+                    index_start = daily_backfill_window(
+                        *repo.daily_date_range("index"), today,
+                    )[0].date()
 
                 def _index_chunk(cur: int, tot: int) -> None:
                     emit("sync_index", 88, f"指数日K批次 {cur}/{tot}",
@@ -607,11 +620,16 @@ def run_now(
                 if etf_symbols and capset.has(Cap.ADJ_FACTOR):
                     try:
                         emit("sync_index", 88, "同步 ETF 除权因子…")
-                        from datetime import datetime, timedelta
-                        adj_end = datetime.now()
+                        from app.market_time import cn_now
+                        # naive 北京墙钟: 落盘口径与 etf_adj_factor_window_start
+                        # 返回的 stored 值同口径, 混用 tz-aware 会 TypeError。
+                        adj_end = cn_now().replace(tzinfo=None)
                         adj_path = repo.store.data_dir / "adj_factor_etf" / "all.parquet"
-                        # 首次无文件时与 ETF 日K 默认一年窗口对齐, 不要只拉 30 天。
-                        history_start = adj_end - timedelta(days=365)
+                        # 首次无文件时与 ETF 日K 窗口对齐 (5 年), 不要只拉 30 天:
+                        # 因子短于日K → 窗口外的那段日K 永远是未复权价。
+                        history_start = daily_backfill_window(
+                            *repo.daily_date_range("etf"), today,
+                        )[0]
                         adj_start = index_sync.etf_adj_factor_window_start(adj_path, history_start)
                         _, affected_etfs = index_sync.sync_etf_adj_factor(
                             etf_symbols,
@@ -625,18 +643,15 @@ def run_now(
                     except Exception as e:  # noqa: BLE001
                         logger.warning("ETF adj_factor skipped: %s", e)
                         stage_errors.append(f"ETF adj_factor: {e}")
-                etf_dir = repo.store.data_dir / "kline_etf_enriched"
-                etf_dates = sorted(
-                    d.name[5:] for d in etf_dir.glob("date=*")
-                    if d.is_dir() and d.name.startswith("date=")
-                ) if etf_dir.exists() else []
+                # 同指数: 修复路径只补坏日, 常规补齐才用 5 年窗口。
                 if override_start_date is not None:
                     etf_start = override_start_date
-                else:
-                    etf_start = _date.fromisoformat(etf_dates[-1]) if etf_dates else today - _td(days=365)
-                # 同指数: 完整性修复时把 ETF 起点提前到最早坏日
-                if etf_stale_day is not None and etf_start > etf_stale_day:
+                elif etf_stale_day is not None:
                     etf_start = etf_stale_day
+                else:
+                    etf_start = daily_backfill_window(
+                        *repo.daily_date_range("etf"), today,
+                    )[0].date()
 
                 def _etf_chunk(cur: int, tot: int) -> None:
                     emit("sync_index", 88, f"ETF 日K批次 {cur}/{tot}",
@@ -679,16 +694,22 @@ def run_now(
     )
     minute_allowed = _minute_resolve_err is None
     if minute_on and minute_allowed:
-        minute_start = today - _td(days=minute_days)
+        # 本地不足源深度 (97 交易日) → 向前扩展补齐; 已够 → 按偏好天数常规增量。
+        # 只按偏好增量 (上限 30 天) 会让分钟历史永远停在首次同步的那几天。
+        need_backfill = minute_needs_backfill(repo.earliest_minute_date(), today)
+        days = minute_backfill_trading_days() if need_backfill else minute_days
+        minute_start = today - _td(days=days)
         emit("sync_minute", 90, f"获取分钟K [{minute_start} ~ {today}]…")
-        logger.info("sync_minute: [%s ~ %s] start", minute_start, today)
+        logger.info("sync_minute: [%s ~ %s] start (backfill=%s)", minute_start, today, need_backfill)
         minute_symbols = _resolve_minute_symbols(capset, repo)
         def _minute_chunk_progress(cur: int, tot: int, seg_label: str = "") -> None:
             emit("sync_minute", 90 + int(3 * cur / tot),
                  f"分钟K 批次 {cur}/{tot}" + (f" [{seg_label}]" if seg_label else ""),
                  stage_pct=int(100 * cur / tot), skip_log=True)
         written_minute = kline_sync.sync_and_persist_minute(
-            minute_symbols, repo, capset, days=minute_days,
+            minute_symbols, repo, capset, days=days,
+            extend_backward=need_backfill,
+            prefer_bulk=need_backfill,
             on_chunk_done=_minute_chunk_progress,
         )
         minute_dir = repo.store.data_dir / "kline_minute"

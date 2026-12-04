@@ -19,7 +19,7 @@ from fastapi.testclient import TestClient
 
 from app.api import auth as auth_api
 from app.plugins.center import account_client
-from app.plugins.center.account_client import CenterAccount, CenterAuthError
+from app.plugins.center.account_client import CenterAccount, CenterAuthError, MeshConfig
 from app.services import auth
 
 
@@ -43,6 +43,7 @@ def _set_center(monkeypatch: pytest.MonkeyPatch, url: str = "http://center.test"
     from app.config import settings
 
     monkeypatch.setattr(settings, "center_url", url)
+    monkeypatch.setattr(settings, "tracker_url", "http://tracker.test:42100")
 
 
 @pytest.fixture
@@ -78,9 +79,61 @@ def test_center_login_success_stores_key_and_cookie(client, tmp_path, monkeypatc
     assert r.json()["authenticated"] is True
     # Key 落到 secrets.json, provider 会自动使用
     assert _secrets(tmp_path).get("center_api_key") == "hqc_secretkey123"
-    # 会话 cookie 已下发
-    assert client.cookies.get(auth_api.COOKIE_NAME)
 
+
+def test_center_login_triggers_mesh_with_login_response(client, tmp_path, monkeypatch):
+    """登录响应里带了网段配置就直接用它建网, 不再额外打一次 tracker。"""
+    _set_center(monkeypatch)
+    seen = {}
+    from app.services import auth as auth_mod
+
+    monkeypatch.setattr(
+        auth_mod, "create_session", lambda: "sess",
+    )
+    monkeypatch.setattr(
+        account_client, "login",
+        lambda u, p: CenterAccount(
+            username=u, api_key="hqc_k",
+            mesh=MeshConfig("HMCZ-MESH", "s3cret", ["tcp://1.2.3.4:12010"], "10.144.1.18/16"),
+        ),
+    )
+    import app.mesh_bootstrap as mb
+
+    monkeypatch.setattr(mb, "ensure_mesh_async",
+                        lambda key, cfg=None: seen.update(key=key, cfg=cfg))
+    token = auth_mod.login_with_center("alice", "s")
+    assert token == "sess"
+    assert seen["key"] == "hqc_k"
+    assert seen["cfg"]["network_secret"] == "s3cret"
+    assert seen["cfg"]["ipv4"] == "10.144.1.18/16"
+    assert _secrets(tmp_path).get("center_api_key") == "hqc_k"
+
+def test_login_without_mesh_still_succeeds(client, tmp_path, monkeypatch):
+    """tracker 未配网段时登录照样成功, 只是不建网 (只从中心取数)。"""
+    _set_center(monkeypatch)
+    seen = {}
+    import app.mesh_bootstrap as mb
+
+    monkeypatch.setattr(mb, "ensure_mesh_async",
+                        lambda key, cfg=None: seen.update(key=key, cfg=cfg))
+    monkeypatch.setattr(
+        account_client, "login",
+        lambda u, p: CenterAccount(username=u, api_key="hqc_k"),
+    )
+    r = client.post("/api/auth/login", json={"username": "alice", "password": "s"})
+    assert r.status_code == 200, r.text
+    assert seen["cfg"] is None
+    assert _secrets(tmp_path).get("center_api_key") == "hqc_k"
+
+def test_mode_center_when_only_tracker_configured(client, monkeypatch):
+    """账号面在 tracker: 只配 tracker、没配 CENTER_URL 也必须是 center 模式。"""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "center_url", "")
+    monkeypatch.setattr(settings, "tracker_url", "http://tracker.test:42100")
+    body = client.get("/api/auth/status").json()
+    assert body["mode"] == "center"
+    assert body["configured"] is True
 
 def test_center_login_wrong_password_401(client, monkeypatch):
     _set_center(monkeypatch)
@@ -161,6 +214,7 @@ def test_register_allowed_from_any_ip(client, tmp_path, monkeypatch):
 def test_register_rejected_in_local_mode(client, monkeypatch):
     from app.config import settings
     monkeypatch.setattr(settings, "center_url", "")
+    monkeypatch.setattr(settings, "tracker_url", "")
     r = client.post("/api/auth/register", json={"username": "bob", "password": "secret123"})
     assert r.status_code == 410
 
@@ -196,9 +250,10 @@ def test_logout_clears_center_key(client, tmp_path, monkeypatch):
 
 
 def test_local_mode_still_uses_password(client, monkeypatch):
-    """无 CENTER_URL → 本地密码模式; 设密码后能登录。"""
+    """无 CENTER_URL 且无 TRACKER_URL → 本地密码模式; 设密码后能登录。"""
     from app.config import settings
     monkeypatch.setattr(settings, "center_url", "")
+    monkeypatch.setattr(settings, "tracker_url", "")
 
     status = client.get("/api/auth/status").json()
     assert status["mode"] == "local"

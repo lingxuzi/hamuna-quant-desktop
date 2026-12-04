@@ -16,6 +16,11 @@ from app.services.pipeline_jobs import (
     run_with_capacity,
     try_acquire_run_slot,
 )
+from app.services.sync_window import (
+    daily_backfill_window,
+    minute_backfill_trading_days,
+    minute_needs_backfill,
+)
 
 # 长时间任务专用线程池（隔离于 FastAPI 默认线程池，防止阻塞请求处理）
 _long_task_executor = _cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="long-task")
@@ -23,6 +28,9 @@ _long_task_executor = _cf.ThreadPoolExecutor(max_workers=2, thread_name_prefix="
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/pipeline", tags=["pipeline"])
+
+# 补齐的覆盖目标 (日K 10 年 / 分钟 = 源深度 97 交易日) 定义在
+# services/sync_window.py, 盘后管道与数据页按钮共用同一套窗口决策。
 
 
 @router.post("/run")
@@ -101,7 +109,7 @@ async def _submit_job(repo, quote_service, make_run, *, long_running: bool = Fal
             # 已被 reap/手动取消终止: job 状态已由 terminate() 写为 failed,
             # 拉取线程在分块回调处自行退出, 这里无需(也无法)再写状态。
             logger.warning("pipeline job %s cancelled", job_id)
-        except Exception as e:  # noqa: BLE001
+        except Exception as e:
             logger.exception("pipeline job failed")
             job_store.fail(job_id, str(e))
             invalidate_storage_cache()
@@ -136,6 +144,220 @@ async def run_adj_factor_now(request: Request) -> dict:
         repo,
         getattr(request.app.state, "quote_service", None),
         lambda progress: (lambda: daily_pipeline.run_adj_factor_sync(repo, capset, on_progress=progress)),
+    )
+
+
+@router.post("/dataset/{dataset}/run")
+async def run_dataset_sync(dataset: str, request: Request) -> dict:
+    """按单个数据集补齐 —— 数据页每一行的「补齐」按钮。
+
+    与 /run 的区别: 整条管道会把日K/除权/分钟/指数/ETF 全跑一遍, 用户只想补
+    缺的那一份时既慢又可能撞上游限流。这里只跑目标数据集, 共用同一条
+    _submit_job 链路 (单飞 / 重任务槽 / 行情暂停 / 缓存失效)。
+
+    dataset 取值与数据页表格的 key 一致:
+      daily / adj_factor / minute / index / etf / instruments / financials / enriched
+    """
+    from app.services import preferences
+
+    repo = request.app.state.repo
+    capset = request.app.state.capabilities
+    quote_service = getattr(request.app.state, "quote_service", None)
+    data_dir = repo.store.data_dir
+
+    def _need(ok: bool, msg: str) -> None:
+        if not ok:
+            raise HTTPException(status_code=400, detail=msg)
+
+    if dataset == "daily":
+        from app.data_providers.capabilities import Cap
+        _need(capset.has(Cap.KLINE_DAILY_BATCH), "日K能力不可用: 请先在 设置 → 数据源 中配置可用数据源")
+
+        def _run(progress):
+            def body():
+                from app.jobs.daily_pipeline import _refresh_single_view, _resolve_universe
+                from app.market_time import cn_today
+                from app.services import kline_sync
+                symbols = _resolve_universe(capset, repo)
+                start, end = daily_backfill_window(
+                    repo.earliest_daily_date(), repo.latest_daily_date(), cn_today(),
+                )
+                # stage_pct 是**本阶段内**的进度 0-100 (前端按它画阶段进度条),
+                # progress 是整任务百分比。两者不能混: 把阶段自己的 70% 片段
+                # 塞进 stage_pct, 阶段进度条就永远到不了 100 —— 看着像卡住。
+                progress("sync_daily", 10, f"补齐日K {len(symbols)} 只标的…", stage_pct=0)
+                written = kline_sync.sync_and_persist_daily_batch(
+                    symbols, repo, capset,
+                    start_date=start, end_date=end,
+                    on_chunk_done=lambda cur, tot: progress(
+                        "sync_daily", 10 + int(70 * cur / tot), f"日K 批次 {cur}/{tot}",
+                        stage_pct=int(100 * cur / tot), skip_log=True,
+                    ),
+                )
+                _refresh_single_view(repo, "kline_daily")
+
+                # 除权因子与日K同窗口一起补 —— 因子窗口在 run_adj_factor_sync 里
+                # 钳在本地日K起点, 只补因子永远追不上日K的深度。两个按钮互相死锁:
+                # 单点「日K补齐」因子停在旧范围, 单点「除权因子补齐」又被旧日K钳住。
+                # 补齐日K时顺手把因子拉到同一窗口, 才能一起到 10 年。
+                adj_written = 0
+                if capset.has(Cap.ADJ_FACTOR):
+                    progress("sync_adj", 80, "同步除权因子…", stage_pct=0)
+                    try:
+                        adj_written, _ = kline_sync.sync_adj_factor(
+                            symbols, repo, capset, start_time=start, end_time=end,
+                            on_chunk_done=lambda cur, tot: progress(
+                                "sync_adj", 80 + int(15 * cur / tot),
+                                f"除权因子批次 {cur}/{tot}",
+                                stage_pct=int(100 * cur / tot), skip_log=True,
+                            ),
+                        )
+                        _refresh_single_view(repo, "adj_factor")
+                    except Exception as e:  # noqa: BLE001 — 因子失败不该让日K补齐整体判失败
+                        progress("sync_adj", 95, f"除权因子同步失败: {e}")
+                        logger.warning("daily fill: adj_factor sync failed: %s", e)
+                return {
+                    "rows_written": written,
+                    "adj_rows_written": adj_written,
+                    "symbols": len(symbols),
+                }
+            return body
+
+        return await _submit_job(repo, quote_service, _run, long_running=True)
+
+    if dataset == "adj_factor":
+        from app.data_providers import custom as custom_sources
+        from app.data_providers.capabilities import Cap
+        adj_provider = preferences.get_adj_factor_provider()
+        _need(
+            capset.has(Cap.ADJ_FACTOR)
+            or custom_sources.provider_has_dataset(adj_provider, "adj_factor"),
+            "除权因子能力不可用: 请先在 设置 → 数据源 中配置可用数据源",
+        )
+        return await _submit_job(
+            repo, quote_service,
+            lambda progress: (lambda: daily_pipeline.run_adj_factor_sync(repo, capset, on_progress=progress)),
+        )
+
+    if dataset == "minute":
+        from app.api.kline import _minute_allowed
+        _need(_minute_allowed(capset), "分钟K能力不可用: 请先在 设置 → 数据源 中配置可用数据源")
+        # 数据页「补齐」的目标是补满源能给的深度 (97 交易日), 不是偏好里那 5 天。
+        # 偏好 (minute_sync_days, 上限 30) 服务于盘中增量刷新, 与这里语义不同 ——
+        # 用它当补齐窗口会让分钟历史永远只有几天。实际拉多少仍由
+        # _minute_incremental_start 决定 (本地已有的不重拉)。
+        days = minute_backfill_trading_days()
+
+        def _run(progress):
+            def body():
+                from app.jobs.daily_pipeline import _refresh_single_view, _resolve_minute_symbols
+                from app.market_time import cn_today
+                from app.services import kline_sync
+                symbols = _resolve_minute_symbols(capset, repo)
+                # 本地不足源深度 → 向前扩展; 已够 → 常规增量。不这样分, 增量模式只从
+                # 「最落后标的的末根 K」续拉, 历史缺口永远补不上。
+                need_backfill = minute_needs_backfill(repo.earliest_minute_date(), cn_today())
+                progress("sync_minute", 5, f"补齐分钟K {len(symbols)} 只标的…")
+                written = kline_sync.sync_and_persist_minute(
+                    symbols, repo, capset, days=days,
+                    extend_backward=need_backfill,
+                    # 数据页「补齐」是全市场例行补齐, 走整分区文件通道。
+                    # 是否真的走成由覆盖率闸决定 (少量标的时整文件反而慢 6 倍)。
+                    prefer_bulk=True,
+                    on_chunk_done=lambda cur, tot, seg="": progress(
+                        "sync_minute", 5 + int(90 * cur / tot), f"分钟K 批次 {cur}/{tot}",
+                        stage_pct=int(100 * cur / tot), skip_log=True,
+                    ),
+                )
+                _refresh_single_view(repo, "kline_minute")
+                return {"rows_written": written, "symbols": len(symbols), "days": days}
+            return body
+
+        # 分钟K数据量是日K的 ~240 倍, 与 /api/kline/sync_minute 同取长任务档
+        return await _submit_job(repo, quote_service, _run, long_running=True)
+
+    if dataset in ("index", "etf"):
+        from app.data_providers.capabilities import Cap
+        _need(capset.has(Cap.KLINE_DAILY_BATCH), "指数/ETF 能力不可用: 请先在 设置 → 数据源 中配置可用数据源")
+
+        def _run(progress):
+            def body():
+                from app.jobs.daily_pipeline import _refresh_single_view
+                from app.market_time import cn_today
+                from app.services import index_sync
+                # 指数与 ETF 共用 index_instruments 维表, 先确保维表就绪
+                index_sync.sync_index_instruments(repo)
+                # 指数/ETF 也是日K, 与个股同一套「至少 5 年」窗口:
+                # 不足则从 5 年前补起, 已满足只续拉增量。
+                lo, hi = repo.daily_date_range(dataset)
+                start, end = daily_backfill_window(lo, hi, cn_today())
+                if dataset == "index":
+                    progress("sync_index", 20, "补齐指数日K…")
+                    rows = index_sync.sync_and_persist_index_daily(
+                        repo, capset, start_date=start, end_date=end,
+                    )
+                    _refresh_single_view(repo, "kline_index_daily")
+                    _refresh_single_view(repo, "kline_index_enriched")
+                else:
+                    index_sync.sync_etf_instruments(repo)
+                    progress("sync_index", 20, "补齐 ETF 日K…")
+                    rows = index_sync.sync_and_persist_etf_daily(
+                        repo, capset, start_date=start, end_date=end,
+                    )
+                    # append_* 只写分区, 视图要单独刷 —— 不刷则 DuckDB 仍读旧分区清单
+                    _refresh_single_view(repo, "kline_etf_daily")
+                    _refresh_single_view(repo, "kline_etf_enriched")
+                progress("sync_index", 95, f"完成, {rows} 行")
+                return {"rows_written": rows, "dataset": dataset}
+            return body
+
+        return await _submit_job(repo, quote_service, _run, long_running=True)
+
+    if dataset == "instruments":
+        def _run(progress):
+            def body():
+                from app.jobs.daily_pipeline import _refresh_instruments_view
+                from app.services import instrument_sync
+                progress("instruments", 20, "同步标的维表…")
+                rows = instrument_sync.sync_instruments(data_dir)
+                _refresh_instruments_view(repo)
+                return {"rows_written": rows}
+            return body
+
+        return await _submit_job(repo, quote_service, _run)
+
+    if dataset == "enriched":
+        def _run(progress):
+            def body():
+                from app.indicators.pipeline import run_pipeline
+                progress("compute_enriched", 10, "重算 enriched…")
+                written = run_pipeline(
+                    on_batch_done=lambda cur, tot: progress(
+                        "compute_enriched", 10 + int(85 * cur / tot), f"计算指标 批次 {cur}/{tot}",
+                        stage_pct=int(100 * cur / tot), skip_log=True,
+                    ),
+                )
+                return {"rows_written": written}
+            return body
+
+        return await _submit_job(repo, quote_service, _run, long_running=True)
+
+    if dataset == "financials":
+        fs = getattr(request.app.state, "financial_scheduler", None)
+        _need(bool(fs), "财务数据源不可用: 请先在 设置 → 数据源 中配置可用数据源")
+        # 财务同步自带线程与防并发 (_is_syncing), 且不写 K 线 parquet —— 不占重任务槽。
+        # 进度靠轮询 /api/financials/status 的 syncing 字段, 不在这张 job 表里。
+        result = fs.trigger(None)
+        if not result.get("started"):
+            raise HTTPException(
+                status_code=409,
+                detail=result.get("reason") or "财务同步已在运行",
+            )
+        return {"started": True, "poll": "/api/financials/status"}
+
+    raise HTTPException(
+        status_code=400,
+        detail=f"未知数据集: {dataset}",
     )
 
 

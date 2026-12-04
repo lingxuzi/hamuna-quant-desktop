@@ -38,6 +38,12 @@ from ingest.store import clear_dir, table_dir, upsert_partition
 logger = logging.getLogger(__name__)
 
 _MINUTE_BARS_PER_DAY = 240
+# 上游 1 分钟线的**硬上限**, 不是我们的保守取值:
+#   2026-12-03 实测 sh600519 / sh510050, max_pages 从 200 加到 800 (翻 4 倍
+#   请求量) 返回仍是 21840 根 = 91 个交易日, 最早固定 2026-07-22; anchor_date
+#   往前锚 (2023-12 / 2024-06) 直接返回 0 根。
+# 所以「分钟要 2 年」无法实现 —— 97 已经是贴着上限取满 (91 个交易日 + 停牌
+# 冗余)。想拿更长分钟历史, 只能从现在起每天落盘往前攒, 别指望回补。
 _MINUTE_HISTORY_DAYS = 97  # 上游实测深度: 再多取只会拿到空页
 _FRAME_SYMBOLS = 200  # 每帧聚合的标的数 → StageWriter 的输入粒度
 _WORKERS = 12

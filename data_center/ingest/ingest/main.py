@@ -31,7 +31,7 @@ from ingest import autoctl, contract, fuyao, progress, schedule, store
 from ingest.client import ElTdxClient, ElTdxError
 from ingest.clock import cn_now, cn_today, is_weekend
 from ingest.fetchers import (
-    adj_factor, daily, depth5, financial, instruments, minute, shares, special,
+    adj_factor, daily, depth5, financial, instruments, market_extra, minute, shares, special,
 )
 from ingest.live import calendar, premarket, us_overnight
 
@@ -115,8 +115,14 @@ def task_daily_pipeline(client: ElTdxClient, data_dir: Path) -> dict:
     out["adj_factor"] = adj_factor.sync_adj_factor(
         client, data_dir, {"stock": u["stock"], "etf": u["etf"]})
     out.update(shares.sync_shares(client, data_dir, u["stock"]))
-    out["daily"] = daily.sync_daily(client, data_dir, {
-        "index": u["index"], "etf": u["etf"], "stock": u["stock"]})
+    # 扶摇只在股票日K上做兜底 (补 eltdx 判坏/缺失的行), 未配 key 时 fy=None。
+    fy = _fuyao_or_skip()
+    try:
+        out["daily"] = daily.sync_daily(client, data_dir, {
+            "index": u["index"], "etf": u["etf"], "stock": u["stock"]}, fy=fy)
+    finally:
+        if fy is not None:
+            fy.close()
     return out
 
 
@@ -233,6 +239,31 @@ def task_board_membership(client: ElTdxClient, data_dir: Path) -> dict:
         fc.close()
 
 
+def task_market_extra(client: ElTdxClient, data_dir: Path) -> dict:
+    """三张 eltdx 汇总表: 市场统计 / 涨跌停价 / 资金流。
+
+    合在一个任务里, 因为它们共用同一个全市场标的池, 且都是「按日落一行」——
+    拆成三个 cron 只是让调度表多三行、进度条多三段, 没有任何收益。
+
+    ★ 三者只能取当日: market_stat 上游无 trade_date; money_flow 上游只留 60 天;
+      price_limit 虽然能回填, 但日常调度只取当天 (回填走 ``backfill_price_limit``)。
+    ★ 必须在 15:00 收盘之后跑, 且要等上游把当日汇总算完。16:20 是实测安全点。
+    """
+    day = cn_today()
+    if is_weekend(day):
+        return {}
+    symbols = universe(data_dir)["stock"]
+    if not symbols:
+        logger.warning("market_extra: 股票维表为空, 跳过本轮")
+        return {}
+    progress.plan(3)
+    return {
+        "market_stat": market_extra.sync_market_stat(client, data_dir, day),
+        "price_limit": market_extra.sync_price_limit(client, data_dir, symbols, day),
+        "money_flow": market_extra.sync_money_flow(client, data_dir, symbols, day),
+    }
+
+
 TASKS = {
     "instruments": task_instruments,
     "daily_pipeline": task_daily_pipeline,
@@ -249,6 +280,7 @@ TASKS = {
     "dragon_tiger": task_dragon_tiger,
     "auction_benchmark": task_auction_benchmark,
     "board_membership": task_board_membership,
+    "market_extra": task_market_extra,
 }
 
 
@@ -328,7 +360,7 @@ def loop(client: ElTdxClient, data_dir: Path) -> None:
 #     http  通道容量 3: 盘前/美股夜盘/交易日历都是单次外部 HTTP 小请求。
 _CHANNEL = {
     "daily_pipeline": "eltdx", "instruments": "eltdx", "minute_history": "eltdx",
-    "depth_finalize": "eltdx", "shares": "eltdx",
+    "depth_finalize": "eltdx", "shares": "eltdx", "market_extra": "eltdx",
     "financial": "fuyao", "financial_history": "fuyao", "dragon_tiger": "fuyao",
     "auction_benchmark": "fuyao", "board_membership": "fuyao",
     "premarket": "http", "us_overnight": "http", "trading_calendar": "http",

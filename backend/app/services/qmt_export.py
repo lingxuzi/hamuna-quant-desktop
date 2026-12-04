@@ -23,7 +23,9 @@ from app.services import qmt_shim
 
 # 目标环境是 QMT 内嵌的 Python 3.6：没有 dataclass、没有下标式类型注解。
 _UNSUPPORTED_BACKENDS = {
-    "factor_rank": "截面因子排名策略依赖仓库的因子库与排名管线，QMT 侧无对应数据",
+    # 注意: 没有 "factor_rank" —— 因子排名策略渲染出的 EXECUTION_BACKEND 就是
+    # matrix_native (见 app/strategy/factor_rank_render.py), 不经过这个表。
+    # 它引用的 FactorRankResearchMatrixStrategy 由 qmt_shim 同名复刻提供。
     "python_history_legacy": "旧式 filter_history 策略依赖仓库的指标管线，无矩阵等价物",
     "composite": "叠加策略引用其他策略，请分别导出各子策略",
     "minute_filter": "分钟形态策略依赖当日分钟 K 分区，请用仓库内回测",
@@ -39,6 +41,29 @@ class QmtExportError(ValueError):
 
 
 # ── 策略源码处理 ─────────────────────────────────────────────────
+# 这些常量的唯一来源是 _constants(), 它已经合并了用户 override。策略源文件里
+# 的同名赋值必须剥掉 —— 导出脚本里常量块在前、策略体在后, 留着源文件的赋值
+# 会在 exec 时把 override 值覆盖回去, 于是设置里改的风控静默失效。
+_RISK_CONSTANTS = frozenset({
+    "STOP_LOSS",
+    "TAKE_PROFIT",
+    "TRAILING_STOP",
+    "TRAILING_TAKE_PROFIT_ACTIVATE",
+    "TRAILING_TAKE_PROFIT_DRAWDOWN",
+    "MAX_HOLD_DAYS",
+})
+
+
+def _is_risk_constant_assign(node: ast.stmt) -> bool:
+    """顶层 `NAME = ...` 且 NAME 是风控常量（含多重赋值 `A = B = 1`）。"""
+    if not isinstance(node, ast.Assign):
+        return False
+    return all(
+        isinstance(target, ast.Name) and target.id in _RISK_CONSTANTS
+        for target in node.targets
+    )
+
+
 def _strip_module(source: str) -> str:
     """删除仓库内部 import、剥掉所有类型注解，返回可执行源码。"""
     tree = ast.parse(source)
@@ -54,6 +79,8 @@ def _strip_module(source: str) -> str:
                 for alias in node.names
             ):
                 continue
+        elif _is_risk_constant_assign(node):
+            continue
         kept.append(_strip_node(node))
     tree.body = kept
     return ast.unparse(tree)
@@ -623,8 +650,32 @@ def _exit_holds(market, exit_row, last_row, positions, today):
             price = float(last_row[column])
             if np.isfinite(price) and info["cost"] > 0:
                 pnl = price / info["cost"] - 1.0
-                if STOP_LOSS is not None and pnl <= float(STOP_LOSS):
+                # 止损符号不统一: 种子策略写 -0.05, 策略设置界面存 abs(v)/100 = 0.05。
+                # 回测 (backtest/engine.py:981) 用的是 -abs(stop_loss_pct), 这里同口径,
+                # 否则用户在设置里填 5% 会让每只票一建仓就「止损」。
+                if STOP_LOSS is not None and pnl <= -abs(float(STOP_LOSS)):
                     reasons[code] = "stop-loss"
+                    continue
+                # 止盈 / 移动止损 / 回撤止盈: 回测 (app/backtest/strategy.py) 全都支持,
+                # 导出脚本此前一个都没有, 于是回测按止盈离场、实盘却一直持有到信号。
+                # 下面三项与回测的判定顺序一致: 固定止盈 → 移动止损 → 回撤止盈。
+                if TAKE_PROFIT is not None and pnl >= float(TAKE_PROFIT):
+                    reasons[code] = "take-profit"
+                    continue
+                peak = _STATE.peak.get(code)
+                if peak is None or pnl > peak:
+                    peak = pnl
+                    _STATE.peak[code] = peak
+                if TRAILING_STOP is not None and peak - pnl >= float(TRAILING_STOP):
+                    reasons[code] = "trailing-stop"
+                    continue
+                if (
+                    TRAILING_TAKE_PROFIT_ACTIVATE is not None
+                    and TRAILING_TAKE_PROFIT_DRAWDOWN is not None
+                    and peak >= float(TRAILING_TAKE_PROFIT_ACTIVATE)
+                    and peak - pnl >= float(TRAILING_TAKE_PROFIT_DRAWDOWN)
+                ):
+                    reasons[code] = "trailing-take-profit"
                     continue
         if MAX_HOLD_DAYS is not None:
             held = _held_bars(market, code, today)
@@ -649,6 +700,7 @@ def _trade(C, market, entry_row, exit_row, last_row, today):
             continue
         _sell(C, code, price, positions[code]["volume"])
         _STATE.held_since.pop(code, None)
+        _STATE.peak.pop(code, None)
         held.discard(code)
 
     slots = int(CONFIG["max_positions"]) - len(held)
@@ -660,6 +712,8 @@ def _trade(C, market, entry_row, exit_row, last_row, today):
         spent = _buy(C, code, price, cash_left)
         if spent > 0:
             _STATE.held_since[code] = today
+            # 建仓当日的浮盈从 0 起算, 不能继承上一轮持仓的峰值
+            _STATE.peak[code] = 0.0
             cash_left -= spent
 
 
@@ -703,6 +757,8 @@ class _State(object):
         self.exit = None
         self.last_date = None
         self.held_since = {}
+        # 持仓期内的最大浮盈 (每只票一个), 移动止损与回撤止盈都按它算回撤
+        self.peak = {}
 
 _STATE = _State()
 
@@ -811,6 +867,16 @@ def _header(strategy, strategy_id: str, meta: dict) -> str:
     return "\n".join(lines)
 
 
+def _effective_risk(overrides: dict, key: str, default):
+    """风控字段的 override 口径, 与回测 _override_value 一致。
+
+    必须区分「override 里没这个 key」与「显式存了 None」: 前者回落策略源文件
+    的默认值, 后者表示用户在设置里清空了风控。用 `overrides.get(key, default)`
+    会把显式 None 也当成缺省, 用户清空的止损会在导出脚本里复活。
+    """
+    return overrides[key] if key in overrides else default
+
+
 def _constants(strategy, config: dict, params: dict, *, signals=None) -> str:
     meta = strategy.meta
     from app.strategy.scoring import effective_scoring, effective_scoring_directions
@@ -821,6 +887,20 @@ def _constants(strategy, config: dict, params: dict, *, signals=None) -> str:
     basic_filter = dict(strategy.basic_filter or {})
     if overrides.get("basic_filter"):
         basic_filter.update(overrides["basic_filter"])
+    # 风控与回测同口径: 用户在策略设置里改的止损/最大持有日必须进导出脚本,
+    # 否则回测按 -5% 算、实盘按源文件的 -8% 卖, 两边结果对不上。
+    stop_loss = _effective_risk(overrides, "stop_loss", strategy.stop_loss)
+    max_hold_days = _effective_risk(overrides, "max_hold_days", strategy.max_hold_days)
+    take_profit = _effective_risk(overrides, "take_profit", getattr(strategy, "take_profit", None))
+    trailing_stop = _effective_risk(overrides, "trailing_stop", getattr(strategy, "trailing_stop", None))
+    ttp_activate = _effective_risk(
+        overrides, "trailing_take_profit_activate",
+        getattr(strategy, "trailing_take_profit_activate", None),
+    )
+    ttp_drawdown = _effective_risk(
+        overrides, "trailing_take_profit_drawdown",
+        getattr(strategy, "trailing_take_profit_drawdown", None),
+    )
 
     entry_defs, exit_defs = signals or ([], [])
     # 用 repr（Python 字面量）而非 json.dumps —— json 的 true/false/null 在
@@ -834,10 +914,13 @@ def _constants(strategy, config: dict, params: dict, *, signals=None) -> str:
         "SCORING_DIRECTIONS = %r" % (_literal(directions),),
         "ORDER_BY = %r" % (_literal(meta.get("order_by")),),
         "DESCENDING = %r" % bool(meta.get("descending", True)),
-        "STOP_LOSS = %r" % (strategy.stop_loss
-                            if strategy.stop_loss is not None else None),
-        "MAX_HOLD_DAYS = %r" % (strategy.max_hold_days
-                                if strategy.max_hold_days is not None else None),
+        "STOP_LOSS = %r" % (stop_loss if stop_loss is not None else None),
+        "MAX_HOLD_DAYS = %r" % (max_hold_days if max_hold_days is not None else None),
+        # 与回测 _normalize_pct 同口径: 正数小数 (0.1 = 10%)
+        "TAKE_PROFIT = %r" % (take_profit if take_profit is not None else None),
+        "TRAILING_STOP = %r" % (trailing_stop if trailing_stop is not None else None),
+        "TRAILING_TAKE_PROFIT_ACTIVATE = %r" % (ttp_activate if ttp_activate is not None else None),
+        "TRAILING_TAKE_PROFIT_DRAWDOWN = %r" % (ttp_drawdown if ttp_drawdown is not None else None),
         "WARMUP_BARS = %d" % int(config["warmup_bars"]),
         # 声明式信号（polars_expr 用）; 矩阵策略留空, 驱动层据此选分支:
         # 表达式策略的 body 里没有 MATRIX_STRATEGY, 分支体不求值所以不会 NameError

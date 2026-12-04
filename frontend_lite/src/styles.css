@@ -1,0 +1,407 @@
+/* H-Quant Lite 视觉系统
+ *
+ * 一套亮色科技皮（light-tech），按 <html data-skin> 挂载：
+ *   冷白面板、深青蓝主色、点阵底纹、1px 发丝线、2px 圆角、等宽数字
+ *
+ * 科技感来自点阵与发丝线，不来自渐变或阴影 —— 大面积渐变会让读数表看起来像
+ * 营销页。主色只承担「可点」与「当前」，光条只出现在选中项和进行中的进度上。
+ */
+
+:root {
+  --mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --sans: 'Noto Sans SC Variable', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', system-ui,
+    sans-serif;
+  --radius: 2px;
+
+  /* 尺寸令牌 —— 并排控件统一引用，避免各写一套高度 */
+  --ctl-h: 28px;
+  --ctl-h-lg: 34px;
+  --row-h: 26px;
+  --hair: 1px solid var(--line);
+
+  /* 动效曲线。出场用 --ease-out（快进慢出），状态切换用 --ease */
+  --ease: cubic-bezier(0.22, 0.61, 0.36, 1);
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* ───────── 亮色科技皮肤 ─────────
+ * 对比度实测（白底 #FFFFFF 上）：
+ *   --tx 15.8:1 · --tx-2 7.1:1 · --tx-3 5.2:1 → 三级文字都能做正文
+ *   --accent 5.6:1 → 可以做白字按钮底色，也可以直接做彩色文字
+ *   --accent-lit 2.4:1 → 只做线（选中条/进度/焦点环），做文字不合格
+ */
+:root,
+[data-skin='light-tech'] {
+  --bg: #f4f7fa;
+  --bg-2: #ffffff;
+  --bg-3: #fafcfe;
+  --bg-4: #eff4f8;
+  --line: #dee5ec;
+  --line-2: #c6d2dd;
+
+  --tx: #0d1620;
+  --tx-2: #4a5b6b;
+  --tx-3: #5d6e80;
+
+  --accent: #0b6e99;
+  --accent-tx: #ffffff;
+  --accent-lit: #00a8cc; /* 只做线，不做文字 */
+  --accent-soft: #e6f3f8; /* 选中行/悬停底 */
+
+  --up: #d8342f; /* 涨 = 红，A 股口径 */
+  --dn: #0f8b4c;
+  --ok: #0f8b4c;
+  --warn: #a96800;
+  --err: #c42828;
+
+  --grid: #eef3f7;
+  --shadow: none;
+
+  color-scheme: light;
+}
+
+/* 兼容：旧路由仍传 terminal / broker，统一落到亮色科技皮的同一套变量上。
+   删掉别名会让 `useSkin('terminal')` 的页面瞬间变成浏览器默认样式。 */
+[data-skin='terminal'],
+[data-skin='broker'] {
+  --bg: #f4f7fa;
+  --bg-2: #ffffff;
+  --bg-3: #fafcfe;
+  --bg-4: #eff4f8;
+  --line: #dee5ec;
+  --line-2: #c6d2dd;
+
+  --tx: #0d1620;
+  --tx-2: #4a5b6b;
+  --tx-3: #5d6e80;
+
+  --accent: #0b6e99;
+  --accent-tx: #ffffff;
+  --accent-lit: #00a8cc;
+  --accent-soft: #e6f3f8;
+
+  --up: #d8342f;
+  --dn: #0f8b4c;
+  --ok: #0f8b4c;
+  --warn: #a96800;
+  --err: #c42828;
+
+  --grid: #eef3f7;
+  --shadow: none;
+  --radius: 2px;
+
+  color-scheme: light;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+}
+
+body {
+  background: var(--bg);
+  color: var(--tx);
+  font: 13px/1.45 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  overflow: hidden;
+  /* 点阵底纹：科技感来自这里，不是渐变。只铺在页面底，面板盖住它 */
+  background-image: radial-gradient(circle, rgba(11, 110, 153, 0.16) 1px, transparent 1.2px);
+  background-size: 20px 20px;
+}
+
+/* ───────── 通用原子类 ───────── */
+.num {
+  font-family: var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.up {
+  color: var(--up);
+}
+.dn {
+  color: var(--dn);
+}
+.dim {
+  color: var(--tx-3);
+}
+
+.hair-b {
+  border-bottom: var(--hair);
+}
+.hair-t {
+  border-top: var(--hair);
+}
+.hair-l {
+  border-left: var(--hair);
+}
+.hair-r {
+  border-right: var(--hair);
+}
+
+.sep {
+  width: 1px;
+  height: 18px;
+  background: var(--line-2);
+  flex: 0 0 1px;
+}
+
+/* 按钮：三类尺寸全部共享高度令牌，并排必然等高 */
+.btn {
+  height: var(--ctl-h);
+  padding: 0 14px;
+  border: 1px solid var(--line-2);
+  background: transparent;
+  color: var(--tx);
+  font: inherit;
+  font-size: 12px;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  border-radius: var(--radius);
+  /* 按下立刻给回弹，松开自然回来。transition 而非 keyframes：
+     连点时不从起点重播，从当前缩放接着走 */
+  transition:
+    background 0.15s var(--ease),
+    color 0.15s var(--ease),
+    border-color 0.15s var(--ease),
+    transform 0.12s var(--ease);
+}
+.btn:active:not(:disabled) {
+  transform: scale(0.965);
+}
+.btn:hover:not(:disabled) {
+  background: var(--bg-4);
+  border-color: var(--line-2);
+}
+/* 禁用态不降整体 opacity —— 那会把文字和背景一起压暗，amber 主按钮的文字
+   塌成 1:1 对比度。改成中性灰底 + 可读的次级文字色。 */
+.btn:disabled,
+.btn.primary:disabled {
+  background: var(--bg-4);
+  border-color: var(--line);
+  color: var(--tx-3);
+  cursor: not-allowed;
+}
+.btn.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-tx);
+  font-weight: 600;
+}
+/* :hover:not(:disabled) 是 (0,3,0)，高于 .btn.primary 的 (0,2,0) —— 悬停时会把主按钮
+   背景改回灰底而文字仍是 accent-tx，对比度塌到 1.1:1。这里显式还原。 */
+.btn.primary:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: var(--accent);
+  filter: brightness(1.08);
+}
+.btn.lg {
+  height: var(--ctl-h-lg);
+}
+.btn.block {
+  width: 100%;
+}
+/* 破坏性动作。不用实心红：同一屏里「运行回测」是唯一主操作，再来一个实心红
+   按钮会抢走注意力。描边红既标明危险，又保持它在主操作之下。 */
+.btn.danger {
+  color: var(--err);
+  border-color: color-mix(in srgb, var(--err) 38%, var(--line));
+}
+.btn.danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--err) 8%, transparent);
+  border-color: var(--err);
+}
+
+/* 输入框 */
+.input {
+  height: var(--ctl-h);
+  background: var(--bg-2);
+  border: 1px solid var(--line);
+  color: var(--tx);
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 0 8px;
+  width: 100%;
+  border-radius: var(--radius);
+  outline: none;
+  transition:
+    border-color 0.15s var(--ease),
+    box-shadow 0.15s var(--ease);
+}
+.input:hover {
+  border-color: var(--line-2);
+}
+/* 焦点环用亮青做「光」，边框用主色保对比度 —— 亮青单独做 1px 边在白底上太淡 */
+.input:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(0, 168, 204, 0.16);
+}
+
+/* 开关：两端文字/底色对比度都足够。
+   轨道用凹陷灰、滑块用白色 + 细边 —— 亮皮上的实心深色块会被读成禁用态。 */
+.switch {
+  width: 34px;
+  height: 18px;
+  border: 1px solid var(--line-2);
+  background: var(--bg-4);
+  position: relative;
+  cursor: pointer;
+  flex: 0 0 auto;
+  border-radius: 9px;
+  transition:
+    background 0.18s var(--ease),
+    border-color 0.18s var(--ease);
+}
+.switch::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 12px;
+  height: 12px;
+  background: var(--bg-2);
+  border: 1px solid var(--line-2);
+  border-radius: 50%;
+  transition:
+    left 0.18s var(--ease-out),
+    border-color 0.18s var(--ease);
+}
+.switch[data-on='true'] {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.switch[data-on='true']::after {
+  left: 18px;
+  border-color: var(--accent);
+}
+
+/* 标签 / 徽标 */
+.tag {
+  font-size: 11px;
+  line-height: 15px;
+  padding: 0 4px;
+  border: 1px solid var(--line-2);
+  color: var(--tx-3);
+  white-space: nowrap;
+}
+/* QMT 是「能力」，草稿是「状态」，两者同形不同色。
+   QMT 用主色（可导出=可执行），草稿用告警色。 */
+.tag.qmt {
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  color: var(--accent);
+}
+.tag.draft {
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  color: var(--warn);
+}
+
+/* 错误条：页面内联，不弹 toast */
+.banner {
+  padding: 8px 12px;
+  border: 1px solid var(--err);
+  border-left-width: 3px;
+  background: color-mix(in srgb, var(--err) 12%, transparent);
+  color: var(--tx);
+  font-size: 12px;
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+
+/* 滚动条 */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--line-2);
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+/* ───────── 动效基座 ─────────
+ * 三处基本动效：主操作反馈、状态切换的来路、首次进入的出场。
+ * 全部走 transform / opacity / 少量颜色，不触发布局重排。
+ * 只在挂载时播放一次的关键帧（表格行、曲线）由组件控制，不在这里重复。 */
+
+/* 首次进入：面板内容自下而上落位。给容器加 .enter 即可，子项按 --i 错开 */
+@keyframes lite-rise {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.enter > * {
+  animation: lite-rise 0.42s var(--ease-out) both;
+  animation-delay: calc(var(--i, 0) * 55ms);
+}
+
+/* 表格行落位：只在首次挂载播放，切页重新挂载时才重播 —— 这正是想要的效果 */
+@keyframes lite-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* 计算中脉冲：用于「算命中…」「扫描中…」这类没有进度可读的等待 */
+@keyframes lite-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+.pulse {
+  animation: lite-pulse 1.2s ease-in-out infinite;
+}
+
+/* 进度条：宽度由 --w 驱动，进去时缓出到位。运行中再叠一道扫光。
+ * from 必须显式写 0 —— 元素本身的 width 就是终值，只写 to 会原地不动。 */
+@keyframes lite-fill {
+  from {
+    width: 0;
+  }
+  to {
+    width: var(--w);
+  }
+}
+@keyframes lite-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+/* 减少动效：时长归零而不是删规则，内容与状态一个不少。
+   进度条本身的 width 就是终值（动画只负责从 0 长过来），所以不必在这里补宽度。 */
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}

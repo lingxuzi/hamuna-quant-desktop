@@ -11,6 +11,9 @@ env/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# ===== 打包用 EasyTier 二进制 (构建前解压, 不入库) =====
+packaging/easytier/
 .coverage
 htmlcov/
 dist/
@@ -122,3 +125,13 @@ relicensing/
 data_center/.env.center
 # 账号库与状态卷 (运行时数据, 含凭证)
 data_center/state/
+.claude/plans/hamuna/
+
+# tracker 本地构建产物 (9MB 二进制, 不入库)
+data_center/tracker/hquant-tracker
+
+# 本机 skill 软链: 指向 /home/hmcz/.hamuna/skills 的绝对路径, 别人 clone 必断链
+.claude/skills/
+
+# 通达信/eltdx 运行时下载的字典与证券列表 (数 MB, 启动时重新拉)
+backend/downloads/

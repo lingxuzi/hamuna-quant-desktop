@@ -118,9 +118,8 @@ class CapabilityDenied(Exception):
 def primary_provider() -> str:
     """内置行情源: center 已加载则恒返回 "center", 否则空串。
 
-    客户端以团队数据中心为唯一内置行情源 (eltdx 内置源已移除), CENTER_URL
-    是必需项 (启动期硬校验, 见 app/main.py)。单一口径, preferences._default_provider()
-    复用本函数, 两处永不漂移。
+    客户端以团队数据中心为唯一内置行情源 (eltdx 内置源已移除)。单一口径,
+    preferences._default_provider() 复用本函数, 两处永不漂移。
     """
     from app.data_providers import custom as _custom
 

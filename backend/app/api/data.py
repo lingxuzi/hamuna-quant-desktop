@@ -433,30 +433,33 @@ def _safe_aggregate_etf_daily(repo) -> dict | None:
 
 
 def _safe_aggregate_adj_factor(repo) -> dict | None:
-    """adj_factor 视图统计,日期范围对齐日 K 覆盖区间。"""
+    """adj_factor 视图统计。
+
+    日期取**因子表自己的**真实范围, 不外借日 K 的范围:
+    因子表里有 2002 年的除权事件而日 K 只到 2025 时, 拿日 K 的 min 当
+    earliest 会把「因子其实有 23 年」显示成「只有 1 年」—— 和「1 年日 K
+    显示完整」同一类掩盖。latest 仍封顶到日 K 的 max: 因子比日 K 新没有意义。
+    """
     try:
-        # 取日 K 的日期范围作为过滤条件
-        dr = repo.execute_one(
-            "SELECT min(date), max(date) FROM kline_daily"
-        )
-        if not dr or not dr[0]:
-            return None
-        d_min, d_max = dr[0], dr[1]
         row = repo.execute_one(
             """SELECT count(*) AS rows,
                       count(DISTINCT symbol) AS symbols,
-                      count(DISTINCT trade_date) AS trading_days
-               FROM adj_factor
-               WHERE trade_date BETWEEN ? AND ?""",
-            [str(d_min), str(d_max)],
+                      count(DISTINCT trade_date) AS trading_days,
+                      min(trade_date) AS earliest,
+                      max(trade_date) AS latest
+               FROM adj_factor"""
         )
         if not row or not row[0]:
             return None
+        earliest, latest = row[3], row[4]
+        dr = repo.execute_one("SELECT max(date) FROM kline_daily")
+        if dr and dr[0] and latest and str(latest) > str(dr[0]):
+            latest = dr[0]
         return {
             "rows": int(row[0]),
             "symbols_covered": int(row[1]) if isinstance(row[1], (int, float)) else 0,
-            "earliest_date": str(d_min),
-            "latest_date": str(d_max),
+            "earliest_date": str(earliest) if earliest else None,
+            "latest_date": str(latest) if latest else None,
             "trading_days": int(row[2] or 0),
         }
     except Exception as e:  # noqa: BLE001
@@ -465,31 +468,55 @@ def _safe_aggregate_adj_factor(repo) -> dict | None:
 
 
 def _safe_aggregate_minute(repo) -> dict | None:
-    """kline_minute 统计 — 从分区目录名获取交易日数，跳过全表扫描。
+    """分钟 K 统计 — 股票 + ETF 两张表合并，日期直接读分区目录名。
 
-    分钟 K 按 date=YYYY-MM-DD 分区存储，直接数目录即可，
-    无需 count(*) / count(DISTINCT ...) 等昂贵查询。
+    分钟 K 按 date=YYYY-MM-DD 分区存储，交易日数无需 count(*) 全表扫描。
+
+    必须合并 kline_etf_minute: 只数 kline_minute 时, ETF 分钟K补了也不显示,
+    用户会以为 ETF 分钟一直是空的。
     """
-    minute_dir = repo.store.data_dir / "kline_minute"
-    if not minute_dir.exists():
-        return None
-
-    # 从 date=YYYY-MM-DD 目录名提取交易日
+    data_dir = repo.store.data_dir
     dates: list[str] = []
-    for d in minute_dir.iterdir():
-        if d.is_dir() and d.name.startswith("date="):
-            dates.append(d.name[5:])
+    latest_part: dict[str, Path] = {}
+    for table in ("kline_minute", "kline_etf_minute"):
+        table_dir = data_dir / table
+        if not table_dir.exists():
+            continue
+        table_dates: list[str] = []
+        for d in table_dir.iterdir():
+            if d.is_dir() and d.name.startswith("date="):
+                table_dates.append(d.name[5:])
+        if not table_dates:
+            continue
+        table_dates.sort()
+        dates.extend(table_dates)
+        # 标的数只读最新一个分区: 全量逐个分区读 symbol 列是 4.8s, 而状态缓存
+        # 每次失效都要重算 —— 最新分区的标的数就是当前覆盖广度。
+        latest_part[table] = table_dir / f"date={table_dates[-1]}" / "part.parquet"
 
     if not dates:
         return None
-
     dates.sort()
+
+    # symbols_covered = 各表最新分区的标的数之和 (股票 5582 + ETF 1769)。
+    symbols = 0
+    for path in latest_part.values():
+        try:
+            import polars as pl
+
+            from app.polars_guard import guarded_collect
+            symbols += guarded_collect(
+                pl.scan_parquet(path).select(pl.col("symbol").n_unique())
+            ).item()
+        except Exception as e:  # noqa: BLE001 — 统计失败不该让整个状态接口 500
+            logger.debug("minute symbols count failed for %s: %s", path, e)
+
     return {
-        "rows": 0,  # 不再查询行数
+        "rows": 0,  # 行数需全表扫描, 分钟表太大, 用 trading_days 替代
         "earliest_date": dates[0],
         "latest_date": dates[-1],
-        "symbols_covered": 0,  # 不再查询标的数
-        "trading_days": len(dates),
+        "symbols_covered": symbols,
+        "trading_days": len({*dates}),
     }
 
 

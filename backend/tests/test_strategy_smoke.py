@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from datetime import date
 from types import SimpleNamespace
+from typing import ClassVar
 
 import pytest
 
@@ -60,6 +61,7 @@ class _FakeService:
 
     latest: date | None = date(2026, 1, 5)
     context_error: Exception | None = None
+    seen_timeframes: ClassVar[list[str]] = []
 
     def __init__(self, repo):
         self.repo = repo
@@ -67,10 +69,11 @@ class _FakeService:
     def latest_date(self):
         return type(self).latest
 
-    def build_strategy_context(self, engine, as_of, strategy_ids):
+    def build_strategy_context(self, engine, as_of, strategy_ids, *, timeframe="1d"):
+        type(self).seen_timeframes.append(timeframe)
         if type(self).context_error is not None:
             raise type(self).context_error
-        return SimpleNamespace(as_of=as_of)
+        return SimpleNamespace(as_of=as_of, timeframe=timeframe)
 
 
 @pytest.fixture
@@ -78,6 +81,7 @@ def fake_service(monkeypatch):
     monkeypatch.setattr(screener_module, "ScreenerService", _FakeService)
     monkeypatch.setattr(_FakeService, "latest", date(2026, 1, 5))
     monkeypatch.setattr(_FakeService, "context_error", None)
+    monkeypatch.setattr(_FakeService, "seen_timeframes", [])
     return _FakeService
 
 
@@ -126,6 +130,22 @@ def test_matrix_zero_hits_today_but_window_has_signals_passes(fake_service, monk
     monkeypatch.setattr(smoke_module, "_window_entry_count", lambda *a, **k: 42)
     result = smoke_strategy(engine, object(), "x")
     assert result["ok"] is True
+
+
+def test_minute_backend_runs_with_minute_context(fake_service):
+    """分钟策略不再跳过: 但必须按 1m 口径装配上下文, 否则必然报缺分钟数据。"""
+    engine = _FakeEngine(backend="minute_filter", rows=[{"symbol": "600001.SH"}])
+    result = smoke_strategy(engine, object(), "x")
+    assert result["ok"] is True
+    assert result["skipped"] is None
+    assert engine.ran == ["x"]
+    assert fake_service.seen_timeframes == ["1m"]
+
+
+def test_daily_backend_uses_daily_context(fake_service):
+    engine = _FakeEngine(rows=[{"symbol": "600001.SH"}])
+    smoke_strategy(engine, object(), "x")
+    assert fake_service.seen_timeframes == ["1d"]
 
 
 def test_missing_repo_is_skipped(fake_service):
@@ -213,3 +233,25 @@ def test_save_succeeds_when_smoke_passes(tmp_path, monkeypatch):
     )
     assert saved["ok"] is True
     assert (tmp_path / "strategies" / "custom" / "custom_smoke_demo.py").exists()
+
+
+def test_run_error_message_hints_at_rolling_window_off_by_one():
+    """回归: 手搓 np.cumsum 差分算动态均线 → 形状差一行。
+
+    原文必须保留 (模型回炉要靠它定位), 但要补一句可行动的修法 ——
+    否则用户和模型都只能看着 (43,5583)/(44,5583) 猜。
+    """
+    from app.strategy.smoke import _explain_run_error
+
+    raw = "operands could not be broadcast together with shapes (43,5583) (44,5583) "
+    message = _explain_run_error(ValueError(raw))
+
+    assert raw.strip() in message
+    assert "valid_rolling_mean" in message
+    assert "cumsum" in message
+
+
+def test_run_error_message_passes_other_errors_through():
+    from app.strategy.smoke import _explain_run_error
+
+    assert _explain_run_error(ValueError("ColumnNotFoundError: _ma5")) == "ColumnNotFoundError: _ma5"

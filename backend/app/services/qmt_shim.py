@@ -726,6 +726,126 @@ def declared_signal_mask(market, definitions):
     return out
 
 
+# ── 因子排名策略（复刻 app/strategy/research/factor_rank_research.py） ──
+# 渲染出的策略文件只有 ``MATRIX_STRATEGY = FactorRankResearchMatrixStrategy(...)``
+# 一行, 类定义在仓库模块里 —— 导出时剥掉 import 后会 NameError。这里按同名
+# 复刻一份纯 numpy 实现, 内联顺序保证它在策略 body 之前求值。
+# 口径由 tests/test_qmt_shim_parity.py 的 factor_rank 用例对拍。
+class FactorRankResearchMatrixStrategy(object):
+    _MAX_FACTORS = 4
+    _VALID_DIRECTIONS = ("high", "low")
+
+    def __init__(self, scoring=None, directions=None):
+        self._scoring = _fr_validated_scoring(scoring) if scoring is not None else None
+        if directions is not None and self._scoring is not None:
+            self._directions = _fr_validated_directions(directions, self._scoring)
+        else:
+            self._directions = None
+
+    def required_fields(self):
+        return frozenset(("open", "high", "low", "close", "volume",
+                          "amount", "turnover_rate"))
+
+    def required_warmup_bars(self, params):
+        return 60
+
+    def required_fields_for_params(self, params):
+        if self._scoring is not None:
+            return frozenset(self._scoring)
+        raw = params.get("scoring")
+        if raw is None:
+            return frozenset()
+        return frozenset(_fr_validated_scoring(raw))
+
+    def compute_signals(self, market, params):
+        scoring = self._scoring or _fr_validated_scoring(params.get("scoring"))
+        directions = self._directions or _fr_validated_directions(
+            params.get("directions"), scoring)
+        entry_score = _fr_bounded_float(params.get("entry_score", 70.0), "entry_score")
+        exit_score = _fr_bounded_float(params.get("exit_score", 40.0), "exit_score")
+        top_rank = int(params.get("top_rank", 20))
+        if not 1 <= top_rank <= 100:
+            raise ValueError("top_rank must be between 1 and 100")
+        if exit_score > entry_score:
+            raise ValueError("exit_score must not exceed entry_score")
+
+        universe = np.isfinite(market.close)
+        score = build_matrix_score(
+            market, universe, scoring, "score", True,
+            fallback=np.zeros(market.shape, dtype=np.float32),
+            directions=directions,
+        )
+        entry = universe & (score >= np.float32(entry_score))
+        entry = _fr_limit_top_rank(entry, score, top_rank)
+        exit_ = universe & (score <= np.float32(exit_score))
+        return make_signal_matrix(
+            market.shape,
+            entry=entry.astype(np.uint8),
+            exit=exit_.astype(np.uint8),
+            score=score,
+            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
+            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
+            entry_signal_ids=("signal_factor_rank_entry",),
+            exit_signal_ids=("signal_factor_rank_exit",),
+        )
+
+def _fr_validated_scoring(raw):
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("factor-rank research requires a non-empty scoring mapping")
+    if len(raw) > FactorRankResearchMatrixStrategy._MAX_FACTORS:
+        raise ValueError("factor-rank research supports at most %d factors"
+                         % FactorRankResearchMatrixStrategy._MAX_FACTORS)
+    scoring = {}
+    for name, value in raw.items():
+        if not isinstance(name, str) or not name:
+            raise ValueError("scoring factor names must be non-empty strings")
+        try:
+            weight = float(value)
+        except (TypeError, ValueError):
+            raise ValueError("scoring weight for %r must be numeric" % (name,)) from None
+        if not np.isfinite(weight) or weight <= 0.0:
+            raise ValueError("scoring weight for %r must be finite and positive" % (name,))
+        scoring[name] = weight
+    return scoring
+
+def _fr_validated_directions(raw, scoring):
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise ValueError("directions must be a mapping")
+    unknown = sorted(set(raw) - set(scoring))
+    if unknown:
+        raise ValueError("directions contain factors absent from scoring: %s" % (unknown,))
+    directions = {}
+    for name, value in raw.items():
+        if value not in FactorRankResearchMatrixStrategy._VALID_DIRECTIONS:
+            raise ValueError(
+                "direction for %r must be one of %s"
+                % (name, sorted(FactorRankResearchMatrixStrategy._VALID_DIRECTIONS)))
+        directions[str(name)] = str(value)
+    return directions
+
+def _fr_bounded_float(value, name):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("%s must be numeric" % name) from None
+    if not np.isfinite(number) or not 0.0 <= number <= 100.0:
+        raise ValueError("%s must be between 0 and 100" % name)
+    return number
+
+def _fr_limit_top_rank(eligible, score, top_rank):
+    result = np.zeros(eligible.shape, dtype=bool)
+    for time_id in range(eligible.shape[0]):
+        asset_ids = np.flatnonzero(eligible[time_id])
+        if asset_ids.size <= top_rank:
+            result[time_id, asset_ids] = True
+            continue
+        order = np.argsort(-score[time_id, asset_ids], kind="stable")[:top_rank]
+        result[time_id, asset_ids[order]] = True
+    return result
+
+
 # ── 兼容别名（策略里有 ``import ... as shift`` 这类写法） ──
 shift = valid_shift
 ewm_adjust_false = valid_ewm_adjust_false

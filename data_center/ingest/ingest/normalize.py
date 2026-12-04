@@ -113,6 +113,41 @@ def daily_frame(rows: list[dict], schema: dict) -> pl.DataFrame:
     return filter_halt_days(df)
 
 
+def invalid_price_mask(df: pl.DataFrame) -> pl.Series:
+    """日K 非法行的布尔掩码 (True = 坏)。
+
+    只判**数学不变量**, 不判行情合理性 —— 一切以上游为准:
+      1. 非正价 / 非有限值;
+      2. 最高最低与开收不自洽 (low <= open/close <= high 不成立)。
+
+    ★ 不设振幅阈值: 新股上市首日无涨跌幅限制、科创板 ±20%, 任何「涨太多」的
+    推断都可能误杀真实行情。客户端 ``data_integrity._daily_validation`` 也只有
+    上面两条, 中心与它严格同口径 —— 判据一致, 才不会「中心放行一行, 客户端
+    拒绝整个分区」的死循环。
+
+    ★ 为什么要它: 上游 eltdx 对**极少数**板块指数长期返回错位价。实测全 1678
+    只指数只有 10 只中招 (880005/880006/880015/880016/880035/880036/880045/
+    880046/880075/880076), 完整历史 5% 的日子是坏行, 2016 年就有。典型值
+    ``open=0.01 high=436 low=1 close=426``, 逐日随机跳变, 但**能通过停牌过滤**
+    (open/high 非零, volume 非零)。这类行一旦落盘就分发给所有客户端, 客户端
+    完整性自检随后判「数据源仍异常」拒绝入库 —— 取数→判坏→再取数 的死循环,
+    正是 issue 现场。
+
+    只判「这一行是否自洽」, 不判「这只标的该不该存在」: 整只坏标的会因此变成
+    大量缺日 (那是数据缺失, 客户端能如实展示), 而不是一堆假行情。
+    """
+    if df.is_empty() or not {"open", "high", "low", "close"}.issubset(df.columns):
+        return pl.Series([], dtype=pl.Boolean)
+    prices = [pl.col(c) for c in ("open", "high", "low", "close")]
+    high, low = pl.col("high"), pl.col("low")
+    bad = (
+        pl.any_horizontal(*(p.is_null() | ~p.is_finite() | (p <= 0) for p in prices))
+        | (high < pl.max_horizontal(pl.col("open"), pl.col("close"), low))
+        | (low > pl.min_horizontal(pl.col("open"), pl.col("close"), high))
+    )
+    return df.select(bad.fill_null(True).alias("bad"))["bad"]
+
+
 def symbol_to_eltdx(symbol: str) -> str:
     """``600519.SH`` → ``sh600519``。非法格式抛 ValueError (不猜市场)。
 

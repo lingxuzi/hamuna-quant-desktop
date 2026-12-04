@@ -33,6 +33,7 @@ from app.api import (
     kline,
     lab,
     news,
+    node_files,
     lots,
     market_recap,
     mining,
@@ -100,15 +101,17 @@ async def _application_lifespan(app: FastAPI):
         __version__,
     )
 
-    # 硬校验: 团队数据中心是客户端唯一内置行情源 (eltdx 已移除), CENTER_URL
-    # 是必需项。未配置直接退出, 不做「无中心也能开机但不取数」的温和降级 ——
-    # 那会让用户以为在用本地源, 实际全市场取数失败却不易察觉。
-    if not (settings.center_url or "").strip():
-        logger.error(
-            "CENTER_URL 未配置: 本客户端以团队数据中心为唯一行情源, 必须在 "
-            ".env 或环境变量中设置 CENTER_URL (如 http://10.126.126.18:3020)。",
-        )
-        raise SystemExit(2)
+    # 不再硬校验 CENTER_URL: 客户端只配 tracker 地址即可注册入网, 登录响应会
+    # 带网段配置; 中心地址由网段内固定地址决定。自建单机 (local 模式) 两者都空,
+    # 走本地密码, 用本地数据源, 不需要为缺一个中心地址而拒绝启动。
+    if not (settings.center_url or "").strip() and not (settings.tracker_url or "").strip():
+        logger.info("未配置 CENTER_URL / TRACKER_URL: 以本地模式运行")
+
+    # 节点心跳: 向公网 tracker 报到, 让同网段的其它客户端能发现本机的数据。
+    # 不在网段内 (没建 TUN) 或 tracker 不可达时静默跳过, 不影响取数。
+    from app.services import node_agent
+
+    node_agent.start()
 
     # 同步路由线程池容量: Starlette 默认 40, 本地多标签页/自动刷新与长计算
     # 路由并存时容易排队。调大只影响空闲线程上限 (按需创建), 无常驻代价。
@@ -479,6 +482,24 @@ async def _application_lifespan(app: FastAPI):
                     logger.info("matrix cache prewarm skipped: no stock enriched data")
                     return
 
+                # 当天分区在收盘前会被实时刷新反复重写, 世代持续变化: 以当天为 end
+                # 建不出稳定快照, prewarm 读 5 年矩阵耗时长、读完必然撞换代
+                # (EnrichedGenerationUnavailableError)。退到前一交易日, 只预热已
+                # 定稿的历史前缀。收盘后 / 非交易日当天不再变, 保留最新日。
+                from app.market_time import is_day_still_live, previous_trading_day
+
+                if is_day_still_live(latest):
+                    prev = previous_trading_day(repo.store.data_dir, latest)
+                    if prev is None:
+                        logger.info(
+                            "matrix cache prewarm skipped: only live day %s has data", latest,
+                        )
+                        return
+                    logger.info(
+                        "matrix cache prewarm: %s still live, warming through %s", latest, prev,
+                    )
+                    latest = prev
+
                 with shared_heavy_job_limiter.slot(
                     "exclusive",
                     cancel_event=matrix_prewarm_owner.cancel_event,
@@ -597,6 +618,9 @@ async def _application_lifespan(app: FastAPI):
         from app.services.quote_service import shutdown_delivery_executors
 
         shutdown_delivery_executors()
+        from app.services import node_agent
+
+        node_agent.stop()
         logger.info("shutdown")
 
 
@@ -662,7 +686,9 @@ app.add_middleware(
 # 白名单: /api/auth/* (设密码/登录本身)、/health 等探活、/api/internal 两个取数
 # 端点 (同机 Go 分发进程无会话 cookie, 端点内按 peer 地址自行校验本机/内网)。
 # 内部端点按精确路径列, 不用前缀 —— 前缀会让将来新增的 /api/internal/* 默认裸奔。
-_AUTH_WHITELIST_PREFIX = ("/api/auth/",)
+# /api/node/ 是节点做种端点: 调用方是网段内的其它客户端 (无会话 cookie),
+# 鉴权由端点自身按来源 IP 判定 (非网段 403), 不走会话/Token 通道。
+_AUTH_WHITELIST_PREFIX = ("/api/auth/", "/api/node/")
 _AUTH_WHITELIST_EXACT = (
     "/health",
     "/api/health",
@@ -758,53 +784,94 @@ async def auth_middleware(request: Request, call_next):
 
 
 # 路由
-app.include_router(core_router)
-app.include_router(auth_api.router)
-app.include_router(kline.router)
-app.include_router(watchlist.router)
-app.include_router(screener.router)
-app.include_router(backtest.router)
-app.include_router(factors.router)
-app.include_router(definitions.router)
-app.include_router(mining.router)
-app.include_router(guardian.router)
-app.include_router(lab.router)
-app.include_router(intraday.router)
-app.include_router(indices.router)
-app.include_router(etf.router)
-app.include_router(overview.router)
-app.include_router(pages_admin.router)
-app.include_router(paper.router)
-app.include_router(abnormal.router)
-app.include_router(regime.router)
-app.include_router(analysis.router)
-app.include_router(pipeline.router)
-app.include_router(position_policies.router)
-app.include_router(data.router)
-app.include_router(ext_data.router)
-app.include_router(ext_pages.router)
-app.include_router(task_registry.router)
-app.include_router(financials.router)
-app.include_router(stock_analysis.router)
-app.include_router(market_recap.router)
-app.include_router(settings_api.router)
-app.include_router(upgrade_guard_api.router)
-app.include_router(strategy.router)
-app.include_router(signals.router)
-app.include_router(monitor_rules.router)
-app.include_router(config_backup.router)
-app.include_router(import_center.router)
-app.include_router(lots.router)
-app.include_router(alerts.router)
-app.include_router(news.router)
-app.include_router(events.router)
-app.include_router(rps.router)
-app.include_router(sector_rotation.router)
-# 中心服务的本机取数端点 (仅同机 Go 进程用, 端点内自行校验来源)
-app.include_router(internal_raw.router)
+#
+# lite 档白名单: 策略 / 回测 / QMT 导出 / 模拟盘 四块能力的最小依赖闭包。
+# 依赖不是凭直觉列的 —— 回测页 (StrategyBacktest.tsx) 挂载即发 watchlist /
+# position-policies / factors / factor-columns / instrument-search 五个请求,
+# 缺任何一个都会让页面报错。模拟盘 (paper/Page.tsx) 还要 screener-strategies
+# 与 backtest-candidates。改动此表前后都跑 tests/test_lite_profile.py。
+_LITE_ROUTERS = frozenset({
+    "core", "auth", "kline", "watchlist", "screener", "backtest", "factors",
+    "definitions", "paper", "data", "settings", "strategy", "signals",
+    "position_policies", "pipeline", "task_registry", "upgrade_guard",
+    "config_backup", "events",
+    # 财务: lite 的因子库保留了「财务」组 7 个因子 (pb_latest / roe_latest …,
+    # 见 factors/registry.py), 这些因子在回测里依赖 data/financials/*.parquet。
+    # 裁掉本 router 会让它们恒为 null 且用户无从补齐 —— 留下的是半截功能。
+    # 财务源不可用时 /api/financials/status 返回 available=False, 前端据此隐藏入口。
+    "financials",
+})
+
+_ROUTERS = {
+    "core": core_router,
+    "auth": auth_api.router,
+    "kline": kline.router,
+    "watchlist": watchlist.router,
+    "screener": screener.router,
+    "backtest": backtest.router,
+    "factors": factors.router,
+    "definitions": definitions.router,
+    "mining": mining.router,
+    "guardian": guardian.router,
+    "lab": lab.router,
+    "intraday": intraday.router,
+    "indices": indices.router,
+    "etf": etf.router,
+    "overview": overview.router,
+    "pages_admin": pages_admin.router,
+    "paper": paper.router,
+    "abnormal": abnormal.router,
+    "regime": regime.router,
+    "analysis": analysis.router,
+    "pipeline": pipeline.router,
+    "position_policies": position_policies.router,
+    "data": data.router,
+    "ext_data": ext_data.router,
+    "ext_pages": ext_pages.router,
+    "task_registry": task_registry.router,
+    "financials": financials.router,
+    "stock_analysis": stock_analysis.router,
+    "market_recap": market_recap.router,
+    "settings": settings_api.router,
+    "upgrade_guard": upgrade_guard_api.router,
+    "strategy": strategy.router,
+    "signals": signals.router,
+    "monitor_rules": monitor_rules.router,
+    "config_backup": config_backup.router,
+    "import_center": import_center.router,
+    "lots": lots.router,
+    "alerts": alerts.router,
+    "news": news.router,
+    "events": events.router,
+    "rps": rps.router,
+    "sector_rotation": sector_rotation.router,
+    # 中心服务的本机取数端点 (仅同机 Go 进程用, 端点内自行校验来源)
+    "internal_raw": internal_raw.router,
+    # 节点做种端点 (仅网段内可访问, 端点内自行校验来源)
+    "node_files": node_files.router,
+}
+
+_IS_LITE = settings.profile == "lite"
+for _name, _router in _ROUTERS.items():
+    if _IS_LITE and _name not in _LITE_ROUTERS:
+        logger.info("lite profile: 跳过 router %s", _name)
+        continue
+    app.include_router(_router)
+del _name, _router
 
 # 二次开发路由与小粒度策略在所有核心路由后注册, 禁止覆盖核心路径。
-extension_registry, extension_load_errors = configure_backend_extensions(app)
+# lite 下整段跳过: 源码扩展发现依赖 static_dir.parent/src/custom (lite 没有),
+# 且 lite 不承诺扩展点契约, 少一层启动期不确定性。
+if _IS_LITE:
+    # lite 只装「绑定策略自动跟单」(paper_execution) 一个扩展 —— 它属于模拟盘
+    # 四块功能之一, 且依赖全在 lite 已保留的模块里 (screener/definitions/
+    # strategy/resource_bundle), 不依赖任何被裁掉的 router。
+    # 其余扩展一律不发现: 扩展点是核心域契约, lite 不承诺。
+    extension_registry, extension_load_errors = configure_backend_extensions(
+        app, only=frozenset({"paper_execution"}),
+    )
+else:
+    extension_registry, extension_load_errors = configure_backend_extensions(app)
 app.state.extension_registry = extension_registry
 app.state.extension_load_errors = extension_load_errors
 

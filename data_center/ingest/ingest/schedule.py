@@ -12,6 +12,7 @@ interval 型任务在窗口内每秒轮询、窗口外等下一个窗口。
   | instruments | 工作日 09:10 | cron |
   | daily_pipeline | 工作日 15:35 | cron (含除权因子 + 历史股本) |
   | depth_finalize | 工作日 16:30 | cron |
+  | market_extra | 工作日 16:20 | cron (市场统计/涨跌停价/资金流) |
   | minute_intraday | 09:25–15:05 每 60s | interval |
   | premarket | 每 60s (全天) | interval |
   | us_overnight | 每 30s (全天) | interval |
@@ -57,6 +58,9 @@ TASKS: tuple[Task, ...] = (
     # 榜单/竞价当天发布, 16:15 后抓; 概念行业变动慢, 每日跑靠幂等 (内容未变不写)。
     Task("dragon_tiger", "cron", at=dtime(16, 15)),
     Task("auction_benchmark", "cron", at=dtime(16, 15)),
+    # 汇总三表 (市场统计/涨跌停价/资金流): 需要 15:00 收盘后上游把当日汇总算完。
+    # 16:20 是实测安全点, 排在 depth_finalize(16:30) 之前不与它抢 eltdx 通道。
+    Task("market_extra", "cron", at=dtime(16, 20)),
     Task("financial", "cron", at=dtime(16, 45)),
     Task("board_membership", "cron", at=dtime(16, 50)),
     # 盘后全量核验重修: 重拉 97 天全市场分钟并 merge-upsert, 补齐盘中增量补不到

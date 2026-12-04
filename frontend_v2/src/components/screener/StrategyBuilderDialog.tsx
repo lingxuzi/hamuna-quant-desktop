@@ -95,7 +95,17 @@ const DIRECTIONS = [
   { value: 'monitor', label: '监控' },
 ]
 
-type ExecutionBackend = 'auto' | 'polars_expr' | 'python_history_legacy' | 'matrix_native' | 'minute_filter'
+// auto_qmt = 受限自选: 只在 QMT 可导出的 polars_expr / matrix_native 之间挑。
+type ExecutionBackend = 'auto' | 'auto_qmt' | 'polars_expr' | 'python_history_legacy' | 'matrix_native' | 'minute_filter'
+
+/** 执行后端档位。两处按钮组共用这一份, 免得两处漏改一个档。 */
+const BACKEND_OPTIONS: { value: ExecutionBackend; label: string }[] = [
+  { value: 'auto', label: '自动选择' },
+  { value: 'auto_qmt', label: '自动(QMT)' },
+  { value: 'polars_expr', label: 'Polars 表达式' },
+  { value: 'matrix_native', label: '矩阵原生' },
+  { value: 'minute_filter', label: '一分钟策略' },
+]
 
 // ===== 组件 =====
 
@@ -256,8 +266,12 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
   const [strategyId, setStrategyId] = useState('')
   const [source, setSource] = useState<'ai' | 'custom'>('ai')
   const [validated, setValidated] = useState(false)
+  // 实跑结论: null = 还没跑过 (手动改代码后重置), true/false = 生成期回炉后的结果。
+  // 代码一改就作废 —— 通过的是那一版代码, 不是这份文本。
+  const [testPassed, setTestPassed] = useState<boolean | null>(null)
 
   const [error, setError] = useState('')
+
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
   const [aiStatus, setAiStatus] = useState<{ configured: boolean } | null>(null)
@@ -273,7 +287,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
   const resetDraftState = useCallback(() => {
     setStep(1); setTab('ai'); setName(''); setDescription(''); setDirection('long')
     setExecutionBackend('auto'); setRules(''); setCode(''); setInstruction('')
-    setPreviewTab('params'); setStrategyId(''); setSource('ai'); setValidated(false); setError('')
+    setPreviewTab('params'); setStrategyId(''); setSource('ai'); setValidated(false); setTestPassed(null); setError('')
     setIterateEnabled(false); setIterateRounds([]); setIterateDraftId('')
     iterateSavedCodeRef.current = ''
   }, [])
@@ -363,16 +377,33 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
 
   const selectExecutionBackend = (backend: ExecutionBackend) => {
     setExecutionBackend(backend)
+    // auto_qmt 不是可落地的代码后端, 没有骨架 —— 当它换代码会把用户写的东西清空
+    if (backend === 'auto_qmt') return
     if (tab === 'custom' && (!code || Object.values(templates).includes(code))) {
       setCode(templates[backend] ?? '')
     }
   }
 
+  /** 两处「执行后端」按钮组共用: 只有色调不同, 档位与选中态必须一致。 */
+  const backendButtons = (tone: 'amber' | 'accent') =>
+    BACKEND_OPTIONS.map((o) => {
+      const on = executionBackend === o.value
+      const state = on
+        ? tone === 'amber' ? 'border-amber-400/40 bg-amber-400/10 text-amber-400' : 'border-accent/40 bg-accent/10 text-accent'
+        : tone === 'amber' ? 'border-border bg-base text-muted hover:border-amber-400/30' : 'border-border bg-base text-muted'
+      return (
+        <button key={o.value} type="button" aria-pressed={on} onClick={() => selectExecutionBackend(o.value)}
+          className={'ctl ctl-sm ctl-btn px-1.5' + (o.value === 'minute_filter' ? ' focus-visible:ring-2 focus-visible:ring-accent' : '') + ' ' + state}>
+          {o.label}
+        </button>
+      )
+    })
+
   // Step 1: 生成
   const handleGenerate = async () => {
     if (!name.trim() || !rules.trim()) return
     if (!aiStatus?.configured) { setError('AI 未配置，请在设置页面配置接口密钥'); return }
-    setLoading(true); setError(''); setCode(''); setValidated(false); setIterateRounds([]); setIterateDraftId('')
+    setLoading(true); setError(''); setCode(''); setValidated(false); setTestPassed(null); setIterateRounds([]); setIterateDraftId('')
     try {
       if (iterateEnabled) {
         // AI 迭代: 生成 → 回测 → 诊断 → 修改 闭环, 草稿已由后端落盘
@@ -385,6 +416,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
         setStrategyId(result.draft_strategy_id); setSource('ai')
         setIterateDraftId(result.draft_strategy_id); setIterateRounds(result.rounds ?? [])
         setStep(2); setValidated(true)
+        setTestPassed(result.smoke ? Boolean(result.smoke.ok) : null)
         // 实跑失败: 草稿在真实行情上跑不通, 明确告知用户再修, 别直接发布
         if (result.smoke && !result.smoke.ok) {
           setError('策略实跑失败：' + (result.smoke.issues?.[0]?.message ?? '未知错误'))
@@ -409,6 +441,12 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
         if (!finalResult) throw new Error('AI 未返回策略结果')
         if (!finalResult.valid) { setError(finalResult.error ?? '生成失败'); return }
         setCode(finalResult.code); setStep(2); setValidated(true)
+        setTestPassed(finalResult.smoke ? Boolean(finalResult.smoke.ok) : null)
+        // 实跑没过但静态校验通过: 生成期回炉几轮还是跑不通, 当场说清楚,
+        // 别等用户点保存才被 smoke 拦下。
+        if (finalResult.smoke && !finalResult.smoke.ok) {
+          setError('实跑失败：' + (finalResult.smoke.issues?.[0]?.message ?? '未知错误'))
+        }
         const genDesc = parseMetaField(finalResult.code, 'description')
         const genRules = parseRules(finalResult.code)
         if (genDesc) setDescription(genDesc)
@@ -423,7 +461,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
   // Step 2: AI 修改
   const handleModify = async () => {
     if (!instruction.trim() || !code) return
-    setLoading(true); setError(''); setValidated(false)
+    setLoading(true); setError(''); setValidated(false); setTestPassed(null)
     try {
       let draft = ''
       let finalResult: any = null
@@ -440,6 +478,10 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
       if (!finalResult) throw new Error('AI 未返回策略结果')
       if (!finalResult.valid) { setError(finalResult.error ?? '修改失败'); return }
       setCode(finalResult.code); setInstruction(''); setValidated(true)
+      setTestPassed(finalResult.smoke ? Boolean(finalResult.smoke.ok) : null)
+      if (finalResult.smoke && !finalResult.smoke.ok) {
+        setError('实跑失败：' + (finalResult.smoke.issues?.[0]?.message ?? '未知错误'))
+      }
       const genDesc = parseMetaField(finalResult.code, 'description')
       const updatedRules = parseRules(finalResult.code)
       if (genDesc) setDescription(genDesc)
@@ -451,7 +493,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
   const handleValidateCode = async () => {
     const draftCode = code
     if (!draftCode.trim()) return
-    setLoading(true); setError('')
+    setLoading(true); setError(''); setTestPassed(null)
     try {
       const id = strategyId || resolveStrategyId(tab === 'custom' ? 'custom' : 'ai')
       setStrategyId(id)
@@ -639,10 +681,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
                 <div>
                   <span className="text-[10px] text-muted/50 uppercase tracking-wider mb-1.5 block">执行后端</span>
                   <div className="flex flex-wrap gap-1">
-                    <button type="button" aria-pressed={executionBackend === 'auto'} onClick={() => selectExecutionBackend('auto')} className={'ctl ctl-sm ctl-btn px-1.5' + (executionBackend === 'auto' ? 'border-amber-400/40 bg-amber-400/10 text-amber-400' : 'border-border bg-base text-muted hover:border-amber-400/30')}>自动选择</button>
-                    <button type="button" aria-pressed={executionBackend === 'polars_expr'} onClick={() => selectExecutionBackend('polars_expr')} className={'ctl ctl-sm ctl-btn px-1.5' + (executionBackend === 'polars_expr' ? 'border-amber-400/40 bg-amber-400/10 text-amber-400' : 'border-border bg-base text-muted hover:border-amber-400/30')}>Polars 表达式</button>
-                    <button type="button" aria-pressed={executionBackend === 'matrix_native'} onClick={() => selectExecutionBackend('matrix_native')} className={'ctl ctl-sm ctl-btn px-1.5' + (executionBackend === 'matrix_native' ? 'border-amber-400/40 bg-amber-400/10 text-amber-400' : 'border-border bg-base text-muted hover:border-amber-400/30')}>矩阵原生</button>
-                    <button type="button" aria-pressed={executionBackend === 'minute_filter'} onClick={() => selectExecutionBackend('minute_filter')} className={'ctl ctl-sm ctl-btn px-1.5 focus-visible:ring-2 focus-visible:ring-accent' + (executionBackend === 'minute_filter' ? 'border-amber-400/40 bg-amber-400/10 text-amber-400' : 'border-border bg-base text-muted hover:border-amber-400/30')}>一分钟策略</button>
+                    {backendButtons('amber')}
                   </div>
                 </div>
                 <div>
@@ -820,10 +859,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
                 </div>
                 <div className="flex flex-wrap items-center gap-1">
                   <span className="mr-2 text-[10px] text-muted/50 uppercase tracking-wider">执行后端</span>
-                  <button type="button" aria-pressed={executionBackend === 'auto'} onClick={() => selectExecutionBackend('auto')} className={'ctl ctl-sm ctl-btn px-1.5' + (executionBackend === 'auto' ? 'border-accent/40 bg-accent/10 text-accent' : 'border-border bg-base text-muted')}>自动选择</button>
-                  <button type="button" aria-pressed={executionBackend === 'polars_expr'} onClick={() => selectExecutionBackend('polars_expr')} className={'ctl ctl-sm ctl-btn px-1.5' + (executionBackend === 'polars_expr' ? 'border-accent/40 bg-accent/10 text-accent' : 'border-border bg-base text-muted')}>Polars 表达式</button>
-                  <button type="button" aria-pressed={executionBackend === 'matrix_native'} onClick={() => selectExecutionBackend('matrix_native')} className={'ctl ctl-sm ctl-btn px-1.5' + (executionBackend === 'matrix_native' ? 'border-accent/40 bg-accent/10 text-accent' : 'border-border bg-base text-muted')}>矩阵原生</button>
-                  <button type="button" aria-pressed={executionBackend === 'minute_filter'} onClick={() => selectExecutionBackend('minute_filter')} className={'ctl ctl-sm ctl-btn px-1.5 focus-visible:ring-2 focus-visible:ring-accent' + (executionBackend === 'minute_filter' ? 'border-accent/40 bg-accent/10 text-accent' : 'border-border bg-base text-muted')}>一分钟策略</button>
+                  {backendButtons('accent')}
                 </div>
                 <div className="rounded-xl border border-border/40 bg-elevated/50 p-4 space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
@@ -831,6 +867,8 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
                       <Terminal className="h-[16px] w-[16px] text-accent" />
                       <span className="text-sm font-medium text-foreground">自定义策略代码</span>
                       {validated && <span className="text-[10px] text-emerald-400">已校验</span>}
+                      {testPassed === true && <span className="text-[10px] text-emerald-400">实跑通过</span>}
+                      {testPassed === false && <span className="text-[10px] text-danger">实跑未通过</span>}
                     </div>
                     <button onClick={() => { navigator.clipboard.writeText(code || templates[executionBackend] || ''); setCustomCopied(true); setTimeout(() => setCustomCopied(false), 2000) }}
                       className={cn('ctl ctl-sm ctl-ghost inline-flex items-center gap-1 px-1.5 transition-all', customCopied ? 'bg-emerald-400/10 text-emerald-400' : 'bg-elevated text-muted hover:text-foreground hover:bg-accent/10')}>
@@ -840,7 +878,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
                   </div>
                   <textarea
                     value={code}
-                    onChange={e => { setCode(e.target.value); setValidated(false) }}
+                    onChange={e => { setCode(e.target.value); setValidated(false); setTestPassed(null) }}
                     spellCheck={false}
                     className="ctl-textarea ctl-textarea-sm w-full h-[420px] bg-base p-4 leading-relaxed text-foreground/80 resize-none focus:ring-2 focus:ring-accent/30"
                   />
@@ -849,7 +887,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
                   </div>
                   {error && <div className="text-[11px] text-danger bg-danger/10 border border-danger/20 rounded-lg px-3 py-2">{error}</div>}
                   <div className="flex items-center justify-end gap-2">
-                    <button onClick={() => { setCode(templates[executionBackend] ?? ''); setStrategyId(''); setSource('custom'); setValidated(false) }}
+                    <button onClick={() => { setCode(templates[executionBackend] ?? ''); setStrategyId(''); setSource('custom'); setValidated(false); setTestPassed(null) }}
                       className="ctl ctl-md ctl-btn px-2.5 hover:text-foreground">
                       使用模板
                     </button>
@@ -858,7 +896,8 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
                       {loading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
                       校验代码
                     </button>
-                    <button onClick={handleSave} disabled={saving || loading || !code.trim()}
+                    <button onClick={handleSave} disabled={saving || loading || !code.trim() || testPassed === false}
+                      title={testPassed === false ? '实跑未通过，请先用 AI 修改或手动修代码' : undefined}
                       className="ctl ctl-md ctl-btn pri px-2.5 hover:bg-accent/90 disabled:opacity-50 flex items-center gap-1.5">
                       <Save className="h-3.5 w-3.5" />
                       {saving ? '保存中...' : mode === 'modify' ? '保存修改' : '保存自定义策略'}
@@ -884,7 +923,8 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
                   <button onClick={() => setStep(1)} className="ctl ctl-md ctl-btn px-2.5 hover:text-foreground flex items-center gap-1">
                     <ChevronLeft className="h-[12px] w-[12px]" />上一步
                   </button>
-                  <button onClick={handleSave} disabled={saving || loading}
+                  <button onClick={handleSave} disabled={saving || loading || testPassed === false}
+                    title={testPassed === false ? '实跑未通过，请先让 AI 修改或手动修代码' : undefined}
                     className="ctl ctl-md ctl-btn pri inline-flex items-center gap-1.5 px-2.5 hover:bg-accent/90 disabled:opacity-50 transition-all">
                     <Save className="h-[12px] w-[12px]" />
                     {saving ? '保存中...' : '保存策略'}

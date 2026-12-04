@@ -79,6 +79,59 @@ def test_step2_update_keeps_existing_code_backend():
     ) == "python_history_legacy"
 
 
+def test_auto_qmt_prompt_limits_to_exportable_backends():
+    """lite 的「自动判断」: 只在 QMT 可导出的两档里选, 跨日落矩阵而不是历史后端。"""
+    prompt = build_step1("上穿策略", "5日线上穿100日线", "long", _CROSS_DAY_RULES,
+                         execution_backend="auto_qmt")
+    assert "polars_expr" in prompt and "matrix_native" in prompt
+    assert "python_history_legacy 不可用" in prompt
+    # 不能沿用全仓库 auto 的「多日条件 → python_history_legacy」那条
+    assert "python_history_legacy + filter_history()" not in prompt
+
+
+def test_auto_qmt_rejects_non_exportable_backend():
+    gen = AIStrategyGenerator(execution_backend="auto_qmt")
+    result = gen.validate_code(_CROSS_DAY_IN_POLARS.replace(
+        'EXECUTION_BACKEND = "polars_expr"',
+        'EXECUTION_BACKEND = "python_history_legacy"\nLOOKBACK_DAYS = 100',
+    ).replace("def filter(", "def filter_history("))
+    assert not result["valid"]
+    assert "matrix_native 或 polars_expr" in result["error"]
+    assert gen.needs_structural_repair(result)
+
+
+_VALID_HISTORY = '''"""放量突破"""
+import polars as pl
+
+META = {
+    "id": "ai_h",
+    "name": "放量突破",
+    "params": [],
+    "scoring": {},
+}
+
+EXECUTION_BACKEND = "python_history_legacy"
+LOOKBACK_DAYS = 8
+REQUIRED_FEATURES = {"volume"}
+
+def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
+    if df.is_empty() or "date" not in df.columns:
+        return df
+    hist = df.sort(["symbol", "date"]).with_columns([
+        pl.col("volume").shift(1).over("symbol").alias("_prev_volume"),
+    ])
+    return hist.filter(pl.col("volume") > pl.col("_prev_volume"))
+'''
+
+
+def test_locked_polars_rejects_history_code():
+    """显式锁定 polars_expr 时不能偷偷产出 filter_history —— 否则保存后导不出 QMT。"""
+    assert AIStrategyGenerator(execution_backend="auto").validate_code(_VALID_HISTORY)["valid"]
+    locked = AIStrategyGenerator(execution_backend="polars_expr").validate_code(_VALID_HISTORY)
+    assert not locked["valid"]
+    assert "必须保持为 polars_expr" in locked["error"]
+
+
 @pytest.mark.asyncio
 async def test_repair_prompt_allows_switching_backend_on_cross_day_error(monkeypatch):
     """跨日算子被写进 polars_expr 时, 修复提示必须允许换成历史后端。"""

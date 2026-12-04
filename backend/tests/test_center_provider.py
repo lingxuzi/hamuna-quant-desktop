@@ -362,6 +362,55 @@ def test_iter_minute_files_404_returns_nothing(provider):
     assert list(provider.iter_minute_files(["2026-08-17"], ["600519.SH"])) == []
 
 
+def test_iter_minute_files_skips_dates_missing_from_index(provider):
+    """索引说没有的日期一个请求都不该发。
+
+    中心分钟只有约 103 个分区, 客户端却按「1 年工作日」逐日盲发, 每一天浪费
+    HEAD + GET 两次 404。这里断言: 索引里没有的日期连 /v1/files 都不碰。
+    """
+    body = _parquet_bytes(_minute_rows(["600519.SH"]))
+    import hashlib
+
+    sha = hashlib.sha256(body).hexdigest()
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/files/index":
+            # 中心只有 08-17, 没有 08-18
+            return httpx.Response(200, json={
+                "dataset": "minute", "single": False,
+                "dates": ["2026-08-17"], "latest": "2026-08-17",
+            })
+        asked.append(request.url.params.get("date", ""))
+        return httpx.Response(200, content=body, headers={"X-Content-SHA256": sha})
+
+    _bind(provider, handler)
+    out = list(provider.iter_minute_files(
+        ["2026-08-17", "2026-08-18", "2026-08-19"], ["600519.SH"],
+    ))
+
+    assert [d for d, _ in out] == ["2026-08-17"]
+    # 只请求了索引里存在的那一天, 其余两天零请求
+    assert asked == ["2026-08-17"]
+
+
+def test_iter_minute_files_falls_back_to_blind_when_index_unavailable(provider):
+    """索引挂了不能把整条回补路径打死 —— 退回原行为, 该发还得发。"""
+    body = _parquet_bytes(_minute_rows(["600519.SH"]))
+    import hashlib
+
+    sha = hashlib.sha256(body).hexdigest()
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/files/index":
+            return httpx.Response(500, text="boom")
+        return httpx.Response(200, content=body, headers={"X-Content-SHA256": sha})
+
+    _bind(provider, handler)
+    out = list(provider.iter_minute_files(["2026-08-17", "2026-08-18"], ["600519.SH"]))
+    assert [d for d, _ in out] == ["2026-08-17", "2026-08-18"]
+
+
 def test_iter_minute_files_auth_error_raises(provider):
     """鉴权失败是配置错误: 继续循环只会把每一天都失败一遍, 必须直接抛。"""
     _bind(provider, lambda request: httpx.Response(401, text="no"))
@@ -452,3 +501,76 @@ def test_fetch_single_file_401_raises(provider, monkeypatch):
     _bind(p, lambda _r: httpx.Response(401, text="no"))
     with pytest.raises(Exception, match="令牌"):
         p._fetch_single_file("adj_factor")
+
+
+# ── 6. ETF/指数分区: 规范 dataset 名, 不传 asset, 不串资产 ──────────
+def test_canonical_dataset_mapping():
+    from app.plugins.center.provider import _canonical_dataset as c
+
+    assert c("daily", "stock") == "daily"
+    assert c("daily", None) == "daily"
+    assert c("daily", "etf") == "daily_etf"
+    assert c("daily", "index") == "daily_index"
+    assert c("minute", "stock") == "minute"
+    assert c("minute", "etf") == "minute_etf"
+    assert c("minute", "index") == "minute_index"
+    # 单文件表不参与整分区规范化
+    assert c("adj_factor", "etf") == "adj_factor"
+
+
+def test_fetch_partition_etf_minute_uses_canonical_name(provider, monkeypatch):
+    """ETF 分钟必须请求 dataset=minute_etf 且不带 asset —— 否则会拉到股票分钟。"""
+    import hashlib
+
+    p = provider
+    body = _parquet_bytes(_minute_rows(["600519.SH"]))
+    sha = hashlib.sha256(body).hexdigest()
+    monkeypatch.setattr(p, "_peer_partition", lambda *a, **k: None)
+    seen = _bind(
+        p, lambda _r: httpx.Response(200, content=body, headers={"X-Content-SHA256": sha}),
+    )
+    assert p._fetch_partition("minute", "2026-08-17", "etf") is not None
+    assert seen[0].url.params["dataset"] == "minute_etf"
+    assert "asset" not in seen[0].url.params
+
+
+def test_fetch_partition_index_daily_uses_canonical_name(provider, monkeypatch):
+    import hashlib
+
+    p = provider
+    body = _parquet_bytes(_daily_rows(["000300.SH"]))
+    sha = hashlib.sha256(body).hexdigest()
+    monkeypatch.setattr(p, "_peer_partition", lambda *a, **k: None)
+    seen = _bind(
+        p, lambda _r: httpx.Response(200, content=body, headers={"X-Content-SHA256": sha}),
+    )
+    assert p._fetch_partition("daily", "2026-08-17", "index") is not None
+    assert seen[0].url.params["dataset"] == "daily_index"
+
+
+def test_peer_partition_covers_etf_index_but_not_index_minute(provider, monkeypatch):
+    """ETF 日K 走对等; 指数分钟无全市场分区, 不选源 (防止串到股票分钟)。"""
+    import hashlib
+
+    from app.services import peer_source
+
+    p = provider
+    body = _parquet_bytes(_daily_rows(["510300.SH"]))
+    sha = hashlib.sha256(body).hexdigest()
+    calls: list[tuple[str, str]] = []
+
+    def fake_pick(dataset, date):
+        calls.append((dataset, date))
+        return "http://peer.test"
+
+    def fake_fetch(_base, _dataset, _date):
+        return httpx.Response(200, content=body, headers={"X-Content-SHA256": sha})
+
+    monkeypatch.setattr(peer_source, "pick_peer", fake_pick)
+    monkeypatch.setattr(peer_source, "fetch_partition", fake_fetch)
+
+    df = p._peer_partition("daily_etf", "2026-08-17", "etf")
+    assert df is not None and calls[-1] == ("daily_etf", "2026-08-17")
+    n = len(calls)
+    assert p._peer_partition("minute_index", "2026-08-17", "index") is None
+    assert len(calls) == n  # 没有再多打一次候选

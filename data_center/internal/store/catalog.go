@@ -67,6 +67,14 @@ func (c *Catalog) DatasetDir(dataset string) string {
 		return filepath.Join(c.root, "depth5")
 	case DatasetFinancial:
 		return filepath.Join(c.root, "financials")
+	// eltdx 汇总三表：与 daily/minute 同构的按日分区目录。
+	// 只要这里认得，/v1/files 与 /v1/partitions 就自动可用，不必另加 handler。
+	case DatasetMarketStat:
+		return filepath.Join(c.root, "market_stat")
+	case DatasetPriceLimit:
+		return filepath.Join(c.root, "price_limit")
+	case DatasetMoneyFlow:
+		return filepath.Join(c.root, "money_flow")
 	}
 	return ""
 }

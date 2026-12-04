@@ -16,6 +16,18 @@ def test_ai_strategy_generator_uses_compact_guide():
     assert len(guide) < 7000
 
 
+def test_guide_warns_against_hand_rolled_rolling_windows():
+    """回归: 模型手搓 `np.cumsum` 差分算动态均线, 必然差一行 → 形状广播失败。
+
+    实测报错 ``operands could not be broadcast together with shapes (43,5583) (44,5583)``,
+    用户保存时只看到这句英文。指南必须点名 valid_rolling_* 这一组现成算子。
+    """
+    guide = AIStrategyGenerator()._get_guide()
+
+    assert "valid_rolling_mean" in guide
+    assert "cumsum" in guide
+
+
 def test_build_step1_keeps_user_prompt_compact():
     prompt = build_step1(
         "测试策略",

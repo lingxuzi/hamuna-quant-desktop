@@ -15,4 +15,4 @@ check: app.plugins.center.provider:availability
 datasets: [daily, adj_factor, realtime, minute, depth5, full_minute, financial, instruments]
 api_key_env: CENTER_TOKEN   # 中心开鉴权时必填; 未配置且中心未开鉴权时也可用
 description: "团队自建的统一数据服务: 日K(原始价)、除权因子、分钟K、全市场实时快照、五档盘口、财务表、标的维表。数据由中心统一取一次, 各客户端只拉增量。"
-install_hint: "在 .env 配置 CENTER_URL(如 http://10.0.0.5:3020); 中心开了鉴权再配 CENTER_TOKEN。"
+install_hint: "桌面版自动接入数据网段, 默认连 http://10.144.0.2:3020; 内网/服务器部署用 CENTER_URL 覆盖。中心开了鉴权再配 CENTER_TOKEN。"

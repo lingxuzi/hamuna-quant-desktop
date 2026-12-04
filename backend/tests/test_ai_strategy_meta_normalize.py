@@ -1,6 +1,8 @@
 """AI 策略 META 规范化回归测试。"""
 from __future__ import annotations
 
+import ast
+
 import pytest
 
 from app.api.strategy import _normalize_build_result, _normalize_strategy_meta
@@ -58,6 +60,30 @@ def test_normalize_build_result_updates_code_and_meta():
     assert normalized["meta"]["name"] == "中文策略名"
     assert normalized["meta"]["description"] == "前端描述"
     assert '"id": "ai_from_frontend"' in normalized["code"]
+
+
+def test_normalize_strategy_meta_rewrites_key_not_first_on_line():
+    """回归: 多个键挤在一行时, 非行首的 name 也必须原地改掉。
+
+    旧实现的正则带 ^ 锚点, 只能改行首那个键; `"id": ..., "name": "旧名"`
+    这种写法会走插入分支, META 里出现两份 name —— 后者生效, 用户在左栏填的
+    名字被静默丢弃。同时行内有中文, ast 的字节偏移不能当字符下标用。
+    """
+    raw = '''import numpy as np
+
+META = {
+    "id": "ai_stub", "name": "均线金叉", "description": "",
+    "tags": [], "params": [], "scoring": {},
+}
+'''
+    code = _normalize_strategy_meta(raw, "ai_multi", name="中文名", description="说明")
+
+    compile(code, "<strategy>", "exec")
+    meta = ast.literal_eval(ast.parse(code).body[1].value)
+    assert meta["name"] == "中文名"
+    assert meta["description"] == "说明"
+    assert meta["id"] == "ai_multi"
+    assert code.count('"name"') == 1
 
 
 def test_normalize_strategy_meta_inserts_missing_name_fields():

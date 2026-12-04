@@ -64,6 +64,37 @@ async def test_still_failing_keeps_original_issue(monkeypatch):
     assert result["smoke"]["ok"] is False
 
 
+async def test_repair_budget_is_three_rounds_by_default(monkeypatch):
+    """预算固定 3 轮: 用户要求「最多修 3 次」, 跑不通就不放行保存。"""
+    assert ai_verify.MAX_VERIFY_ROUNDS == 3
+
+    monkeypatch.setattr(ai_verify, "smoke_generated", lambda code, sid, repo: _FAIL)
+    gen = _FakeGenerator(
+        *[{"valid": True, "code": f"try {n}", "meta": {"id": "ai_probe"}} for n in range(3)]
+    )
+    result = await ai_verify.verify_and_repair(gen, dict(_VALID), repo=object())
+
+    assert len(gen.calls) == 3
+    assert result["verify_rounds"] == 3
+    assert result["smoke"]["ok"] is False
+
+
+async def test_invalid_repair_does_not_burn_remaining_rounds(monkeypatch):
+    """某轮改出来的代码连静态校验都不过: 丢掉它, 用上一版好代码继续问满预算。"""
+    monkeypatch.setattr(ai_verify, "smoke_generated", lambda code, sid, repo: _FAIL)
+    gen = _FakeGenerator(
+        {"valid": False, "error": "语法错误"},
+        {"valid": True, "code": "good = 1", "meta": {"id": "ai_probe"}},
+    )
+    result = await ai_verify.verify_and_repair(gen, dict(_VALID), repo=object(), max_rounds=2)
+
+    assert len(gen.calls) == 2
+    # 第二次回炉喂的是仍能通过静态校验的原始代码, 不是那个语法错误版
+    assert gen.calls[1]["code"] == "x = 1"
+    assert result["repair_error"] == "语法错误"
+
+
+
 async def test_invalid_result_skips_smoke(monkeypatch):
     called = []
     monkeypatch.setattr(ai_verify, "smoke_generated",

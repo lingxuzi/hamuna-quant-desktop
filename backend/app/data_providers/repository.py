@@ -2287,6 +2287,27 @@ class KlineRepository:
             return None
         return None
 
+    def daily_date_range(self, asset_type: str = "stock") -> tuple[date | None, date | None]:
+        """日K分区的 (最早, 最新) 日期。读目录名, 零 parquet 扫描。
+
+        个股有 SQL 版的 earliest_daily_date/latest_daily_date; ETF/指数没有对应
+        方法, 而它们的分区目录同样是 date=YYYY-MM-DD, 直接扫目录最省。
+        """
+        root = self.store.data_dir / daily_dirname(asset_type)
+        lo = hi = None
+        if not root.exists():
+            return None, None
+        for partition in root.glob("date=*"):
+            try:
+                value = date.fromisoformat(partition.name.removeprefix("date="))
+            except ValueError:
+                continue
+            if lo is None or value < lo:
+                lo = value
+            if hi is None or value > hi:
+                hi = value
+        return lo, hi
+
     def earliest_minute_date(self) -> date | None:
         """本地分钟K数据的最早日期。"""
         try:
@@ -2479,8 +2500,11 @@ class KlineRepository:
             raise ValueError("修补日K不完整, 不能丢弃尚未获取的股票")
         paths = sorted(part.glob("*.parquet"))
         fingerprints = {p: self._partition_fingerprint(p) for p in paths}
-        if removals - self.daily_repair_nontrading_symbols(asset_type, day, sorted(removals)):
-            raise ValueError("无法确认待清理记录为非交易记录, 原数据保持不变")
+        if removals - (
+            self.daily_repair_nontrading_symbols(asset_type, day, sorted(removals))
+            | self.daily_repair_invalid_symbols(asset_type, day, sorted(removals))
+        ):
+            raise ValueError("无法确认待清理记录为非交易记录或坏值, 原数据保持不变")
         base = pl.DataFrame()
         if symbols is not None and paths:
             base = pl.concat([pl.read_parquet(p) for p in paths], how="diagonal_relaxed")
@@ -2506,6 +2530,44 @@ class KlineRepository:
 
     def validate_daily_repair_target(self, asset_type: str, day: date) -> None:
         self._validate_repair_path(self.store.data_dir / daily_dirname(asset_type) / f"date={day}")
+
+    def daily_repair_invalid_symbols(self, asset_type: str, day: date, symbols: list[str]) -> set[str]:
+        """这些标的在该日的本地记录本身数值非法, 且只可能是坏值 → 可删。
+
+        与「非交易记录」是两回事: 那不是停牌/上市前, 是 OHLC 自相矛盾或非正价。
+        客户端校验拒绝它, 源也不再提供合法替代值 (实测 eltdx 对 880006/880016
+        长期返回错位价, 中心已按同一判据过滤), 留着它分区永远过不了自检, 修补
+        也永远失败 —— 只能删。
+
+        保守口径: 该标的**所有**现存行都非法才算可删; 只要有一条合法行就说明
+        能修补, 不能删。
+        """
+        from app.services import data_integrity
+
+        if not symbols:
+            return set()
+        part = self.store.data_dir / daily_dirname(asset_type) / f"date={day}"
+        self._validate_repair_path(part)
+        frames = []
+        for path in sorted(part.glob("*.parquet")):
+            self._validate_repair_path(path)
+            scan = pl.scan_parquet(path)
+            if not set(data_integrity.DAILY_REQUIRED).issubset(scan.collect_schema().names()):
+                continue
+            frames.append(scan.filter(pl.col("symbol").is_in(symbols)).collect())
+        if not frames:
+            return set()
+        rows = pl.concat(frames, how="diagonal_relaxed")
+        if rows.is_empty():
+            return set()
+        invalid = data_integrity.invalid_daily_rows(rows, day)
+        if invalid.is_empty():
+            return set()
+        # 该标的的所有现存行都非法才可删 (有一条合法行就说明能修补)。
+        flagged = invalid.group_by("symbol").agg(pl.len().alias("bad"))
+        total = rows.group_by("symbol").agg(pl.len().alias("all_rows"))
+        fully = flagged.join(total, on="symbol", how="inner").filter(pl.col("bad") == pl.col("all_rows"))
+        return set(fully["symbol"].to_list())
 
     def daily_repair_nontrading_symbols(self, asset_type: str, day: date, symbols: list[str]) -> set[str]:
         """仅确认本地已有的上市前、零成交及旧日快照遗留, 不从源的空返回推断停牌。

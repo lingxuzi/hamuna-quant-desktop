@@ -610,9 +610,16 @@ def run_worker_task(
                 process.exitcode,
             )
         if failure is not None:
-            raise BacktestWorkerError(
-                f"{failure.get('message', 'worker failed')}\n{failure.get('traceback', '')}".rstrip()
-            )
+            # traceback 只进日志, 不进异常文本: 异常文本会原样经 SSE 送到前端
+            # 错误条 (几十行栈帧塞进一个 banner), 且把服务端路径/内部结构暴露给
+            # 浏览器。用户要看的是「哪一步失败、怎么修」。
+            tb = failure.get("traceback")
+            if tb:
+                logger.error(
+                    "%s worker failed: %s\n%s",
+                    task["kind"], failure.get("message", ""), tb,
+                )
+            raise BacktestWorkerError(failure.get("message", "worker failed"))
         if result is None:
             exitcode = process.exitcode
             available_bytes, total_bytes = _system_memory()

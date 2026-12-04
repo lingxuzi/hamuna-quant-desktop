@@ -9,12 +9,16 @@
 //     清单只会引入过期状态（P2P 方案 §3.3 的最大简化）。
 //   - 不分发 manifest。manifest 由主节点生成，客户端直连主节点取；
 //     tracker 转发只会让哈希信任链变长。
-//   - 不存盘。节点集合是 3 分钟生命周期的易失状态，进程重启后靠心跳自愈。
+//   - 不存节点集合。节点集合是 3 分钟生命周期的易失状态，进程重启后靠心跳自愈。
+//
+// 唯一落盘的是账号库 (accounts.json): 客户端只配 tracker 地址, 注册/登录都在这,
+// 也就不必先知道中心在哪 (中心在家宽后面, 公网不可达)。
 //
 // 部署：单二进制 + systemd，监听 :42100（EasyTier 协调器 42010 旁边开一个口）。
 package main
 
 import (
+	"crypto/subtle"
 	"encoding/json"
 	"flag"
 	"log/slog"
@@ -33,6 +37,8 @@ const NodeTTL = 3 * time.Minute
 type Node struct {
 	ID      string    `json:"node_id"`
 	IP      string    `json:"ip"`
+	Port    int       `json:"port"` // 节点做种端点端口 (桌面版是动态端口, 不能写死 3018)
+	Kind    string    `json:"kind"` // "center" 走 /v1/files+令牌; "slave" 走 /api/node/files 免鉴权
 	ISP     string    `json:"isp"`
 	Region  string    `json:"region"`
 	DS      []string  `json:"ds_caps"`
@@ -124,7 +130,17 @@ func (r *registry) stats() (total int, buckets map[string]int) {
 
 type server struct {
 	reg   *registry
-	token string // 空 = 不鉴权（内网自用）
+	token string // 运维令牌 (统计/导出/迁移用)
+	accts *accountStore
+	// mesh 配置随登录一起下发 —— 客户端只配 tracker 地址, 入网参数只能从这里拿。
+	networkName string   // 网段名
+	meshSecret  string   // 网段密钥
+	meshPeers   []string // 初始 peer
+	meshMTU     int
+	allowReg    bool
+	inviteCode  string
+	loginLimit  *rateLimiter
+	regLimit    *rateLimiter
 }
 
 func (s *server) authed(r *http.Request) bool {
@@ -132,7 +148,40 @@ func (s *server) authed(r *http.Request) bool {
 		return true
 	}
 	key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	return key == s.token
+	return subtle.ConstantTimeCompare([]byte(key), []byte(s.token)) == 1
+}
+
+// nodeAuthed 心跳/候选的鉴权: 运维令牌 或 有效账号 api_key。
+//
+// 账号库就在这里, 所以不再需要「中心签发 HMAC、tracker 无状态验签」那一层:
+// 单一凭证 (api_key) 同时用于取候选和中心数据面, 少一张票、少一处过期时间。
+func (s *server) nodeAuthed(r *http.Request) bool {
+	if s.token == "" && s.accts.Len() == 0 {
+		return true // 双空 = 内网自用
+	}
+	if s.token != "" && s.authed(r) {
+		return true
+	}
+	key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	_, ok := s.accts.VerifyKey(key)
+	return ok
+}
+
+func envStr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, p := range strings.Split(s, ",") {
+		if p = strings.TrimSpace(p); p != "" {
+			out = append(out, p)
+		}
+	}
+	return out
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -144,14 +193,16 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 type heartbeatReq struct {
 	NodeID  string   `json:"node_id"`
 	IP      string   `json:"ip"`
+	Port    int      `json:"port"`
 	ISP     string   `json:"isp"`
 	Region  string   `json:"region"`
 	DSCaps  []string `json:"ds_caps"`
+	Kind    string   `json:"kind"`
 	Version string   `json:"version"`
 }
 
 func (s *server) heartbeat(w http.ResponseWriter, r *http.Request) {
-	if !s.authed(r) {
+	if !s.nodeAuthed(r) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "令牌无效"})
 		return
 	}
@@ -172,15 +223,27 @@ func (s *server) heartbeat(w http.ResponseWriter, r *http.Request) {
 			ip = host
 		}
 	}
+	port := req.Port
+	if port <= 0 || port > 65535 {
+		port = 3018 // 老版本没上报端口, 按历史默认值兜底
+	}
+	kind := req.Kind
+	switch kind {
+	case "center", "slave":
+	case "client":
+		kind = "slave" // 老客户端报 client, 统一成 slave
+	default:
+		kind = "slave" // 缺省按从节点处理, 路径与鉴权都不同
+	}
 	s.reg.heartbeat(&Node{
-		ID: req.NodeID, IP: ip, ISP: req.ISP, Region: req.Region,
+		ID: req.NodeID, IP: ip, Port: port, Kind: kind, ISP: req.ISP, Region: req.Region,
 		DS: req.DSCaps, Version: req.Version,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "ttl_s": int(NodeTTL.Seconds())})
 }
 
 func (s *server) candidates(w http.ResponseWriter, r *http.Request) {
-	if !s.authed(r) {
+	if !s.nodeAuthed(r) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "令牌无效"})
 		return
 	}
@@ -195,14 +258,7 @@ func (s *server) candidates(w http.ResponseWriter, r *http.Request) {
 	// 只回客户端需要的字段：ID / IP / 数据集能力 / 上次心跳时刻。
 	out := make([]map[string]any, 0, len(nodes))
 	for _, n := range nodes {
-		out = append(out, map[string]any{
-			"node_id":   n.ID,
-			"ip":        n.IP,
-			"ds_caps":   n.DS,
-			"ago_s":     int(time.Since(n.LastHb).Seconds()),
-			"joined_at": n.Joined,
-			"version":   n.Version,
-		})
+		out = append(out, nodeJSON(n))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"nodes": out, "total": len(out)})
 }
@@ -224,19 +280,58 @@ func (s *server) healthz(w http.ResponseWriter, r *http.Request) {
 
 func main() {
 	addr := flag.String("addr", ":42100", "监听地址")
-	token := flag.String("token", os.Getenv("TRACKER_TOKEN"), "鉴权令牌；空=不鉴权")
+	token := flag.String("token", os.Getenv("TRACKER_TOKEN"), "运维令牌；空=不启用")
+	accounts := flag.String("accounts", os.Getenv("TRACKER_ACCOUNTS"),
+		"账号文件路径; 空=内存态(重启清空, 仅联调)")
+	inviteCode := flag.String("invite-code", os.Getenv("TRACKER_INVITE_CODE"),
+		"注册邀请码; 空=开放注册")
+	noRegister := flag.Bool("no-register", os.Getenv("TRACKER_NO_REGISTER") == "1",
+		"关闭注册端点 (已有账号不受影响)")
+	meshSecret := flag.String("mesh-secret", os.Getenv("TRACKER_MESH_SECRET"),
+		"EasyTier 网段密钥, 随登录下发; 空=不下发入网配置")
+	meshName := flag.String("mesh-name", envStr("TRACKER_MESH_NAME", "HMCZ-MESH"), "网段名")
+	meshPeers := flag.String("mesh-peers",
+		envStr("TRACKER_MESH_PEERS", "tcp://116.62.181.59:12010"), "初始 peer, 逗号分隔")
+	meshMTU := flag.Int("mesh-mtu", 1380, "网段 MTU")
 	flag.Parse()
 
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
-	s := &server{reg: newRegistry(), token: *token}
+	accts, err := openAccounts(*accounts)
+	if err != nil {
+		// 账号库坏了不能静默降级成空库: 所有人会突然登不上, 却看不出原因。
+		slog.Error("账号文件加载失败", "path", *accounts, "err", err)
+		os.Exit(1)
+	}
+	accts.InviteCode = *inviteCode
+
+	s := &server{
+		reg:         newRegistry(),
+		token:       *token,
+		accts:       accts,
+		networkName: *meshName,
+		meshSecret:  *meshSecret,
+		meshPeers:   splitCSV(*meshPeers),
+		meshMTU:     *meshMTU,
+		allowReg:    !*noRegister,
+		inviteCode:  *inviteCode,
+		loginLimit:  newRateLimiter(5*time.Minute, 5),
+		regLimit:    newRateLimiter(time.Hour, 5),
+	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("POST /v1/account/register", s.register)
+	mux.HandleFunc("POST /v1/account/login", s.login)
+	mux.HandleFunc("GET /v1/account/export", s.exportAccounts)
+	mux.HandleFunc("GET /v1/mesh/config", s.meshConfig)
 	mux.HandleFunc("POST /v1/node/heartbeat", s.heartbeat)
 	mux.HandleFunc("GET /v1/candidates", s.candidates)
 	mux.HandleFunc("GET /v1/stats", s.stats)
 	mux.HandleFunc("GET /healthz", s.healthz)
 
-	slog.Info("tracker 启动", "addr", *addr, "鉴权", *token != "")
+	slog.Info("tracker 启动", "addr", *addr,
+		"运维令牌", *token != "", "账号库", *accounts != "",
+		"账号数", accts.Len(), "注册", !*noRegister,
+		"网段下发", *meshSecret != "")
 	srv := &http.Server{
 		Addr:              *addr,
 		Handler:           mux,

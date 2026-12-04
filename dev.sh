@@ -4,6 +4,7 @@
 # 用法:
 #   ./dev.sh                          # 默认 backend:3018  frontend(v2):3012
 #   FRONTEND_APP=v1 ./dev.sh          # 起旧版前端 frontend(v1):3011
+#   FRONTEND_APP=lite ./dev.sh        # 起精简版前端 frontend_lite:3013
 #   BACKEND_PORT=8000 ./dev.sh        # 改后端端口
 #   FRONTEND_PORT=5173 ./dev.sh       # 改前端端口
 #
@@ -19,8 +20,11 @@ FRONTEND_APP="${FRONTEND_APP:-v2}"
 case "$FRONTEND_APP" in
   v2) FRONTEND_DIR="$ROOT/frontend_v2"; FRONTEND_DEFAULT_PORT=3012 ;;
   v1) FRONTEND_DIR="$ROOT/frontend";    FRONTEND_DEFAULT_PORT=3011 ;;
+  # lite: 只保留策略/回测/QMT导出/模拟盘, 产物 dist-lite (见 docs/lite-build-plan.md)
+  lite) FRONTEND_DIR="$ROOT/frontend_lite"; FRONTEND_DEFAULT_PORT=3013
+        export PROFILE=lite ;;
   *)
-    echo "[dev] 未知 FRONTEND_APP: $FRONTEND_APP (可选 v1 / v2)" >&2
+    echo "[dev] 未知 FRONTEND_APP: $FRONTEND_APP (可选 v1 / v2 / lite)" >&2
     exit 1
     ;;
 esac
@@ -28,7 +32,12 @@ esac
 # 后端的 STATIC_DIR 决定三件事: 托管哪份 SPA、源码扩展根目录(frontend_root =
 # static_dir.parent)、esbuild 发现路径。必须与本次启动的前端同源 —— 否则 v2
 # 模式下「源码导入 / 从项目导入 / 删除源码扩展」会去编译 v1 的扩展源码。
-export STATIC_DIR="${STATIC_DIR:-$FRONTEND_DIR/dist}"
+# lite 的产物目录是 dist-lite, 与 v2 的 dist 不同名。
+if [[ "$FRONTEND_APP" == "lite" ]]; then
+  export STATIC_DIR="${STATIC_DIR:-$FRONTEND_DIR/dist-lite}"
+else
+  export STATIC_DIR="${STATIC_DIR:-$FRONTEND_DIR/dist}"
+fi
 
 # Read only the launcher-owned keys from .env. Do not source the whole file:
 # .env is data, not a shell script, and may contain values that are unsafe or

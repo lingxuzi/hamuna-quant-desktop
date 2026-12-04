@@ -120,6 +120,25 @@ def _precheck_mining_lock() -> str | None:
     return None
 
 
+def _bootstrap_mesh() -> None:
+    """启动前接入数据网段。失败只记日志，不阻断后端启动。
+
+    后端起来后用户仍可在设置页手动填地址；组网失败不该让整个应用打不开。
+    """
+    from app.mesh_bootstrap import ensure_mesh
+    from app.plugins.center.provider import center_token
+
+    try:
+        result = ensure_mesh(center_token())
+    except Exception:
+        logger.exception("网段自举异常")
+        return
+    if result.ok:
+        logger.info("网段: %s", result.detail)
+    else:
+        logger.warning("网段未接入: %s", result.detail)
+
+
 def _acquire_single_instance() -> bool:
     """单实例锁。已运行返回 False (本进程应退出), 否则 True。
 
@@ -480,7 +499,10 @@ def _run_uvmicorn(port: int, ready_event: threading.Event) -> None:
 
     config = uvicorn.Config(
         app,
-        host="127.0.0.1",  # 仅本机, 不暴露外网 (桌面版无需远程访问)
+        # 必须监听所有网卡: 网段内的邻居节点要连本机的做种端点 (/api/node/*)。
+        # 安全性由端点自查来源 IP 保证 —— 非 10.144.* 一律 403, 公网到不了这台
+        # (家用 NAT 无端口映射), 局域网内的其它设备会被端点拒绝。
+        host="0.0.0.0",
         port=port,
         log_level="info",
         access_log=False,    # 桌面版不需要访问日志
@@ -687,8 +709,14 @@ def main() -> int:
         if conflict is not None:
             logger.warning("启动预检: %s", conflict.replace("\n", " "))
 
+        _bootstrap_mesh()
+
         port = _find_free_port(_BASE_PORT)
-        logger.info("桌面版后端将监听 127.0.0.1:%d", port)
+        logger.info("桌面版后端将监听 0.0.0.0:%d (网段邻居可连做种端点)", port)
+        # 心跳上报的端口必须是实际端口: 桌面版是动态的, 邻居按心跳里的值连。
+        from app.services import node_agent
+
+        node_agent.configure(port)
 
         # 后台线程起 uvicorn
         ready = threading.Event()

@@ -80,6 +80,10 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
                      f"获取 {target_day} 日K批次 {cur}/{total}", stage_pct=int(100 * cur / total) if total else 0)
 
             frames = []
+            # 「源这次到底给没给当日数据」与「给的是不是我们要的票」是两件事:
+            # 只按 symbols 过滤后 frames 空, 既可能是源挂了也可能是源没这只。
+            # 前者绝不能删记录 (那是数据丢失), 后者才有删除的依据。
+            source_responded = False
             for incoming in kline_sync.iter_daily_frames(
                 symbols, start_time=datetime.combine(target.day, datetime.min.time(), tzinfo=CN_TZ),
                 end_time=datetime.combine(target.day, datetime.max.time(), tzinfo=CN_TZ), asset_type=target.asset_type,
@@ -90,7 +94,11 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
                 if not {"symbol", "date"}.issubset(incoming.columns):
                     raise ValueError("数据源返回的日K缺少股票或日期字段")
                 incoming = incoming.with_columns(pl.col("date").cast(pl.Date, strict=False), pl.col("symbol").cast(pl.String))
-                incoming = incoming.filter((pl.col("date") == target.day) & pl.col("symbol").is_in(symbols))
+                incoming = incoming.filter(pl.col("date") == target.day)
+                if incoming.is_empty():
+                    continue
+                source_responded = True
+                incoming = incoming.filter(pl.col("symbol").is_in(symbols))
                 if not incoming.is_empty():
                     if not data_integrity.invalid_daily_rows(incoming, target.day).is_empty():
                         raise ValueError(f"数据源返回的 {target.day} 日K仍异常, 未写入正式数据")
@@ -98,7 +106,17 @@ def repair_integrity_issues(repo, capset, issues, *, backup_dir: Path, on_progre
             frame = (pl.concat(frames, how="diagonal_relaxed").unique(subset=["symbol", "date"], keep="last")
                      if frames else pl.DataFrame(schema={"symbol": pl.String, "date": pl.Date}))
             missing = required - set(frame["symbol"].to_list())
+            # 源也没给 = 补不回来。能确认是非交易记录, 或本地记录本身全是坏值,
+            # 才允许整条删掉; 否则如实报错。
+            #
+            # ★ 坏值那条只在「源确实返回了当日数据」时才认: 源这次完全没出声说明
+            # 取数本身失败了 (网络/权限/上游故障), 此时删任何记录都是数据丢失。
+            # 源给了当日数据、唯独缺这只且本地全是坏值, 才说明上游永久不提供它。
             confirmed = repo.daily_repair_nontrading_symbols(target.asset_type, target.day, sorted(missing))
+            if source_responded:
+                confirmed |= repo.daily_repair_invalid_symbols(
+                    target.asset_type, target.day, sorted(missing - confirmed),
+                )
             unresolved = missing - confirmed
             if unresolved or (frame.is_empty() and not confirmed):
                 codes = ", ".join(sorted(unresolved)[:10])

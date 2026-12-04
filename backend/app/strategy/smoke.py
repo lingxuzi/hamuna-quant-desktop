@@ -21,11 +21,13 @@ logger = logging.getLogger(__name__)
 
 # 这些后端的实跑需要别的数据域, 保存期不实跑:
 # - composite: 依赖子策略, 子策略各自有闸
-# - minute_filter: 依赖分钟 K 分区, 缺失时不该阻断日线策略的保存
 # matrix_native 不再跳过: 它的轴序是 (交易日 × 标的), 与直觉相反, 模型常写成
 # (标的 × 交易日) —— 代码能跑通但 0 命中, 静态校验和空跑都看不出来 (实测)。
 # 走 enriched 历史窗口实跑一次即可发现, 成本只多建一份矩阵。
-_SKIP_BACKENDS = frozenset({"composite", "minute_filter"})
+# minute_filter 也不再跳过: 它只在 timeframes=["1m"] 下才有数据, 走日线上下文
+# 实跑必然报 "requires minute history data" —— 那不是策略的错。改成按 1m 口径
+# 装配上下文再跑 (见 _minute_context)。
+_SKIP_BACKENDS = frozenset({"composite"})
 
 
 def _window_entry_count(engine, strategy, context) -> int:
@@ -87,6 +89,26 @@ def _load_error_message(engine, strategy_id: str, exc: Exception) -> str:
     return f"{message}: {details}" if details else message
 
 
+def _explain_run_error(exc: Exception) -> str:
+    """把运行期原始异常补一句可行动的提示。
+
+    原文保留 —— 模型回炉时要靠它定位; 但 ``operands could not be broadcast
+    together with shapes (43,5583) (44,5583)`` 这种对用户和模型都没有指引,
+    补上最常见成因 (手搓 cumsum 差分算滚动窗口, 差一行)。
+    """
+    message = str(exc) or type(exc).__name__
+    if "could not be broadcast together" in message:
+        return (
+            message
+            + " — 多为手写滚动窗口差一行: 改用 app.backtest.matrix 的 "
+            "valid_rolling_mean/max/min/std/sum(values, valid_mask, window), "
+            "不要用 np.cumsum 差分"
+        )
+    if "matrix shape" in message and "does not match expected" in message:
+        return message + " — 信号矩阵须按 market.shape 建"
+    return message
+
+
 def smoke_strategy(
     engine,
     repo,
@@ -126,8 +148,11 @@ def smoke_strategy(
     if as_of is None:
         return {"ok": True, "issues": [], "skipped": "no_market_data"}
 
+    # 分钟策略的数据源是当日分钟分区, 用日线上下文跑必然报 "requires minute
+    # history data" —— 那是口径错, 不是策略错。按它自己声明的 timeframe 装配。
+    timeframe = "1m" if s.execution_backend == "minute_filter" else "1d"
     try:
-        ctx = svc.build_strategy_context(engine, as_of, [strategy_id])
+        ctx = svc.build_strategy_context(engine, as_of, [strategy_id], timeframe=timeframe)
     except Exception as exc:  # noqa: BLE001 — 数据侧问题不阻断保存
         logger.info("strategy smoke %s: 数据准备失败, 跳过实跑: %s", strategy_id, exc)
         return {"ok": True, "issues": [], "skipped": f"context_failed: {exc}"}
@@ -135,10 +160,9 @@ def smoke_strategy(
     try:
         result = engine.run(strategy_id, ctx)
     except Exception as exc:  # noqa: BLE001 — 策略自身失败 → 阻断
-        message = str(exc) or type(exc).__name__
         return {
             "ok": False,
-            "issues": [{"code": "run_failed", "message": message}],
+            "issues": [{"code": "run_failed", "message": _explain_run_error(exc)}],
             "skipped": None,
         }
 

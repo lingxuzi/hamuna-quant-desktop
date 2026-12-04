@@ -23,6 +23,10 @@ logger = logging.getLogger(__name__)
 # 策略开发精简指南路径 (随 backend/app 打包进 Docker, 避免 .dockerignore 排除 docs/ 导致运行时缺失)
 GUIDE_PATH = Path(__file__).resolve().parent / "prompts" / "strategy-guide-compact.md"
 
+# QMT 可导出的后端白名单 —— 与 app/services/qmt_export.py 的 _supported() 同源。
+# 受限自选 (auto_qmt) 只在这两档之间挑, 保证生成的策略都能导出 QMT 脚本。
+_QMT_EXPORTABLE_BACKENDS = frozenset({"polars_expr", "matrix_native"})
+
 _SYSTEM_PREFIX = """你是A股量化策略设计专家。根据用户描述的需求，参考下方的《策略开发指南》生成一个完整的策略Python文件。
 
 文件与范围铁律（不可违反）:
@@ -276,7 +280,13 @@ class AIStrategyGenerator:
     def __init__(self, *, execution_backend: str | None = None) -> None:
         self._guide_cache: str | None = None
         # "auto" 与 None 同义: 不锁定后端, 由模型按规则自选。
-        self._execution_backend = None if execution_backend == "auto" else execution_backend
+        # "auto_qmt": 仍由模型自选, 但只许在 QMT 可导出的后端里挑 (白名单见下)。
+        self._allowed_backends: frozenset[str] | None = None
+        if execution_backend == "auto_qmt":
+            self._execution_backend = None
+            self._allowed_backends = _QMT_EXPORTABLE_BACKENDS
+        else:
+            self._execution_backend = None if execution_backend == "auto" else execution_backend
 
     def _get_guide(self) -> str:
         if self._guide_cache is None:
@@ -350,9 +360,13 @@ class AIStrategyGenerator:
             }
 
         backend = _strategy_execution_backend(ast.parse(code), meta)
-        if self._execution_backend in {"minute_filter", "matrix_native"} and backend != self._execution_backend:
+        if self._execution_backend is not None and backend != self._execution_backend:
             return {"code": code, "meta": meta, "valid": False,
                     "error": f"生成结果执行后端必须保持为 {self._execution_backend}"}
+        if self._allowed_backends is not None and backend not in self._allowed_backends:
+            return {"code": code, "meta": meta, "valid": False,
+                    "error": "生成结果执行后端必须是 "
+                             + " 或 ".join(sorted(self._allowed_backends))}
         entrypoint_error = _strategy_entrypoint_error(code, meta)
         if entrypoint_error:
             return {
@@ -463,12 +477,18 @@ class AIStrategyGenerator:
             backend = "polars_expr"
         if self._execution_backend in {"minute_filter", "matrix_native"}:
             backend = self._execution_backend
+        qmt_only = self._allowed_backends is not None
+        original_backend = backend
         # 跨日需求被塞进 polars_expr 时, 唯一可行的修法是换后端, 不能要求「保留原后端」。
         # 否则这一轮修复必然二次撞墙, 该类需求永远生成失败。
         cross_day_blocked = backend == "polars_expr" and "跨日算子" in error
+        if qmt_only and (backend not in self._allowed_backends or cross_day_blocked):
+            # 受限自选只有两档: 跨日逻辑唯一能落的 QMT 后端就是矩阵。
+            backend = "matrix_native"
         if backend == "matrix_native":
+            verb = "保留" if original_backend == "matrix_native" else "改为"
             entrypoint_requirement = (
-                '保留 EXECUTION_BACKEND = "matrix_native"，定义 MATRIX_STRATEGY，'
+                f'{verb} EXECUTION_BACKEND = "matrix_native"，定义 MATRIX_STRATEGY，'
                 "不得添加 filter() 或 filter_history()"
             )
         elif backend == "minute_filter":

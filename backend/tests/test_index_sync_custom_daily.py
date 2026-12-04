@@ -15,9 +15,13 @@ from app.services import index_sync, preferences
 class _FakeProvider:
     """自定义源替身: iter_daily/get_daily 记录入参并产出预置帧; frames 为空模拟「仅服务股票」。"""
 
-    def __init__(self, frames: list[pl.DataFrame] | None = None) -> None:
+    def __init__(self, frames: list[pl.DataFrame] | None = None,
+                 bulk_frames: list[pl.DataFrame] | None = None) -> None:
         self.frames = frames or []
+        self.bulk_frames = bulk_frames or []
+        self._bulk_yielded = False
         self.iter_calls: list[dict] = []
+        self.bulk_calls: list[dict] = []
 
     def iter_daily(self, symbols, start_time=None, end_time=None, asset_type="stock", on_chunk_done=None):
         self.iter_calls.append({
@@ -32,6 +36,24 @@ class _FakeProvider:
             "start_time": start_time, "end_time": end_time,
         })
         return pl.concat(self.frames, how="diagonal_relaxed") if self.frames else pl.DataFrame()
+
+    def iter_daily_files(self, days, symbols, asset_type="stock", on_day_done=None):
+        """整分区日K路径: 记录入参, 按预置帧逐日产出 (与 center 契约一致)。
+
+        仅对**首个日期**产出帧, 其余日期视作「中心无该分区」不产出 —— center 的单日
+        失败/缺分区正是这种语义。并发路径会把日期切段后逐段调用本方法, 所以绝不能
+        每段都吐同一帧 (那会把段数放大成帧数)。
+        """
+        self.bulk_calls.append({
+            "days": list(days), "asset_type": asset_type, "symbols": list(symbols),
+        })
+        if not self.bulk_frames:
+            return
+        # 只有第一段的第一天「有分区」, 避免并发分段把帧数放大
+        if self._bulk_yielded:
+            return
+        self._bulk_yielded = True
+        yield days[0], self.bulk_frames[0]
 
 
 class _FakeRepo:
@@ -52,6 +74,14 @@ class _FakeRepo:
 
     def get_etf_instruments(self):
         return pl.DataFrame({"symbol": ["510300.SH"]})
+
+    def get_instruments_asset(self, asset_type):
+        universe = {
+            "index": ["000001.SH", "399001.SZ"],
+            "etf": ["510300.SH"],
+            "stock": [],
+        }
+        return pl.DataFrame({"symbol": universe.get(asset_type, [])})
 
     def append_index_daily(self, df):
         self.index_rows.append(df)
@@ -216,3 +246,194 @@ def test_custom_etf_stock_only_falls_back_to_center(harness):
     assert provider.iter_calls[0]["asset_type"] == "etf"
     assert fallback.iter_calls[0]["asset_type"] == "etf"
     assert repo.etf_rows and repo.etf_rows[0].height == 1
+
+
+# ------------------------------------------------- 整分区文件路径 (P2P/整文件)
+def test_etf_daily_prefers_bulk_files_when_wide(harness):
+    """长窗口 + 高覆盖率: ETF 日K先走整分区 (经 center.iter_daily_files), 命中即返回。"""
+    from app.services import kline_sync
+
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_DAYS", 1)
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
+    bulk = _FakeProvider(bulk_frames=[_etf_df()])
+    # 生效源无数据, 默认源 center 提供整文件
+    _route(harness, _FakeProvider(frames=[]), bulk)
+    repo = _FakeRepo(harness.tmp_path)
+
+    rows = index_sync.sync_and_persist_etf_daily(repo, CapabilitySet())
+
+    assert rows == 1
+    assert bulk.bulk_calls and bulk.bulk_calls[0]["asset_type"] == "etf"
+    assert repo.etf_rows and repo.etf_rows[0].height == 1
+    assert bulk.iter_calls == []  # 整文件已命中, 不回流式
+
+
+def test_index_daily_bulk_falls_back_to_stream_when_no_data(harness):
+    """整文件拿不到数据 → 无声回落流式路径, 不丢同步。"""
+    from app.services import kline_sync
+
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_DAYS", 1)
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
+    fallback = _FakeProvider(frames=[_index_df()], bulk_frames=[])  # 整文件空
+    _route(harness, _FakeProvider(frames=[]), fallback)
+    repo = _FakeRepo(harness.tmp_path)
+
+    rows = index_sync.sync_and_persist_index_daily(repo, CapabilitySet())
+
+    assert rows == 2
+    assert fallback.bulk_calls  # 试过整文件
+    assert fallback.iter_calls[0]["asset_type"] == "index"  # 回落到流式
+
+
+def test_stream_empty_falls_back_to_bulk(harness):
+    """流式返回空 ≠ 没有数据: 中心 /v1/daily 快照未吸收当天分区时返回 []。
+
+    短窗口增量 (历史已满足时 daily_backfill_window 只给 1 天) 够不到整文件闸,
+    流式空 → 以前直接判「无数据」, 指数当天只剩实时行情写的 9 只核心指数。
+    整文件通道直接读盘、当天就有数据, 必须兜底。
+    """
+    from datetime import datetime
+
+    from app.services import kline_sync
+
+    # 保持真实闸值不缩小窗口 —— 正是「窗口太短够不到 bulk」这个场景
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_DAYS", 20)
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
+
+    class _StreamEmptyBulkHasData(_FakeProvider):
+        def iter_daily_files(self, days, symbols, asset_type="stock", on_day_done=None):
+            self.bulk_calls.append({"days": list(days), "asset_type": asset_type})
+            if self._bulk_yielded:
+                return
+            self._bulk_yielded = True
+            yield days[0], _index_df()
+
+        def iter_daily(self, symbols, start_time=None, end_time=None,
+                       asset_type="stock", on_chunk_done=None):
+            self.iter_calls.append({"asset_type": asset_type})
+            return iter([])  # 快照未吸收当天分区 → 空
+
+    provider = _StreamEmptyBulkHasData()
+    _route(harness, provider, provider)
+    repo = _FakeRepo(harness.tmp_path)
+
+    rows = index_sync.sync_and_persist_index_daily(
+        repo, CapabilitySet(),
+        start_date=datetime(2026, 12, 3), end_date=datetime(2026, 12, 3),
+    )
+
+    assert rows == 2, f"整文件有数据却判成「无数据」, 实际 {rows}"
+    assert provider.iter_calls, "应先试流式"
+    assert provider.bulk_calls, "流式空后应兜底整文件"
+    assert repo.index_rows and repo.index_rows[0].height == 2
+
+
+def test_bulk_frames_with_different_columns_still_concat(harness):
+    """整文件帧列集不固定 (当日分区多 quote_ts / 早年分区没有) 时不得整条路径失败。
+
+    严格 concat 会在 width 8 vs 9 上抛错, 异常被 `except Exception` 吞掉后静默回落
+    逐日 API —— 数据不丢, 但 10 年回补从 ~75s 退化到 ~160s, 并且只剩回退源覆盖的
+    那部分标的。这里断言两帧都经整文件路径落盘 (不回流式)。
+    """
+    from app.services import kline_sync
+
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_DAYS", 1)
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
+
+    plain = _index_df()  # 8 列
+    with_quote_ts = plain.with_columns(pl.lit(0).alias("quote_ts"))  # 9 列
+
+    stream = _FakeProvider(frames=[_index_df()])
+
+    class _Both(_FakeProvider):
+        """同一年的两帧列集不同 (模拟盘中/收盘后分区), 流式产出 8 列帧。
+
+        哪条路径被走到由落盘结果判定: 整文件成功 → 落 9 列; 回落流式 → 记 iter_calls。
+        """
+
+        _yielded = False
+
+        def iter_daily_files(self, days, symbols, asset_type="stock", on_day_done=None):
+            self.bulk_calls.append({
+                "days": list(days), "asset_type": asset_type, "symbols": list(symbols),
+            })
+            if self._yielded:  # 并发分段: 只吐一帧, 否则段数会放大成帧数
+                return
+            self._yielded = True
+            yield days[0], plain          # 8 列
+            yield days[0], with_quote_ts  # 9 列 → 严格 concat 会抛 width 8 vs 9
+
+        def iter_daily(self, symbols, start_time=None, end_time=None, asset_type="stock", on_chunk_done=None):
+            stream.iter_calls.append({"asset_type": asset_type})
+            yield plain
+
+    both = _Both(bulk_frames=[with_quote_ts])
+    from app.data_providers import custom as custom_sources
+
+    harness.monkeypatch.setattr(
+        custom_sources, "provider_has_dataset", lambda name, ds: ds == "daily",
+    )
+    harness.monkeypatch.setattr(custom_sources, "get_provider", lambda name: both)
+    repo = _FakeRepo(harness.tmp_path)
+
+    from datetime import datetime
+
+    rows = index_sync.sync_and_persist_index_daily(
+        repo, CapabilitySet(),
+        start_date=datetime(2026, 10, 19), end_date=datetime(2026, 10, 21),
+    )
+
+    assert rows == 4, f"两帧各 2 行都该落盘, 实际 {rows}"
+    assert stream.iter_calls == [], "整文件路径不该因列宽差异回落流式"
+    assert len(repo.index_rows) == 1
+    assert "quote_ts" in repo.index_rows[0].columns
+
+
+def test_split_by_year_keeps_order_and_boundaries():
+    """整文件落盘按自然年分批: 5 年窗口重算 5 次, 不是 1 次也不是 1200 次。"""
+    days = [
+        "2021-12-30", "2021-12-31",
+        "2022-01-03", "2022-12-30",
+        "2023-01-03",
+    ]
+    assert index_sync._split_by_year(days) == [
+        ["2021-12-30", "2021-12-31"],
+        ["2022-01-03", "2022-12-30"],
+        ["2023-01-03"],
+    ]
+    assert index_sync._split_by_year([]) == []
+
+
+def test_bulk_etf_persists_once_per_year(harness):
+    """5 年窗口的 ETF 整文件同步: 落盘次数 = 年数, 不随天数线性增长。
+
+    每帧落盘都要重算该批 symbol 的完整历史 (前复权 + 指标), 按天落盘会把
+    成本乘以天数; 整窗口一帧又会把 5 年数据常驻内存。
+    """
+    from app.services import kline_sync
+
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_DAYS", 1)
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
+
+    class _PerYearProvider(_FakeProvider):
+        """每个年份段的首日都产出一帧 (模拟中心每年都有分区)。"""
+
+        def iter_daily_files(self, days, symbols, asset_type="stock", on_day_done=None):
+            self.bulk_calls.append({
+                "days": list(days), "asset_type": asset_type, "symbols": list(symbols),
+            })
+            yield days[0], _etf_df()
+
+    bulk = _PerYearProvider(bulk_frames=[_etf_df()])
+    _route(harness, _FakeProvider(frames=[]), bulk)
+    repo = _FakeRepo(harness.tmp_path)
+
+    from datetime import datetime
+
+    index_sync.sync_and_persist_etf_daily(
+        repo, CapabilitySet(),
+        start_date=datetime(2022, 1, 3), end_date=datetime(2024, 12, 31),
+    )
+
+    # 2022 / 2023 / 2024 三段 → 三次落盘 (每次 append 一帧)
+    assert len(repo.etf_rows) == 3, f"应按年落盘 3 次, 实际 {len(repo.etf_rows)}"

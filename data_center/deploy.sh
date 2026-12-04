@@ -48,7 +48,9 @@ CENTER_TOKEN=$TOKEN
 CENTER_PORT=${CENTER_PORT:-3020}
 CENTER_REALTIME_URL=${CENTER_REALTIME_URL:-http://host.docker.internal:3018}
 CENTER_ACCOUNTS=/state/accounts.json
-CENTER_INVITE_CODE=
+CENTER_TRACKER_URL=
+CENTER_TRACKER_TOKEN=
+CENTER_MESH_IP=10.144.0.2
 # 扶摇 (财务/榜单/竞价/概念行业/交易日历)。留空则 ingest 跳过这些任务, 行情类不受影响。
 CENTER_FUYAO_KEY=
 EOF
@@ -67,7 +69,9 @@ fi
 export DATA_DIR
 export CENTER_STATE_DIR
 export CENTER_ACCOUNTS="$(grep -E '^CENTER_ACCOUNTS=' "$ENV_FILE" | cut -d= -f2-)"
-export CENTER_INVITE_CODE="$(grep -E '^CENTER_INVITE_CODE=' "$ENV_FILE" | cut -d= -f2-)"
+export CENTER_TRACKER_URL="$(grep -E '^CENTER_TRACKER_URL=' "$ENV_FILE" | cut -d= -f2-)"
+export CENTER_TRACKER_TOKEN="$(grep -E '^CENTER_TRACKER_TOKEN=' "$ENV_FILE" | cut -d= -f2-)"
+export CENTER_MESH_IP="$(grep -E '^CENTER_MESH_IP=' "$ENV_FILE" | cut -d= -f2-)"
 export CENTER_PORT="$(grep -E '^CENTER_PORT=' "$ENV_FILE" | cut -d= -f2-)"
 export CENTER_REALTIME_URL="$(grep -E '^CENTER_REALTIME_URL=' "$ENV_FILE" | cut -d= -f2-)"
 export CENTER_FUYAO_KEY="$(grep -E '^CENTER_FUYAO_KEY=' "$ENV_FILE" | cut -d= -f2-)"
@@ -76,6 +80,9 @@ TOKEN="$(grep -E '^CENTER_TOKEN=' "$ENV_FILE" | cut -d= -f2-)"
 # ── 3. 执行 ─────────────────────────────────────────────
 case "${1:-deploy}" in
   deploy)
+    # 本机/服务器只有 8 核 7.7G 且 swap 常满, docker build 会与常驻服务抢内存
+    # 触发 OOM。镜像一律本机构建 → docker save | gzip → 传输 → docker load。
+    [[ "${ALLOW_BUILD:-0}" == "1" ]] || die "拒绝在本机构建镜像 (会 OOM)。用 './deploy.sh up'; 真要构建就 ALLOW_BUILD=1 ./deploy.sh deploy"
     info "构建镜像..."
     "${COMPOSE[@]}" build
     info "启动容器..."

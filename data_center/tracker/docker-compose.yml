@@ -11,7 +11,23 @@ services:
     ports:
       - "${TRACKER_PORT:-42100}:42100"
     environment:
+      # 运维令牌: 只看 stats / 导出账号镜像 (给中心同步)。
       - TRACKER_TOKEN=${TRACKER_TOKEN:-}
+      # 账号库: 客户端只配 tracker 地址, 注册/登录都打到这。
+      - TRACKER_ACCOUNTS=/data/accounts.json
+      - TRACKER_INVITE_CODE=${TRACKER_INVITE_CODE:-}
+      - TRACKER_NO_REGISTER=${TRACKER_NO_REGISTER:-}
+      # 入网配置: 随登录下发, 客户端由此建 TUN。
+      - TRACKER_MESH_NAME=${TRACKER_MESH_NAME:-HMCZ-MESH}
+      - TRACKER_MESH_SECRET=${TRACKER_MESH_SECRET:-}
+      - TRACKER_MESH_PEERS=${TRACKER_MESH_PEERS:-tcp://116.62.181.59:12010}
+      # 一次性迁移: 首次启动且 /data/accounts.json 不存在时, 从挂进来的中心旧库导入。
+      # 导入完留空重启即可 (文件已存在就不再读它)。
+      - TRACKER_MIGRATE_FROM=${TRACKER_MIGRATE_FROM:-}
+    volumes:
+      - tracker-data:/data
+      # 迁移源只读挂载; 迁移完成后可从 compose 移除
+      - ${TRACKER_MIGRATE_FILE:-/dev/null}:/migrate/accounts.json:ro
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:42100/healthz"]
@@ -19,3 +35,6 @@ services:
       timeout: 5s
       start_period: 10s
       retries: 3
+
+volumes:
+  tracker-data:

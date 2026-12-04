@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>H-Quant 标志</title>
+  <!-- 白文印：赭石方印里挖出字母 H。印框、立柱、横梁同宽（36/256），
+       横梁光学校正为 24，略高于几何中线。 -->
+  <path d="M28 28 H228 V228 H28 Z
+           M64 66 V192 H100 V66 Z
+           M156 66 V192 H192 V66 Z
+           M100 111 H156 V135 H100 Z" fill="#000" fill-rule="evenodd"/>
+</svg>

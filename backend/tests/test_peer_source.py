@@ -1,0 +1,352 @@
+"""对等选源: 候选过滤、延迟排序、按序校验日期、缓存拆分。
+
+不依赖真实 tracker/网络 —— 全部在 httpx 层打桩。
+"""
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from app.services import peer_source as ps
+
+NODES = [
+    {"ip": "10.144.1.10", "port": 3018, "ds_caps": ["daily"]},
+    {"ip": "10.144.1.11", "port": 3018, "ds_caps": ["daily", "minute"]},
+    {"ip": "10.144.1.12", "port": 3018, "ds_caps": []},
+]
+
+
+@pytest.fixture(autouse=True)
+def _clear_cache():
+    """模块级缓存跨用例残留会让结果依赖执行顺序。"""
+    ps._cand_cache = None
+    ps._rank_cache.clear()
+    yield
+    ps._cand_cache = None
+    ps._rank_cache.clear()
+
+
+class _Resp:
+    def __init__(self, status=200, data=None):
+        self.status_code = status
+        self._data = data or {}
+
+    def json(self):
+        return self._data
+
+
+def test_candidates_returns_list(monkeypatch):
+    monkeypatch.setattr(ps, "tracker_url", lambda: "http://tracker.test")
+    monkeypatch.setattr(ps.httpx, "get", lambda *a, **k: _Resp(200, {"nodes": NODES}))
+    assert ps._fetch_candidates() == NODES
+
+
+def test_candidates_empty_when_tracker_unconfigured(monkeypatch):
+    """源码运行默认无 TRACKER_URL → 不做对等消费, 也不该发请求。"""
+    monkeypatch.setattr(ps, "tracker_url", lambda: "")
+    called = []
+    monkeypatch.setattr(ps.httpx, "get", lambda *a, **k: called.append(1) or _Resp(200, {}))
+    assert ps._fetch_candidates() == []
+    assert called == []
+
+
+def test_candidates_failure_returns_empty(monkeypatch):
+    def boom(*a, **k):
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(ps.httpx, "get", boom)
+    assert ps._fetch_candidates() == []
+
+
+def test_pick_peer_returns_none_without_candidates(monkeypatch):
+    monkeypatch.setattr(ps, "_candidates", lambda: [])
+    assert ps.pick_peer("daily", "2026-12-01") is None
+
+
+def test_pick_peer_excludes_self(monkeypatch):
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.1.10")
+    monkeypatch.setattr(ps, "_candidates", lambda: [NODES[0]])
+    assert ps.pick_peer("daily", "2026-12-01") is None
+
+
+def test_pick_peer_keeps_nodes_with_unknown_caps(monkeypatch):
+    """ds_caps 为空 = 未知, 不能据此排除; ds_caps 明确不含才筛掉。"""
+    minute_only = {"ip": "10.144.1.11", "port": 3018, "ds_caps": ["minute"]}
+    unknown = {"ip": "10.144.1.12", "port": 3018, "ds_caps": []}
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.0.2")
+    monkeypatch.setattr(ps, "_candidates", lambda: [minute_only, unknown])
+    probed = []
+
+    def _probe(base, *a):
+        probed.append(base)
+        return base.endswith(".12:3018")  # 只有 ds_caps 为空那台有
+
+    monkeypatch.setattr(ps, "_has_partition", _probe)
+    monkeypatch.setattr(ps, "_latency", lambda *a: 0.01)
+    assert ps.pick_peer("daily", "2026-12-01") == "http://10.144.1.12:3018"
+    # .11 明确声明只有 minute, 不该被探测
+    assert not any(".11:3018" in b for b in probed)
+
+
+def test_pick_peer_prefers_faster_node_among_hits(monkeypatch):
+    """两台都有这天时取更快的, 与并发返回顺序无关。"""
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.0.2")
+    monkeypatch.setattr(ps, "_candidates", lambda: NODES[:2])
+    # .10 快, .11 慢
+    monkeypatch.setattr(ps, "_latency", lambda b, *a: 0.05 if b.endswith(".10:3018") else 0.5)
+    monkeypatch.setattr(ps, "_has_partition", lambda *a: True)
+    assert ps.pick_peer("daily", "2026-12-01") == "http://10.144.1.10:3018"
+
+
+def test_pick_peer_falls_to_slower_node_when_fastest_lacks_date(monkeypatch):
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.0.2")
+    monkeypatch.setattr(ps, "_candidates", lambda: NODES[:2])
+    monkeypatch.setattr(ps, "_latency", lambda b, *a: 0.05 if b.endswith(".10:3018") else 0.5)
+    monkeypatch.setattr(ps, "_has_partition", lambda b, *a: b.endswith(".11:3018"))
+    assert ps.pick_peer("daily", "2026-12-01") == "http://10.144.1.11:3018"
+
+
+def test_off_mesh_returns_none_without_probing(monkeypatch):
+    """没建 TUN 时对等地址都不可达, 不该每分区白等超时。"""
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "")
+    monkeypatch.setattr(ps, "_candidates", lambda: NODES)
+    called = []
+
+    def _lat(*a):
+        called.append(a)
+        return 0.01
+
+    monkeypatch.setattr(ps, "_latency", _lat)
+    monkeypatch.setattr(ps, "_has_partition", _lat)
+    assert ps.pick_peer("daily", "2026-12-01") is None
+    assert called == []
+
+
+def test_pick_peer_none_when_no_node_has_partition(monkeypatch):
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.0.2")
+    monkeypatch.setattr(ps, "_candidates", lambda: NODES[:2])
+    monkeypatch.setattr(ps, "_latency", lambda *a: 0.01)
+    monkeypatch.setattr(ps, "_has_partition", lambda *a: False)
+    assert ps.pick_peer("daily", "2026-12-01") is None
+
+
+def test_ranking_cached_but_date_still_verified(monkeypatch):
+    """排序缓存命中后, 另一天仍要 HEAD 验证 —— 否则会拿到没有该天的节点。"""
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.0.2")
+    monkeypatch.setattr(ps, "_candidates", lambda: NODES[:2])
+    monkeypatch.setattr(ps, "_latency", lambda b, *a: 0.01 if b.endswith(".10:3018") else 0.5)
+    calls = {"latency": 0}
+
+    def _lat(base, *a):
+        calls["latency"] += 1
+        return 0.01 if base.endswith(".10:3018") else 0.5
+
+    monkeypatch.setattr(ps, "_latency", _lat)
+    present = {"2026-12-01": ".10", "2026-12-02": ".11"}
+
+    def _probe(base, _ds, date):
+        return base.endswith(present[date] + ":3018")
+
+    monkeypatch.setattr(ps, "_has_partition", _probe)
+
+    assert ps.pick_peer("daily", "2026-12-01") == "http://10.144.1.10:3018"
+    n_after_first = calls["latency"]
+    # 第二天: 排序应复用缓存, 不再测延迟
+    assert ps.pick_peer("daily", "2026-12-02") == "http://10.144.1.11:3018"
+    assert calls["latency"] == n_after_first
+
+
+def test_candidates_cached_across_picks(monkeypatch):
+    """回补上千个分区时不能每个分区都问一次 tracker。"""
+    calls = {"n": 0}
+
+    def _fetch():
+        calls["n"] += 1
+        return list(NODES[:2])
+
+    monkeypatch.setattr(ps, "_fetch_candidates", _fetch)
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.0.2")
+    monkeypatch.setattr(ps, "_latency", lambda *a: 0.01)
+    monkeypatch.setattr(ps, "_has_partition", lambda *a: True)
+
+    ps.pick_peer("daily", "2026-12-01")
+    ps.pick_peer("daily", "2026-12-02")
+    assert calls["n"] == 1
+
+
+def test_pick_peer_includes_center_by_latency(monkeypatch):
+    """中心参与排队: 延迟最低就选它, 用 /v1/files + api_key 探测。"""
+    center = {"ip": "10.144.0.2", "port": 3020, "kind": "center", "ds_caps": ["daily"]}
+    client = {"ip": "10.144.1.11", "port": 3018, "kind": "slave", "ds_caps": ["daily"]}
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.1.9")
+    monkeypatch.setattr(ps, "_candidates", lambda: [center, client])
+    # 中心近 (同网段家宽), 从属节点绕远
+    monkeypatch.setattr(ps, "_latency", lambda b, *a: 0.01 if ":3020" in b else 0.5)
+    seen = []
+
+    def _probe(base, tag):
+        seen.append((base, tag))
+        return True
+
+    from app.plugins.center import provider as center_provider
+
+    monkeypatch.setattr(center_provider, "center_token", lambda: "hqc_k")
+
+    def _head(url, headers=None, **kw):
+        seen.append((url, headers or {}))
+        return type("R", (), {"status_code": 200})()
+
+    monkeypatch.setattr(ps.httpx, "head", _head)
+    assert ps.pick_peer("daily", "2026-12-01") == "http://10.144.0.2:3020"
+    paths = [u for u, _ in seen if isinstance(u, str)]
+    assert any(u.endswith("/v1/files") for u in paths)
+    auths = [h for u, h in seen if isinstance(h, dict)]
+    assert any(h.get("Authorization") == "Bearer hqc_k" for h in auths)
+
+def test_slave_nodes_have_no_bearer(monkeypatch):
+    """从属节点走 /api/node/files, 不加 Authorization (网段地址即门禁)。"""
+    node = {"ip": "10.144.1.11", "port": 3018, "kind": "slave"}
+    seen = {}
+
+    def _head(url, headers=None, **kw):
+        seen["url"], seen["headers"] = url, headers or {}
+        return type("R", (), {"status_code": 200})()
+
+    monkeypatch.setattr(ps.httpx, "head", _head)
+    assert ps._has_partition("http://10.144.1.11:3018", "daily", "2026-12-01")
+    assert seen["url"].endswith("/api/node/files")
+    assert "Authorization" not in seen["headers"]
+
+
+def test_tracker_auth_headers_follow_stored_token(monkeypatch):
+    from app.services import node_agent
+
+    monkeypatch.setattr(node_agent, "tracker_token", lambda: "v1.1.abc")
+    assert node_agent._auth_headers() == {"Authorization": "Bearer v1.1.abc"}
+    monkeypatch.setattr(node_agent, "tracker_token", lambda: "")
+    assert node_agent._auth_headers() == {}
+
+
+def test_heartbeat_sends_kind_slave_and_api_key(monkeypatch):
+    from app.services import node_agent
+
+    monkeypatch.setattr(node_agent, "tracker_url", lambda: "http://tracker.test")
+    monkeypatch.setattr(node_agent, "mesh_ip", lambda: "10.144.1.18")
+    monkeypatch.setattr(node_agent, "_ds_caps", lambda: ["daily"])
+    monkeypatch.setattr(node_agent, "tracker_token", lambda: "v1.1.abc")
+    seen = {}
+
+    class _R:
+        status_code = 200
+
+    def _post(url, **kw):
+        seen.update(kw)
+        return _R()
+
+    monkeypatch.setattr(node_agent.httpx, "post", _post)
+    assert node_agent._send_once() is True
+    assert seen["json"]["kind"] == "slave"
+    assert seen["headers"] == {"Authorization": "Bearer v1.1.abc"}
+
+
+def test_node_agent_mesh_ip_rejects_non_mesh(monkeypatch):
+    from app.services import node_agent
+
+    class _Sock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def settimeout(self, _):
+            pass
+
+        def connect(self, _):
+            pass
+
+        def getsockname(self):
+            return ("192.168.1.21", 12345)
+
+    monkeypatch.setattr(node_agent.socket, "socket", lambda *a, **k: _Sock())
+    assert node_agent.mesh_ip() == ""
+
+
+def test_node_agent_mesh_ip_accepts_mesh(monkeypatch):
+    from app.services import node_agent
+
+    class _Sock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def settimeout(self, _):
+            pass
+
+        def connect(self, _):
+            pass
+
+        def getsockname(self):
+            return ("10.144.1.18", 12345)
+
+    monkeypatch.setattr(node_agent.socket, "socket", lambda *a, **k: _Sock())
+    assert node_agent.mesh_ip() == "10.144.1.18"
+
+
+def test_send_once_skips_when_tracker_unconfigured(monkeypatch):
+    """没配 TRACKER_URL 时不该发心跳 —— 开发机不该出现在别人的候选列表里。"""
+    from app.services import node_agent
+
+    monkeypatch.setattr(node_agent, "tracker_url", lambda: "")
+    called = []
+    monkeypatch.setattr(node_agent.httpx, "post", lambda *a, **k: called.append(1))
+    assert node_agent._send_once() is False
+    assert called == []
+
+
+def test_send_once_posts_to_configured_tracker(monkeypatch):
+    from app.services import node_agent
+
+    monkeypatch.setattr(node_agent, "tracker_url", lambda: "http://tracker.test")
+    monkeypatch.setattr(node_agent, "mesh_ip", lambda: "10.144.1.18")
+    monkeypatch.setattr(node_agent, "_ds_caps", lambda: ["daily"])
+    seen = {}
+
+    class _R:
+        status_code = 200
+
+    def _post(url, **kw):
+        seen["url"] = url
+        seen["body"] = kw.get("json")
+        return _R()
+
+    monkeypatch.setattr(node_agent.httpx, "post", _post)
+    node_agent.configure(3042)
+    assert node_agent._send_once() is True
+    assert seen["url"] == "http://tracker.test/v1/node/heartbeat"
+    assert seen["body"]["port"] == 3042
+    assert seen["body"]["ip"] == "10.144.1.18"
+
+def test_fetch_partition_dispatches_by_kind(monkeypatch):
+    """下载也按 kind 走两条路: 中心带 Bearer, 从属不带。"""
+    center = {"ip": "10.144.0.2", "port": 3020, "kind": "center"}
+    slave = {"ip": "10.144.1.11", "port": 3018, "kind": "slave"}
+    monkeypatch.setattr(ps, "_candidates", lambda: [center, slave])
+    from app.plugins.center import provider as center_provider
+
+    monkeypatch.setattr(center_provider, "center_token", lambda: "hqc_k")
+    seen = []
+
+    def _get(url, headers=None, **kw):
+        seen.append((url, headers or {}))
+        return type("R", (), {"status_code": 200})()
+
+    monkeypatch.setattr(ps.httpx, "get", _get)
+    ps.fetch_partition("http://10.144.0.2:3020", "daily", "2026-12-01")
+    ps.fetch_partition("http://10.144.1.11:3018", "daily", "2026-12-01")
+    assert seen[0][0].endswith("/v1/files")
+    assert seen[0][1].get("Authorization") == "Bearer hqc_k"
+    assert seen[1][0].endswith("/api/node/files")
+    assert "Authorization" not in seen[1][1]

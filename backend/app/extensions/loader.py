@@ -35,12 +35,22 @@ def _custom_module_names() -> list[str]:
 
 def configure_backend_extensions(
     app: FastAPI,
+    *,
+    only: frozenset[str] | None = None,
 ) -> tuple[BackendExtensionRegistry, tuple[BackendExtensionLoadError, ...]]:
-    """Import custom modules and register validated routes and policies."""
+    """Import custom modules and register validated routes and policies.
+
+    ``only`` 限定只加载指定模块 (按 ``app.custom`` 下的短名, 如 ``paper_execution``)。
+    lite 档用它只装模拟盘策略跟单一个扩展, 其余一律不发现 —— 扩展点是核心域
+    能力, lite 不承诺契约, 但 paper_execution 属于「模拟盘」四块功能之一。
+    """
     registry = BackendExtensionRegistry()
     errors: list[BackendExtensionLoadError] = []
 
     for module_name in _custom_module_names():
+        if only is not None and module_name.rsplit(".", 1)[-1] not in only:
+            logger.info("extension %s 不在本次加载白名单, 跳过", module_name)
+            continue
         try:
             module = importlib.import_module(module_name)
             extension_id = getattr(module, "EXTENSION_ID", None)

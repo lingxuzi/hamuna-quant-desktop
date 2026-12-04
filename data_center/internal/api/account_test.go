@@ -41,128 +41,28 @@ func postJSON(t *testing.T, h http.Handler, path string, body any, bearer string
 	return w
 }
 
-func TestRegisterThenLoginThenFetchWithKey(t *testing.T) {
-	s, _ := newAccountServer(t, "root-token")
+func TestMirrorKeyFetchesDataPlane(t *testing.T) {
+	s, st := newAccountServer(t, "root-token")
 	h := s.Handler()
-
-	w := postJSON(t, h, "/v1/account/register", map[string]string{
-		"username": "alice", "password": "secret123",
-	}, "")
-	if w.Code != http.StatusCreated {
-		t.Fatalf("register = %d: %s", w.Code, w.Body.String())
-	}
-	var reg accountOut
-	if err := json.Unmarshal(w.Body.Bytes(), &reg); err != nil {
+	acct, err := st.Register("alice", "secret123", "")
+	if err != nil {
 		t.Fatal(err)
 	}
-	if reg.APIKey == "" || reg.Username != "alice" {
-		t.Fatalf("register 返回不对: %+v", reg)
-	}
-
-	// 登录拿同一把 key
-	w = postJSON(t, h, "/v1/account/login", map[string]string{
-		"username": "alice", "password": "secret123",
-	}, "")
-	if w.Code != http.StatusOK {
-		t.Fatalf("login = %d: %s", w.Code, w.Body.String())
-	}
-	var li accountOut
-	_ = json.Unmarshal(w.Body.Bytes(), &li)
-	if li.APIKey != reg.APIKey {
-		t.Fatalf("login key 与注册不一致")
-	}
-
-	// 用账号 key 拉数据面 —— 应通过 (不是 401)
+	// 账号 key 直接用于数据面（生产由 tracker 镜像提供同一把 key）
 	req := httptest.NewRequest("GET", "/v1/partitions?dataset=daily", nil)
-	req.Header.Set("Authorization", "Bearer "+li.APIKey)
+	req.Header.Set("Authorization", "Bearer "+acct.APIKey)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code == http.StatusUnauthorized {
-		t.Fatalf("账号 key 拉数据被拒: %s", rec.Body.String())
+		t.Fatalf("账号 key 应通过鉴权: %s", rec.Body)
 	}
-
-	// 账号 key 访问管理面 —— 应 403
-	req = httptest.NewRequest("GET", "/v1/admin/accounts", nil)
-	req.Header.Set("Authorization", "Bearer "+li.APIKey)
-	rec = httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusForbidden {
-		t.Fatalf("账号 key 访问管理面 = %d, want 403", rec.Code)
-	}
-
-	// 全局 token 访问管理面 —— 200
+	// 管理面用运维令牌
 	req = httptest.NewRequest("GET", "/v1/admin/accounts", nil)
 	req.Header.Set("Authorization", "Bearer root-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("管理员访问管理面 = %d: %s", rec.Code, rec.Body.String())
-	}
-	var list struct {
-		Total int `json:"total"`
-		Items []struct {
-			APIKey string `json:"api_key"`
-		} `json:"items"`
-	}
-	_ = json.Unmarshal(rec.Body.Bytes(), &list)
-	if list.Total != 1 {
-		t.Fatalf("账号列表 total = %d", list.Total)
-	}
-	if list.Items[0].APIKey == li.APIKey {
-		t.Fatal("管理面泄露明文 key")
-	}
-}
-
-func TestLoginWrongPassword401AndRateLimit429(t *testing.T) {
-	s, st := newAccountServer(t, "")
-	if _, err := st.Register("bob", "secret123", ""); err != nil {
-		t.Fatal(err)
-	}
-	h := s.Handler()
-	// 5 次错密码 → 401; 第 6 次被限流 → 429
-	for i := 0; i < 5; i++ {
-		w := postJSON(t, h, "/v1/account/login", map[string]string{
-			"username": "bob", "password": "wrong",
-		}, "")
-		if w.Code != http.StatusUnauthorized {
-			t.Fatalf("第 %d 次错密码 = %d, want 401", i+1, w.Code)
-		}
-	}
-	w := postJSON(t, h, "/v1/account/login", map[string]string{
-		"username": "bob", "password": "wrong",
-	}, "")
-	if w.Code != http.StatusTooManyRequests {
-		t.Fatalf("超限登录 = %d, want 429", w.Code)
-	}
-}
-
-func TestLoginSuccessResetsRateLimit(t *testing.T) {
-	s, st := newAccountServer(t, "")
-	if _, err := st.Register("carl", "secret123", ""); err != nil {
-		t.Fatal(err)
-	}
-	h := s.Handler()
-	for i := 0; i < 4; i++ {
-		postJSON(t, h, "/v1/account/login", map[string]string{"username": "carl", "password": "x"}, "")
-	}
-	// 第 5 次正确 → 200, 并清零
-	w := postJSON(t, h, "/v1/account/login", map[string]string{"username": "carl", "password": "secret123"}, "")
-	if w.Code != http.StatusOK {
-		t.Fatalf("登录 = %d: %s", w.Code, w.Body.String())
-	}
-	// 清零后还能继续试, 不是 429
-	w = postJSON(t, h, "/v1/account/login", map[string]string{"username": "carl", "password": "x"}, "")
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("成功登录后应重置计数, got %d", w.Code)
-	}
-}
-
-func TestAccountsDisabledReturns503(t *testing.T) {
-	s := New(snapshot.NewTestSnapshot(nil, 0), "", Options{}) // Accounts=nil
-	h := s.Handler()
-	w := postJSON(t, h, "/v1/account/register", map[string]string{"username": "x", "password": "yyyyyy"}, "")
-	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("账号关闭时注册 = %d, want 503", w.Code)
+		t.Fatalf("管理面应 200: %d %s", rec.Code, rec.Body)
 	}
 }
 

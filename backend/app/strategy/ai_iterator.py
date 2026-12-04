@@ -64,11 +64,11 @@ class AIStrategyIterator:
             "final_meta": dict,
         }
         """
-        # "auto" = 让生成器自己按规则选后端; 只有显式指定时才锁定。
-        fixed_backend = execution_backend if execution_backend not in (None, "auto") else None
+        # "auto" / "auto_qmt" 都交给生成器自选 (后者额外限 QMT 可导出后端);
+        # 只有显式指定单一后端时才锁定。
         generator = (
-            AIStrategyGenerator(execution_backend=fixed_backend)
-            if fixed_backend else AIStrategyGenerator()
+            AIStrategyGenerator(execution_backend=execution_backend)
+            if execution_backend else AIStrategyGenerator()
         )
         tools = tool_catalog.build_tool_schemas()
 

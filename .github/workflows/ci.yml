@@ -63,6 +63,39 @@ jobs:
       - name: 构建 (tsc + vite)
         run: pnpm build
 
+  frontend-lite:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend_lite
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      # lite 的测试靠 node --experimental-strip-types 直接跑 .ts (Node 22.6+ 才有该
+      # flag)。用 24 LTS: 本机在 24.16 上验证过 9 个测试全过, 22.x 未实测。
+      - name: 设置 Node 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: 'pnpm'
+          cache-dependency-path: frontend_lite/pnpm-lock.yaml
+
+      - name: 安装依赖
+        run: pnpm install --frozen-lockfile
+
+      # 纯 node --experimental-strip-types 跑的断言, 不起浏览器。
+      - name: 单元测试
+        run: pnpm test
+
+      # tsc -b && vite build, 产物 dist-lite (打包版 HQUANT_FRONTEND=lite 直接吃这个目录)
+      - name: 构建 (tsc + vite)
+        run: pnpm build
+
   windows-mining-lock:
     name: Windows mining lock recovery
     runs-on: windows-latest

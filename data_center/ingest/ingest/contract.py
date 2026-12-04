@@ -63,6 +63,54 @@ INSTRUMENTS_SLIM = {
     "symbol": pl.String, "name": pl.String, "code": pl.String, "asset_type": pl.String,
 }
 
+# ── 市场统计 (整市场一行/日) ─────────────────────────────────────────────
+# 源自 eltdx ``helpers.market_stat()``: 通达信实时汇总口径, 字段名自解释。
+# ★ 它没有 trade_date 参数 —— 只能取到「当下」这一份, 历史必须在每个交易日
+#   收盘后落一次才攒得下来。所以这张表的价值在于「从今天开始积累」, 不是回填。
+# 这也是 880 段那批「涨跌家数」黑箱标的的正解: 语义明确、有官方口径。
+MARKET_STAT = {
+    "date": pl.Date,
+    "up_count": pl.Int32, "down_count": pl.Int32, "neutral_count": pl.Int32,
+    "suspended_count": pl.Int32, "total_count": pl.Int32,
+    "limit_up_count": pl.Int32, "limit_down_count": pl.Int32,
+    "total_amount": pl.Float64, "total_volume": pl.Float64,
+    "total_market_cap": pl.Float64,
+}
+
+# ── 涨跌停价 (逐只/日) ───────────────────────────────────────────────────
+# 源自 ``helpers.stock_daily_price_limits(codes, trade_date=...)``。
+# ★ 带 trade_date, 是唯一能**回填历史**的新数据源 —— 但上游只对 2023-08-16 及
+#   之后给真实数据, 更早全是 pre_close=None 的空壳行 (2026-12-03 二分实测)。
+#   详见 ``ingest/fetchers/market_extra.py`` 的空壳行过滤。
+# 有了它, 涨停判定不再需要客户端复刻 price_limits 规则 —— 上游直接给价。
+# limit_rule 是规则名 (main_10pct / star_20pct / bj_30pct / st_5pct ...),
+# limit_status 是当日状态 (normal / ...), 两者都是上游字符串, 原样搬运不改写。
+PRICE_LIMIT = {
+    "symbol": pl.String, "trade_date": pl.Date,
+    "pre_close": pl.Float64, "limit_up": pl.Float64, "limit_down": pl.Float64,
+    "limit_ratio_pct": pl.Float64,
+    "limit_rule": pl.String, "limit_status": pl.String,
+    "pre_close_source": pl.String,
+}
+
+# ── 资金流 (逐只/日) ─────────────────────────────────────────────────────
+# 源自 ``money_flow.daily(codes)`` (当日) 与 ``money_flow.history(codes, days=N)``。
+# ★ 上游 history 只保留最近 60 天, 不每日落盘就永久丢失 —— 这是三张表里唯一
+#   有时间紧迫性的。主力净额 = 大单 + 超大单; 分档净额是四档各自净买入。
+# 单位: 元 (上游直接给元, 不是万元)。ratio 是百分比数值 (4.682 表示 4.682%)。
+MONEY_FLOW = {
+    "symbol": pl.String, "date": pl.Date,
+    "total_amount": pl.Float64,
+    "main_net": pl.Float64, "main_ratio": pl.Float64,
+    "main_buy_net": pl.Float64, "main_buy_ratio": pl.Float64,
+    "super_large_net": pl.Float64, "large_net": pl.Float64,
+    "medium_net": pl.Float64, "small_net": pl.Float64,
+    "main_buy_super_large_net": pl.Float64,
+    "main_buy_large_net": pl.Float64,
+    "main_buy_medium_net": pl.Float64,
+    "main_buy_small_net": pl.Float64,
+}
+
 # 数据集 → 契约 schema。写入前一律按此定型, 不许 polars 自行推断。
 SCHEMAS: dict[str, dict[str, pl.DataType]] = {
     "kline_daily": DAILY,
@@ -76,6 +124,9 @@ SCHEMAS: dict[str, dict[str, pl.DataType]] = {
     "instruments": INSTRUMENTS,
     "instruments_index": INSTRUMENTS_SLIM,
     "instruments_etf": INSTRUMENTS_SLIM,
+    "market_stat": MARKET_STAT,
+    "price_limit": PRICE_LIMIT,
+    "money_flow": MONEY_FLOW,
 }
 
 # 瞬态数据集 (点目录): 盘中写, 收盘清理。不进 SCHEMAS 的分区契约,

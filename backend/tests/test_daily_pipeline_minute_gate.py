@@ -5,7 +5,7 @@ minute 数据集时, 本轮静默跳过分钟阶段, 不跨源回退。
 """
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -58,6 +58,9 @@ def _run_pipeline(tmp_path: Path, monkeypatch, minute_provider: str,
     repo = SimpleNamespace(
         store=SimpleNamespace(data_dir=tmp_path),
         latest_daily_date=lambda: date(2026, 9, 28),
+        earliest_daily_date=lambda: date(2026, 9, 28),
+        # 分钟历史已够 1 年 → 走偏好天数 (5 天) 的常规增量, 不触发向前补齐
+        earliest_minute_date=lambda: daily_pipeline.cn_today() - timedelta(days=400),
     )
     return daily_pipeline.run_now(repo, CapabilitySet(set())), calls
 

@@ -270,6 +270,127 @@ def test_sync_daily_from_bulk_files_auth_error_propagates(no_center, monkeypatch
         )
 
 
+# ── 4b. 日K分段并发 (10年回补 22.5分 → 5.9分) ────────────────────
+def test_split_days_contiguous_covers_all_in_order():
+    """分段必须无遗漏、无重叠、保序 —— 否则并发会把某天拉两次或漏一天。"""
+    days = [datetime(2026, 1, 1).replace(day=1) for _ in range(1)]  # 占位, 下面用序号
+    seq = list(range(11))
+    for n in (1, 2, 3, 4, 7):
+        segs = ks._split_days_contiguous(seq, n)
+        assert [x for s in segs for x in s] == seq, (n, segs)
+        assert all(s for s in segs), (n, segs)
+        assert len(segs) <= n
+
+
+def test_split_days_contiguous_edge_cases():
+    assert ks._split_days_contiguous([], 4) == [[]]
+    assert ks._split_days_contiguous([1], 4) == [[1]]
+
+
+def test_bulk_daily_concurrent_preserves_order_and_rows(monkeypatch, tmp_path):
+    """多段并发取数: 结果按段原顺序进入持久化, 行数与串行一致, 不丢天。"""
+
+    class _Store:
+        data_dir = tmp_path
+
+    class _Repo:
+        store = _Store()
+
+        def append_daily(self, df):
+            raise AssertionError("单文件改名分支不该走 append_daily")
+
+        def refresh_view(self, *_a, **_k):
+            pass
+
+    days = [datetime(2026, 8, 10 + i) for i in range(8)]  # 8 个工作日
+
+    class _Provider:
+        def __init__(self):
+            self.seen: list[str] = []
+            self._lock = __import__("threading").Lock()
+
+        def iter_daily_files(self, dates, symbols, asset_type="stock", on_day_done=None):
+            with self._lock:
+                self.seen.extend(dates)
+            for d in dates:
+                yield d, _daily_frame().with_columns(
+                    pl.lit(d).str.to_date().alias("date"),
+                )
+
+    p = _Provider()
+    monkeypatch.setattr(ks, "_dataset_provider", lambda _ds: (p, "center"))
+    monkeypatch.setattr(ks, "_DAILY_FETCH_WORKERS", 4)
+    n = ks._sync_daily_from_bulk_files(["600519.SH"], days, _Repo(), None)
+
+    assert n == 8, n
+    assert sorted(p.seen) == sorted(d.date().isoformat() for d in days)  # 无重复无遗漏
+    for d in days:
+        out = tmp_path / "kline_daily" / f"date={d.date().isoformat()}"
+        assert (out / "part.parquet").exists(), out
+
+
+def test_bulk_daily_reports_real_progress(monkeypatch, tmp_path):
+    """进度必须是「已完成天数 / 总天数」, 不能写死 1/1。
+
+    10 年回补 2849 天, 写死 (1,1) 会让 UI 从 0 到 100 一次跳完, 用户以为卡死。
+    """
+    class _Store:
+        data_dir = tmp_path
+
+    class _Repo:
+        store = _Store()
+
+        def append_daily(self, df):
+            raise AssertionError("单文件改名分支不该走 append_daily")
+
+        def refresh_view(self, *_a, **_k):
+            pass
+
+    days = [datetime(2026, 8, 10 + i) for i in range(8)]
+
+    class _Provider:
+        def iter_daily_files(self, dates, symbols, asset_type="stock", on_day_done=None):
+            for d in dates:
+                yield d, _daily_frame().with_columns(
+                    pl.lit(d).str.to_date().alias("date"),
+                )
+
+    progress: list[tuple[int, int]] = []
+    monkeypatch.setattr(ks, "_dataset_provider", lambda _ds: (_Provider(), "center"))
+    monkeypatch.setattr(ks, "_DAILY_FETCH_WORKERS", 4)
+    ks._sync_daily_from_bulk_files(
+        ["600519.SH"], days, _Repo(),
+        lambda cur, total: progress.append((cur, total)),
+    )
+
+    assert len(progress) == 8, progress
+    assert all(total == 8 for _c, total in progress), progress
+    # 计数必须单调递增到 8, 不重复不跳号
+    assert sorted(c for c, _t in progress) == list(range(1, 9)), progress
+
+
+def test_bulk_daily_concurrent_propagates_auth_error(monkeypatch, tmp_path):
+    """任一段抛鉴权错误, 主线程必须收到并上抛 (否则回落 API 白跑 401)。"""
+    from app.data_providers.base import ProviderRequestError
+
+    class _Store:
+        data_dir = tmp_path
+
+    class _Repo:
+        store = _Store()
+
+    class _Boom:
+        def iter_daily_files(self, *_a, **_k):
+            raise ProviderRequestError("中心拒绝了令牌")
+            yield  # pragma: no cover
+
+    monkeypatch.setattr(ks, "_dataset_provider", lambda _ds: (_Boom(), "center"))
+    monkeypatch.setattr(ks, "_DAILY_FETCH_WORKERS", 4)
+    days = [datetime(2026, 8, 10 + i) for i in range(8)]
+    with pytest.raises(ProviderRequestError):
+        ks._sync_daily_from_bulk_files(["600519.SH"], days, _Repo(), None)
+
+
 # ── 5. 单日超时 (中心掉线时不无限挂住) ──────────────────────────
 def test_iter_with_timeout_yields_and_ends():
     def gen():

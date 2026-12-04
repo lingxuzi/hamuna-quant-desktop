@@ -38,6 +38,10 @@ KEYS: dict[str, list[str]] = {
     "instruments": ["symbol"],
     "instruments_index": ["symbol"],
     "instruments_etf": ["symbol"],
+    # 整市场统计: 一个分区只有一行, 键就是日期。
+    "market_stat": ["date"],
+    "price_limit": ["symbol", "trade_date"],
+    "money_flow": ["symbol", "date"],
 }
 
 # 瞬时目录: 点开头, 与 data/<table>/date=* 的扫描互不干扰。

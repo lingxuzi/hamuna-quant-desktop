@@ -25,57 +25,26 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import re
 from datetime import date as date_cls
 from pathlib import Path
 
 import polars as pl
 
-from app.market_time import cn_today
+from app.market_time import (
+    cn_today,
+    resolve_trade_date,
+)
+from app.market_time import (
+    local_trading_days as _local_trading_days,
+)
+from app.market_time import (
+    next_trading_day as _next_trading_day,
+)
+from app.market_time import (
+    previous_trading_day as _prev_trading_day,
+)
 
 logger = logging.getLogger(__name__)
-
-_DATE_DIR_RE = re.compile(r"^date=(\d{4}-\d{2}-\d{2})$")
-
-
-def _local_trading_days(data_dir: Path) -> list[date_cls]:
-    """本地日K分区日期 = 已知交易日集合 (升序)。扫描失败返回空。"""
-    root = data_dir / "kline_daily"
-    out: list[date_cls] = []
-    try:
-        for d in root.iterdir():
-            m = _DATE_DIR_RE.match(d.name)
-            if d.is_dir() and m:
-                try:
-                    out.append(date_cls.fromisoformat(m.group(1)))
-                except ValueError:
-                    continue
-    except OSError:
-        return []
-    return sorted(out)
-
-
-def resolve_trade_date(data_dir: Path, target: date_cls | None) -> date_cls | None:
-    """目标日 → ≤目标日的最近本地交易日。None → None (由中心取当日)。"""
-    if target is None:
-        return None
-    days = _local_trading_days(data_dir)
-    if not days:
-        return target
-    candidates = [d for d in days if d <= target]
-    return max(candidates) if candidates else target
-
-
-def _prev_trading_day(data_dir: Path, d: date_cls) -> date_cls | None:
-    days = _local_trading_days(data_dir)
-    earlier = [x for x in days if x < d]
-    return max(earlier) if earlier else None
-
-
-def _next_trading_day(data_dir: Path, d: date_cls) -> date_cls | None:
-    days = _local_trading_days(data_dir)
-    later = [x for x in days if x > d]
-    return min(later) if later else None
 
 
 def _provider():

@@ -5,17 +5,17 @@
 """
 from __future__ import annotations
 
-import logging
 import gc
+import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
 
 import polars as pl
 
-from app.indicators.pipeline import compute_enriched
-from app.services import kline_sync, preferences
 from app.data_providers.capabilities import CapabilitySet
 from app.data_providers.repository import KlineRepository
+from app.indicators.pipeline import compute_enriched
+from app.services import kline_sync, preferences
 
 logger = logging.getLogger(__name__)
 
@@ -103,6 +103,26 @@ def sync_etf_instruments(repo: KlineRepository) -> int:
     return etf_df.height
 
 
+def _split_by_year(days: list[str]) -> list[list[str]]:
+    """把 ISO 日期串按自然年切段 (保持原顺序)。
+
+    整文件落盘的批次粒度: 一年一帧既让 `persist_frame` 的历史重算只做 5 次,
+    又不让 5 年全市场的数据常驻内存。
+    """
+    out: list[list[str]] = []
+    cur: list[str] = []
+    year: str | None = None
+    for d in days:
+        if year is not None and d[:4] != year:
+            out.append(cur)
+            cur = []
+        year = d[:4]
+        cur.append(d)
+    if cur:
+        out.append(cur)
+    return out
+
+
 def _iter_custom_daily_frames(provider, symbols, asset_type, start_time, end_time, on_chunk_done):
     """自定义源日K帧迭代器: iter_daily 流式优先, 仅实现 get_daily 的源包装为单帧。
 
@@ -146,6 +166,78 @@ def _sync_custom_daily(
     if not chain:
         return -1
 
+    # ETF/指数日K整文件路径: 与个股一致, 长窗口 + 高覆盖率时拉整分区 parquet
+    # (经 center.iter_daily_files → _fetch_partition, 自动优先同网段对等节点),
+    # 本地过滤后逐帧 persist。拿不到数据则无声回落下面的流式循环。
+    prefer_bulk = (
+        (end_time - start_time) >= timedelta(days=kline_sync._BULK_FILES_MIN_DAYS)
+        and any(n == default_provider_for("daily") for n, _ in chain)
+        and kline_sync._symbol_coverage(repo, symbols, asset_type)
+        >= kline_sync._BULK_FILES_MIN_COVERAGE
+    )
+    center_name = default_provider_for("daily")
+    has_center = any(n == center_name for n, _ in chain)
+
+    def _try_bulk() -> int:
+        """整文件拉一次，返回落盘行数；失败/无数据返回 0（不抛）。
+
+        bulk_days 用 start_time..end_time 的整个窗口。
+        """
+        center = custom_sources.get_provider(center_name)
+        bulk_days: list[str] = []
+        _cur, _last = start_time.date(), end_time.date()
+        while _cur <= _last:
+            if _cur.weekday() < 5:  # 周末中心无分区, 少发 2/7 的 404
+                bulk_days.append(_cur.isoformat())
+            _cur += timedelta(days=1)
+        if not bulk_days:
+            return 0
+        try:
+            # 按**年**分批: 每年攒一帧落盘一次, 而不是整窗口攒一帧。
+            #
+            # 两个相反的成本在拉扯:
+            #   - persist_frame 不是「写这一天的行」: 它要把本帧 symbol 的完整
+            #     本地历史读出来重算前复权 + 指标 (新除权事件会改写全部历史价)。
+            #     按天落盘 = 每天重算一遍全历史。实测 ETF 一年全市场: 整帧
+            #     一次 11s, 拆 32 帧 111s, 拆 365 帧 351s。
+            #   - 但 5 年全市场攒一帧是数 GB 常驻内存, 违反「大历史不得在内存里
+            #     累积」; 落盘时再 concat 一份, 峰值翻倍。
+            # 按年切: 重算次数从 1200 降到 5, 单帧内存回到 1 年的量级。
+            bulk_total = 0
+            for chunk in _split_by_year(bulk_days):
+                frames: list[pl.DataFrame] = []
+                for item in kline_sync.iter_partition_frames(
+                    [datetime.fromisoformat(d) for d in chunk],
+                    lambda seg: center.iter_daily_files(
+                        seg, symbols, asset_type=asset_type,
+                    ),
+                    label=f"{asset_label}日K整文件",
+                ):
+                    raw = item[1] if isinstance(item, tuple) else item
+                    if raw is None or raw.is_empty():
+                        continue
+                    frames.append(raw)
+                if frames:
+                    # diagonal_relaxed: 整文件帧的列集不固定 —— 盘中/收盘后的
+                    # 当日分区多一列 quote_ts(9 列), 历史分区 8 列。严格 concat
+                    # 会在跨到那一帧时抛 "width 8 vs 9", 整条整文件路径被 catch
+                    # 吞掉回落到逐日 API(实测 10 年 73s→161s 且只剩 1 只票)。
+                    bulk_total += persist_frame(pl.concat(frames, how="diagonal_relaxed"))
+                del frames
+                gc.collect()
+            return bulk_total
+        except Exception as e:  # noqa: BLE001 - 整文件失败一律回落流式, 不改正确性
+            logger.warning("%s 日K整文件失败, 回落流式同步: %s", asset_label, e)
+            return 0
+
+    if prefer_bulk:
+        bulk_total = _try_bulk()
+        if bulk_total > 0:
+            repo.refresh_index_views()
+            logger.info("%s daily synced (bulk): +%d rows", asset_label, bulk_total)
+            return bulk_total
+        logger.warning("%s 日K整文件无数据, 回落流式同步", asset_label)
+
     for provider_name, provider in chain:
         total_rows = 0
         for raw in _iter_custom_daily_frames(
@@ -164,6 +256,18 @@ def _sync_custom_daily(
             "源 %s 未返回%s日K数据 (源仅服务股票时属预期), 回退下一源",
             provider_name, asset_label,
         )
+    # 流式全空 ≠ 没有数据: 中心 /v1/daily 的快照可能还没吸收当天分区 (它按
+    # 5 分钟节流重建, 而整文件通道直接读盘、当天就能拿到)。短窗口增量 (历史
+    # 已满足时只有 1 天) 本来够不到上面的 bulk 闸, 这里补一次同样窗口的整文件
+    # — 否则指数每天只剩实时行情那 9 只, 而 /v1/daily 返回空不报错。
+    if not prefer_bulk and has_center:
+        rescue = _try_bulk()
+        if rescue > 0:
+            repo.refresh_index_views()
+            logger.info(
+                "%s daily synced (bulk 兜底, 流式返回空): +%d rows", asset_label, rescue,
+            )
+            return rescue
     return -1
 
 
@@ -236,8 +340,8 @@ def _load_etf_factors(repo: KlineRepository) -> pl.DataFrame:
 def etf_adj_factor_window_start(adj_path, history_start: datetime) -> datetime:
     """ETF 除权拉取窗口起点。
 
-    本地还没有因子文件时与日K历史对齐 (调用方传入 today-365 或最早分区日),
-    不要只拉最近 30 天: 拆分落在窗口外则全年日K都不复权。已有文件则从最新
+    本地还没有因子文件时与日K历史对齐 (调用方传入日K窗口起点, 现在是最少 5 年),
+    不要只拉最近 30 天: 拆分落在窗口外则窗口外的日K都不复权。已有文件则从最新
     事件日续拉。
     """
     if not adj_path.exists():

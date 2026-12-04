@@ -1,10 +1,11 @@
 """访问认证 — 两套模式。
 
-模式由是否配置数据中心地址 (CENTER_URL) 决定:
+模式由是否配置了团队数据面 (CENTER_URL 或 TRACKER_URL) 决定:
 
-  - ``center``: 登录委托 data_center 账号体系 (集中认证)。用户名 + 密码 → 中心
-    下发的 API Key 落盘到 secrets.json, 同时建本地会话。本地数据目录不受影响。
-  - ``local``: 未配中心地址时降级回本地单用户密码 (保护离线/桌面部署不砖化)。
+  - ``center``: 登录/注册委托 tracker 账号体系 (它自带账号库)。用户名 + 密码 →
+    api_key (数据面 + 心跳 + 入网共用) 落盘 secrets.json, 同时建本地会话。
+    登录响应还带入网配置, 直接交给 mesh_bootstrap。
+  - ``local``: 两者都未配置时降级回本地单用户密码 (离线/自建单机)。
 
 会话机制两模式共用:
   - 本地密码用 PBKDF2-HMAC-SHA256 哈希(标准库 hashlib, 无新依赖) + 随机 salt。
@@ -107,14 +108,15 @@ def invalidate_runtime_caches() -> None:
 
 
 def mode() -> str:
-    """认证模式: "center" (委托数据中心) | "local" (本地密码)。
+    """认证模式: "center" (委托团队账号体系) | "local" (本地密码)。
 
-    只看 CENTER_URL 是否配了 —— 判据与 provider 的 center_url() 同源, 避免两处
-    对「是否在用中心」判断不一致。
+    判据只看「是否配置了团队数据面」: 打包版恒指向网段内中心, 账号在 tracker。
+    自建单机部署两者都为空 → local, 保留本地密码/首次 setup。
     """
     from app.plugins.center.provider import center_url
+    from app.services.node_agent import tracker_url
 
-    return "center" if center_url() else "local"
+    return "center" if (center_url() or tracker_url()) else "local"
 
 
 def is_configured() -> bool:
@@ -214,6 +216,19 @@ def verify_and_create_session(password: str) -> str | None:
     return create_session()
 
 
+def mesh_cfg_dict(acct) -> dict | None:
+    """把登录响应里的 MeshConfig 转成 mesh_bootstrap 吃的 dict。"""
+    m = getattr(acct, "mesh", None)
+    if m is None or not m.network_secret or not m.peers:
+        return None
+    return {
+        "network_name": m.network_name,
+        "network_secret": m.network_secret,
+        "peers": list(m.peers),
+        "ipv4": m.ipv4,
+        "mtu": m.mtu,
+    }
+
 def login_with_center(username: str, password: str) -> str:
     """用数据中心账号登录: 校验通过 → 把 API Key 落盘 → 返回本地会话 token。
 
@@ -222,13 +237,18 @@ def login_with_center(username: str, password: str) -> str:
 
     失败抛 CenterAuthError (由 api 层映射状态码)。日志不记录密码/Key。
     """
+    from app.mesh_bootstrap import ensure_mesh_async
     from app.plugins.center import account_client
     from app.secrets_store import save
 
     acct = account_client.login(username, password)
-    # 先落盘 Key 再建会话: Key 写失败时不能给用户一个「登录成功但拉不到数」的会话
+    # 先落盘 Key 再建会话: Key 写失败时不能给用户一个「登录成功但拉不到数」的会话。
+    # api_key 是唯一凭证: 数据面 (中心镜像校验) 与 tracker 心跳/候选都用它。
     save({"center_api_key": acct.api_key})
     logger.info("center login ok: %s", acct.username)
+    # 首次安装时启动阶段没有 Key, 网段建不起来; 这里拿到 Key 后补建一次。
+    # 登录响应已带网段配置, 直接传下去省一次往返; 后台线程不阻塞响应。
+    ensure_mesh_async(acct.api_key, mesh_cfg_dict(acct))
     return create_session()
 
 

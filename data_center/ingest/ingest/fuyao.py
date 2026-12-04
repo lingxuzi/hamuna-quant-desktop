@@ -1,10 +1,15 @@
 """扶摇(同花顺金融数据 API) HTTP 客户端 —— ingest 侧唯一第三方取数入口。
 
 与 backend ``app/plugins/fuyao/client.py`` 同口径 (信封解包、时间戳换算),
-但**只保留中心要抓的 4 类非行情数据**:
-  财务五表 / 龙虎榜 / 短线风向标 / 概念行业成分股。
+保留中心要抓的非行情数据:
+  财务五表 / 龙虎榜 / 短线风向标 / 概念行业成分股,
 
-行情 (日K/实时/分钟/除权) 仍走 eltdx, 不在此文件。
+外加**股票日K 的兜底源** (``historical_daily``)。eltdx 对极少数标的会返回
+错位价 (见 ``normalize.invalid_price_mask``), 那些行落到客户端会被完整性自检
+整分区拒收。有扶摇的标的就从扶摇补一遍; 没有的 (ETF / 880 板块指数) 扶摇
+报 ``Unknown thscode``, 由调用方如实报缺数据。
+
+实时/分钟/除权仍只走 eltdx, 不在此文件。
 
 ★ 依赖 CENTER_FUYAO_KEY 环境变量。未配置时所有方法抛 FuyaoError,
   调度层据此跳过任务并记一次告警 —— 中心不必因为没配 key 就起不来。
@@ -27,6 +32,9 @@ logger = logging.getLogger(__name__)
 BASE_URL = "https://fuyao.aicubes.cn"
 _SH_MS = 8 * 3600 * 1000
 UTC = timezone.utc
+# 上游「这个代码我没有」的信封 code。与「请求失败」区分开: 前者是永久性缺覆盖,
+# 后者值得重试。实测 ETF (510300.SH) 与 880 板块指数都报 1002。
+_CODE_UNKNOWN_SYMBOL = 1002
 
 class FuyaoError(RuntimeError):
     """扶摇调用失败 (未配 key / 网络 / 信封 code != 0)。
@@ -118,6 +126,31 @@ class FuyaoClient:
     def valuations_snapshot(self, thscodes: list[str]) -> list[dict]:
         """批量估值快照 (pe_ttm/pb_mrq 等)。服务端单次上限 100 只。"""
         data = self._get("/api/a-share/valuations/snapshot", {"thscodes": ",".join(thscodes[:100])})
+        rows = data.get("item")
+        return rows if isinstance(rows, list) else []
+
+    # ---- 历史日K (兜底源) ----
+    def historical_daily(self, thscode: str, start: date, end: date) -> list[dict]:
+        """单标的历史日K原始行 ``[{date_ms, open_price, ..., volume, turnover}]``。
+
+        服务端硬限单次窗口 ≤10 年 (code=1003), 跨十年的区间由调用方切段。
+        ``adjust="none"`` 必须显式传: 服务端默认 forward(前复权), 其序列在除权
+        事件间逐日漂移, 落盘口径是原始价 + 本地因子链, 用前复权会二次复权。
+
+        只覆盖 A 股个股与沪深交易所指数; ETF、880 板块指数返回 code=1002
+        ``Unknown thscode``, 这里是**空列表**而不是异常 —— 调用方按「这只没有
+        兜底源」处理, 不必区分是哪一类。其余错误 (配额/网络) 照常上浮。
+        """
+        try:
+            data = self._get(
+                "/api/a-share/prices/historical",
+                {"thscode": thscode, "interval": "1d", "adjust": "none",
+                 "start": ms_of_date(start), "end": ms_of_date(end)},
+            )
+        except FuyaoError as e:
+            if e.code == _CODE_UNKNOWN_SYMBOL:
+                return []
+            raise
         rows = data.get("item")
         return rows if isinstance(rows, list) else []
 

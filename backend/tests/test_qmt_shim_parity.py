@@ -320,6 +320,60 @@ _SIGNAL_CASES = {
 }
 
 
+def test_factor_rank_strategy_matches_repository() -> None:
+    """因子排名策略整段对拍: 仓库类 vs shim 内联类的 compute_signals。
+
+    factor_rank 渲染出的策略文件只有一行 MATRIX_STRATEGY = <类>(...), 类本身
+    在仓库模块里。导出会剥掉 import, 所以 shim 必须提供同名实现。任何一个
+    scoring/directions/top_rank 分支漂移都会在这里暴露。
+    """
+    from app.strategy.research import factor_rank_research as real_mod
+
+    real, shim = _build()
+    scoring = {"momentum_20d": 0.5, "vol_ratio_5d": 0.3, "change_pct": 0.2}
+    directions = {"vol_ratio_5d": "low"}
+
+    for params in (
+        {"entry_score": 70.0, "exit_score": 40.0, "top_rank": 2},
+        {"entry_score": 95.0, "exit_score": 5.0, "top_rank": 100},
+        {"entry_score": 50.0, "exit_score": 50.0, "top_rank": 1},
+    ):
+        expected = real_mod.FactorRankResearchMatrixStrategy(
+            scoring, directions).compute_signals(real, dict(params))
+        actual = qmt_shim.FactorRankResearchMatrixStrategy(
+            scoring, directions).compute_signals(shim, dict(params))
+
+        np.testing.assert_array_equal(actual.entry, expected.entry, err_msg=str(params))
+        np.testing.assert_array_equal(actual.exit, expected.exit, err_msg=str(params))
+        np.testing.assert_allclose(
+            actual.score, expected.score, rtol=1e-5, atol=1e-5,
+            equal_nan=True, err_msg=str(params))
+        np.testing.assert_array_equal(actual.entry_signal_code, expected.entry_signal_code)
+        np.testing.assert_array_equal(actual.exit_signal_code, expected.exit_signal_code)
+        assert actual.entry_signal_ids == expected.entry_signal_ids
+        assert actual.exit_signal_ids == expected.exit_signal_ids
+
+
+def test_factor_rank_strategy_from_params_matches_repository() -> None:
+    """不带构造参数时, 两类都应回落到 params 里的 scoring/directions。"""
+    from app.strategy.research import factor_rank_research as real_mod
+
+    real, shim = _build()
+    params = {
+        "scoring": {"momentum_5d": 1.0},
+        "directions": {"momentum_5d": "high"},
+        "entry_score": 60.0,
+        "exit_score": 30.0,
+        "top_rank": 3,
+    }
+    expected = real_mod.FactorRankResearchMatrixStrategy().compute_signals(real, dict(params))
+    actual = qmt_shim.FactorRankResearchMatrixStrategy().compute_signals(shim, dict(params))
+    np.testing.assert_array_equal(actual.entry, expected.entry)
+    np.testing.assert_array_equal(actual.exit, expected.exit)
+    np.testing.assert_allclose(
+        actual.score, expected.score, rtol=1e-5, atol=1e-5, equal_nan=True)
+
+
 @pytest.mark.parametrize("signal_id", sorted(_SIGNAL_CASES))
 def test_declared_signal_matches_polars_expression(signal_id: str) -> None:
     """导出到 QMT 的信号求值必须与仓库 polars 信号列逐格一致。

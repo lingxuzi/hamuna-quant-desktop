@@ -100,7 +100,11 @@ def test_sync_and_persist_minute_incremental_window_is_beijing_wall_clock(monkey
 
 
 def test_sync_and_persist_minute_extend_backward_window_is_beijing_wall_clock(monkeypatch, tmp_path):
-    """向前扩展: 终点取自本地最早分钟 K 的北京墙钟, 同样不能被服务器时区重解释。"""
+    """向前扩展: 起点从本地最早分钟 K 的北京墙钟往前推, 终点是今天此刻。
+
+    端点必须是 now —— 停在 earliest 的话整个窗口都在本地数据之前, 今天一根
+    都不拉。两端都要带北京时区, 不能被服务器时区重解释。
+    """
     local_earliest = datetime(2026, 8, 14, 9, 30)
 
     captured = _capture_minute_window(
@@ -110,10 +114,13 @@ def test_sync_and_persist_minute_extend_backward_window_is_beijing_wall_clock(mo
 
     assert start.utcoffset() == timedelta(hours=8)
     assert end.utcoffset() == timedelta(hours=8)
-    assert end - start == timedelta(days=7)  # 5 交易日 x 7/5
+    # 窗口终点 = 今天此刻 (必须覆盖到今天), 不是本地最早日期
+    assert end.date() == kline_sync.cn_now().date()
+    # 起点 = 本地最早 K 往前推 5 交易日 (5 x 7/5 = 7 自然日)
+    assert start.date() == (local_earliest - timedelta(days=7)).date()
     assert datetime.fromtimestamp(
-        kline_sync._datetime_to_ms(end) / 1000, tz=CN_TZ
-    ) == local_earliest.replace(tzinfo=CN_TZ)
+        kline_sync._datetime_to_ms(start) / 1000, tz=CN_TZ
+    ) == local_earliest.replace(tzinfo=CN_TZ) - timedelta(days=7)
 
 
 def _capture_tickflow_minute_batch(monkeypatch) -> tuple[list[tuple[datetime, datetime]], list]:

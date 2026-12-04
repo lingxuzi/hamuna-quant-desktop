@@ -102,7 +102,7 @@ export function Auth() {
     ? '注册后即可登录使用'
     : isSetup
       ? '首次使用，请为面板设置访问密码'
-      : isCenter ? '请使用团队数据中心账号登录' : '请输入访问密码以继续'
+      : isCenter ? '请使用团队账号登录' : '请输入访问密码以继续'
 
   return (
     <div className="page scroll-shell h-full overflow-auto scrollbar-gutter-stable">
@@ -114,7 +114,7 @@ export function Auth() {
       <Toolbar
         left={
           <>
-            <span className="tb-chip">{isCenter ? '数据中心账号' : status.configured ? '已设密码' : '未设密码'}</span>
+            <span className="tb-chip">{isCenter ? '团队账号' : status.configured ? '已设密码' : '未设密码'}</span>
             <span className="tb-chip">{status.authenticated ? '当前已登录' : '当前未登录'}</span>
           </>
         }
@@ -154,7 +154,7 @@ export function Auth() {
                   onChange={e => setUsername(e.target.value)}
                   autoFocus
                   autoComplete="username"
-                  placeholder="数据中心账号名"
+                  placeholder="账号名"
                 />
               </>
             )}
@@ -245,7 +245,7 @@ export function Auth() {
             <colgroup><col /><col style={{ width: 110 }} /></colgroup>
             <thead><tr><th>项</th><th>值</th></tr></thead>
             <tbody>
-              <tr><td>认证方式</td><td className="ok">{isCenter ? '数据中心账号' : '本地密码'}</td></tr>
+              <tr><td>认证方式</td><td className="ok">{isCenter ? '团队账号' : '本地密码'}</td></tr>
               {!isCenter && (
                 <tr><td>访问密码</td><td className={status.configured ? 'ok' : 'z'}>{status.configured ? '已设置' : '未设置'}</td></tr>
               )}

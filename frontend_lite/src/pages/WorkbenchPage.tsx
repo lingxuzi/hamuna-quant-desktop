@@ -1,0 +1,745 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { TopBar } from '../components/TopBar'
+import { Loading } from '../components/Loading'
+import { LineChart } from '../components/LineChart'
+import { Modal } from '../components/Modal'
+import {
+  api,
+  ApiError,
+  type BacktestEvidence,
+  type StrategyBacktestResult,
+  type StrategyDetail,
+} from '../lib/api'
+import { pct, rawPct, fixed, int, tone } from '../lib/format'
+import { isQmtExportable } from '../lib/qmt'
+import { backtestTask, buildOverrides, startBacktest } from '../lib/strategyTasks'
+import { SweepDialog } from './SweepDialog'
+
+/** 后端 delete_strategy 允许删除的源 (strategy.py:1498)。内置种子不在其中。 */
+const DELETABLE_SOURCES = new Set(['custom', 'ai', 'composite'])
+
+// 用本地日期而非 toISOString：容器 UTC 会把东八区的「今天」算成昨天
+function today(): string {
+  const d = new Date()
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+/** 回测默认取 10 年。写死年份会随时间推移越来越短，所以按当天倒推。
+ *
+ *  从 `today` 字符串反推而不是再调一次 `new Date()`：两次取「今天」跨过午夜
+ *  会算出不同的日子，起止日期不再是整 10 年。 */
+function tenYearsAgo(todayStr: string): string {
+  const [y, m, d] = todayStr.split('-')
+  return `${Number(y) - 10}-${m}-${d}`
+}
+
+const TODAY = today()
+const DEFAULT_START = tenYearsAgo(TODAY)
+
+export function WorkbenchPage() {
+  const qc = useQueryClient()
+  // 编辑器保存后带 ?select=<id> 回来，直接把刚写的策略选中，省得在列表里找
+  const [query, setQuery] = useSearchParams()
+  const [selectedId, setSelectedId] = useState<string | null>(query.get('select'))
+  // 从编辑器保存回来时给一次落地确认；saved 参数从地址栏摘掉，刷新不再重复弹。
+  // select 要留着，否则关掉提示会把用户重新推回列表第一条。
+  const [justSaved, setJustSaved] = useState(query.get('saved') === '1')
+  const dismissSaved = () => {
+    setJustSaved(false)
+    const next = new URLSearchParams(query)
+    next.delete('saved')
+    setQuery(next, { replace: true })
+  }
+  useEffect(() => {
+    if (!justSaved) return
+    const t = window.setTimeout(dismissSaved, 6000)
+    return () => window.clearTimeout(t)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [justSaved])
+
+  const [filter, setFilter] = useState('')
+  const [start, setStart] = useState(DEFAULT_START)
+  const [end, setEnd] = useState(TODAY)
+  const [maxPositions, setMaxPositions] = useState(10)
+  const [capital, setCapital] = useState(1_000_000)
+  const [params, setParams] = useState<Record<string, number | string | boolean>>({})
+  const [error, setError] = useState('')
+  const [sweepMode, setSweepMode] = useState<'robust' | 'walkforward' | null>(null)
+  const [evidenceOpen, setEvidenceOpen] = useState(false)
+
+  const task = backtestTask.useTask()
+  const result = task?.result ?? null
+
+  const strategiesQ = useQuery({
+    queryKey: ['strategies'],
+    queryFn: () => api.strategies('stock', '1d'),
+    staleTime: 30_000,
+  })
+
+  // 只留能导 QMT 的 —— 跑完导不出去的策略在 lite 里没有意义
+  const list = useMemo(
+    () => (strategiesQ.data?.strategies ?? []).filter(isQmtExportable),
+    [strategiesQ.data],
+  )
+
+  // 刷新/切页后接回未结束的回测
+  useEffect(() => {
+    backtestTask.tryReconnect((qs) => `/api/backtest/strategy/stream?${qs}`)
+  }, [])
+
+  // 新保存的策略按字母序可能排在列表下方，选中了却在视口外 —— 用户以为没存上。
+  // 只在带 select 进入时滚一次，免得每次点列表都跳。
+  const listBox = useRef<HTMLDivElement>(null)
+  useEffect(() => {
+    const id = query.get('select')
+    if (!id || !strategiesQ.data) return
+    const el = listBox.current?.querySelector('.strat-item.on')
+    el?.scrollIntoView({ block: 'nearest' })
+    // 只在数据首次到达时对齐，之后用户自己滚动不打扰
+  }, [strategiesQ.data])
+  const visible = useMemo(
+    () =>
+      filter.trim()
+        ? list.filter((s) => (s.name + s.id).toLowerCase().includes(filter.trim().toLowerCase()))
+        : list,
+    [list, filter],
+  )
+
+  const selected: StrategyDetail | null =
+    list.find((s) => s.id === selectedId) ?? (visible[0] ?? null)
+
+  const running = Boolean(task?.isPending)
+
+  const run = () => {
+    if (!selected) return
+    setError('')
+    startBacktest({
+      strategy_id: selected.id,
+      start,
+      end,
+      max_positions: maxPositions,
+      initial_capital: capital,
+      // 未覆盖的参数固定为策略当前值，basic_filter / 信号 / 风控一并带入，
+      // 否则跑的是被剥光配置的裸策略，和编辑器里那份对不上
+      params: Object.keys(params).length ? params : (selected.params_defaults as Record<string, unknown>),
+      overrides: buildOverrides(selected),
+    })
+  }
+
+  const exportQmt = async () => {
+    if (!selected) return
+    setError('')
+    try {
+      const blob = await api.strategyQmtExport(selected.id, {
+        amount: Math.round(capital / Math.max(maxPositions, 1)),
+        maxPositions,
+        entryFill: 'open_t+1',
+        universe: '沪深A股',
+        accountId: '',
+        liveTrade: false,
+      })
+      downloadBlob(blob, `${selected.id}.py`)
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : '导出失败')
+    }
+  }
+
+  const del = async () => {
+    if (!selected) return
+    if (!confirm(`删除策略「${selected.name}」？源文件会一并移除，不可恢复。`)) return
+    setError('')
+    try {
+      await api.strategyDelete(selected.id)
+      // 删掉的正是当前选中项: 先清选中, 列表刷新后会自动落到第一项
+      setSelectedId(null)
+      setParams({})
+      backtestTask.clear()
+      void qc.invalidateQueries({ queryKey: ['strategies'] })
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : '删除失败')
+    }
+  }
+
+  // 换策略时清掉上一份结果和参数覆盖，否则会拿 A 的结果配 B 的标题
+  const pick = (s: StrategyDetail) => {
+    setSelectedId(s.id)
+    setParams({})
+    setError('')
+    backtestTask.clear()
+  }
+
+  const canExport = selected ? isQmtExportable(selected) : false
+  // 后端只允许删 custom/ai/composite 且非研究模板的源 (strategy.py:1485/1498),
+  // 这里同口径挡一道, 免得用户点下去才吃 400/403。
+  const canDelete = Boolean(
+    selected && !selected.research_only && DELETABLE_SOURCES.has(selected.source),
+  )
+  const errText = error || task?.error || ''
+
+  return (
+    <div className="terminal">
+      <TopBar />
+      <main className="wb">
+        {/* ── 左：策略 ── */}
+        <section className="pane">
+          <div className="pane-head">
+            <span>策略</span>
+            <span className="num dim">{list.length}</span>
+          </div>
+          <input
+            className="search"
+            placeholder="搜索策略"
+            value={filter}
+            onChange={(e) => setFilter(e.target.value)}
+          />
+          <div className="pane-list" ref={listBox}>
+            {strategiesQ.isPending && <Loading text="加载中…" />}
+            {strategiesQ.isError && (
+              <div className="pane-empty">策略列表加载失败：{msgOf(strategiesQ.error)}</div>
+            )}
+            {visible.map((s) => (
+              <button
+                key={s.id}
+                className={'strat-item' + (s.id === selected?.id ? ' on' : '')}
+                onClick={() => pick(s)}
+              >
+                <span className="strat-name">
+                  {s.name}
+                  {s.research_only && <i className="tag draft">草稿</i>}
+                  <i className="tag qmt">QMT</i>
+                </span>
+                <span className="strat-meta num">
+                  <span className="dim">{s.tags[0] ?? '选股'}</span>
+                  <span className="dim">{s.timeframes.join('/')}</span>
+                </span>
+              </button>
+            ))}
+            {!strategiesQ.isPending && !visible.length && (
+              <div className="pane-empty">
+                {filter.trim() ? '没有匹配的策略' : '没有可导出 QMT 的策略'}
+              </div>
+            )}
+          </div>
+          {/* 策略池外的策略（组合/旧版/分钟）在这里一键重新加载 —— 后台改了文件不用重启 */}
+          <div className="pane-foot">
+            <button
+              className="btn block"
+              onClick={async () => {
+                try {
+                  await api.strategyReload()
+                  void qc.invalidateQueries({ queryKey: ['strategies'] })
+                } catch (e) {
+                  setError(e instanceof ApiError ? e.message : '重新加载失败')
+                }
+              }}
+            >
+              重新加载策略
+            </button>
+          </div>
+        </section>
+
+        {/* ── 中：图表 + 指标 + 明细 ── */}
+        <section className="center">
+          <div className="center-head">
+            <h2>{selected?.name ?? '未选择策略'}</h2>
+            {result && <span className="num dim">{result.run_id.slice(0, 8)}</span>}
+            <div className="spacer" />
+            {result && <span className="num dim">耗时 {fixed(result.elapsed_ms / 1000, 1)}s</span>}
+            {result && (
+              <button className="link-btn" onClick={() => setEvidenceOpen(true)}>
+                核查报告
+              </button>
+            )}
+            {/* 看回测结果时最常接的动作就是「改一改再跑」，入口放这里而不是回顶部栏 */}
+            {selected && (
+              <Link className="link-btn" to={'/editor?id=' + selected.id}>
+                编辑代码
+              </Link>
+            )}
+          </div>
+
+          {justSaved && (
+            <div className="banner ok">
+              <span>策略已保存</span>
+              <button className="link-btn" onClick={dismissSaved}>
+                知道了
+              </button>
+            </div>
+          )}
+          {errText && <div className="banner">{errText}</div>}
+
+          <div className="chart-area">
+            <ChartBlock result={result} running={running} progress={task?.progress ?? null} />
+          </div>
+
+          <StatsBlock result={result} />
+
+          <TradesBlock result={result} />
+        </section>
+
+        {/* ── 右：参数 + 导出 ── */}
+        <section className="pane right">
+          <div className="pane-head">
+            <span>参数</span>
+            <span className="num dim">{selected?.id ?? '—'}</span>
+          </div>
+
+          <div className="params">
+            <div className="fld">
+              <label>起始日期</label>
+              <input className="input" type="date" value={start} onChange={(e) => setStart(e.target.value)} />
+            </div>
+            <div className="fld">
+              <label>结束日期</label>
+              <input className="input" type="date" value={end} onChange={(e) => setEnd(e.target.value)} />
+            </div>
+            <div className="fld">
+              <label>初始资金</label>
+              <input
+                className="input"
+                type="number"
+                min={10_000}
+                step={100_000}
+                value={capital}
+                onChange={(e) => setCapital(Number(e.target.value) || 0)}
+              />
+            </div>
+            <div className="fld">
+              <label>最大持仓</label>
+              <input
+                className="input"
+                type="number"
+                min={1}
+                max={200}
+                value={maxPositions}
+                onChange={(e) => setMaxPositions(Math.max(1, Number(e.target.value) || 1))}
+              />
+            </div>
+
+            {selected?.params?.length ? <div className="divider" /> : null}
+            {selected?.params?.length ? <div className="sect">策略参数</div> : null}
+            {selected?.params?.map((p) => (
+              <ParamField
+                key={p.id}
+                def={p}
+                value={params[p.id] ?? p.default}
+                onChange={(v) => setParams((prev) => ({ ...prev, [p.id]: v }))}
+              />
+            ))}
+          </div>
+
+          <div className="acts">
+            {running ? (
+              <button className="btn lg block danger" onClick={() => backtestTask.stop()}>
+                停止回测
+              </button>
+            ) : (
+              <button className="btn primary lg block" disabled={!selected} onClick={run}>
+                运行回测
+              </button>
+            )}
+            <div className="act-pair">
+              <button className="btn" disabled={!selected || running} onClick={() => setSweepMode('robust')}>
+                稳健优化
+              </button>
+              <button
+                className="btn"
+                disabled={!selected || running}
+                onClick={() => setSweepMode('walkforward')}
+              >
+                滚动检验
+              </button>
+            </div>
+            <button className="btn lg block" disabled={!selected || !canExport} onClick={exportQmt}>
+              导出 QMT 脚本
+            </button>
+            {/* 只对可删除的源开放 —— 研究模板和内置种子删不掉, 后端会 403/400,
+                与其让用户点了才报错, 不如直接不出现。 */}
+            {canDelete && (
+              <button className="btn lg block danger" disabled={running} onClick={del}>
+                删除策略
+              </button>
+            )}
+          </div>
+        </section>
+      </main>
+
+      <footer className="statusbar">
+        <span className="ok">● 调度器运行中</span>
+        <span>{running ? '回测进行中，可切页，回来后自动接上' : '回测与导出由后端计算，本页只读状态'}</span>
+      </footer>
+
+      {sweepMode && selected && (
+        <SweepDialog
+          mode={sweepMode}
+          strategy={selected}
+          start={start}
+          end={end}
+          onClose={() => setSweepMode(null)}
+          onApplied={() => void qc.invalidateQueries({ queryKey: ['strategies'] })}
+        />
+      )}
+
+      {evidenceOpen && result && (
+        <EvidenceDialog runId={result.run_id} onClose={() => setEvidenceOpen(false)} />
+      )}
+    </div>
+  )
+}
+
+// ── 子块 ────────────────────────────────────────────────
+
+function ChartBlock({
+  result,
+  running,
+  progress,
+}: {
+  result: StrategyBacktestResult | null
+  running: boolean
+  progress: { day: number; total: number; date: string; equity: number } | null
+}) {
+  if (running) {
+    const pctDone = progress?.total ? (progress.day / progress.total) * 100 : 0
+    return (
+      <div className="chart-empty">
+        <div style={{ width: 240 }}>
+          <div className="sweep-progress-head">
+            <span>回测中…</span>
+            <span className="num dim">{progress ? `${progress.date} · ${progress.day}/${progress.total}` : ''}</span>
+          </div>
+          <div className="sweep-bar">
+            <i style={{ width: `${pctDone}%` }} />
+          </div>
+        </div>
+      </div>
+    )
+  }
+  if (!result) return <div className="chart-empty">选择策略并运行回测</div>
+
+  // 净值曲线归一到 1 起步，和基准同尺可比
+  const base = result.equity_curve[0]?.value || 1
+  const equity = result.equity_curve.map((p) => ({ date: p.date, value: p.value / base }))
+  const benchBase = result.benchmark_curve?.[0]?.value || 1
+  const bench = (result.benchmark_curve ?? []).map((p) => ({ date: p.date, value: p.value / benchBase }))
+
+  return (
+    <>
+      <div className="legend">
+        <span>
+          <i className="line-accent" />
+          策略净值
+        </span>
+        {bench.length > 1 && (
+          <span>
+            <i className="line-bench" />
+            基准
+          </span>
+        )}
+        <span className="spacer" />
+        <span className="dim">{result.trades.length} 笔交易</span>
+      </div>
+      <LineChart
+        series={[
+          { label: '策略', color: 'var(--accent)', points: equity },
+          ...(bench.length > 1
+            ? [{ label: '基准', color: 'var(--tx-3)', dashed: true, points: bench }]
+            : []),
+        ]}
+        format={(v) => v.toFixed(2)}
+      />
+    </>
+  )
+}
+
+function StatsBlock({ result }: { result: StrategyBacktestResult | null }) {
+  const s = result?.stats ?? {}
+  const items: { label: string; value: string; cls?: string }[] = [
+    { label: '累计收益', value: pct(s.total_return), cls: tone(s.total_return) },
+    { label: '年化', value: pct(s.annual_return), cls: tone(s.annual_return) },
+    { label: '最大回撤', value: rawPct(s.max_drawdown), cls: 'dn' },
+    { label: '夏普', value: fixed(s.sharpe, 2) },
+    { label: '胜率', value: rawPct(s.win_rate), cls: '' },
+    { label: '交易笔数', value: int(s.n_trades) },
+  ].map((it) => ({
+    // 空态的值是「—」。最大回撤的 cls 恒为 dn，会把这条破折号染成绿色，
+    // 看着像卡里多出一条绿线；没数值时就不着色。
+    ...it,
+    cls: it.value === '—' ? '' : it.cls,
+  }))
+  return (
+    <div className="kpis">
+      {items.map((it) => (
+        <div className="kpi" key={it.label}>
+          <label>{it.label}</label>
+          <b className={'num ' + (it.cls ?? '')}>{it.value}</b>
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function TradesBlock({ result }: { result: StrategyBacktestResult | null }) {
+  const rows = result ? [...result.trades].reverse().slice(0, 200) : []
+  return (
+    <div className="trades">
+      <div className="trades-head">
+        <span>交易明细</span>
+        <span className="num dim">
+          {result ? `${result.trades.length} 笔${result.trades.length > rows.length ? ' · 最近 200' : ''}` : '—'}
+        </span>
+      </div>
+      <div className="trades-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th style={{ width: 96 }}>代码</th>
+              <th>名称</th>
+              <th className="r">开仓</th>
+              <th className="r">平仓</th>
+              <th className="r">持仓</th>
+              <th className="r">收益率</th>
+              <th>离场原因</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((t, i) => (
+              <tr key={`${t.symbol}-${t.entry_date}-${i}`}>
+                <td className="num">{t.symbol}</td>
+                <td>{t.name ?? '—'}</td>
+                <td className="r num">{t.entry_date}</td>
+                <td className="r num">{t.exit_date}</td>
+                <td className="r num">{t.duration} 天</td>
+                <td className={'r num ' + tone(t.pnl_pct)}>{pct(t.pnl_pct)}</td>
+                <td className="dim">{reasonText(t.exit_reason)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {!rows.length && (
+          <div className="pane-empty">{result ? '本次回测没有产生交易' : '运行回测后显示交易明细'}</div>
+        )}
+      </div>
+    </div>
+  )
+}
+
+const EVIDENCE_STATUS: Record<string, string> = {
+  passed: '抽样未发现差异',
+  failed: '检测到历史输出变化',
+  partial: '部分检查未完成',
+  error: '检查未完成',
+  insufficient: '数据不足以检查',
+  cancelled: '检查已取消',
+}
+
+/**
+ * 核查报告：未来数据检查 + 版本指纹。
+ *
+ * 只声明界面要用的字段，完整报告可导出 JSON —— 长报告塞进弹层会把弹层变成
+ * 第二个详情页，导出才是它该有的形态。
+ */
+function EvidenceDialog({ runId, onClose }: { runId: string; onClose: () => void }) {
+  const q = useQuery({
+    queryKey: ['evidence', runId],
+    queryFn: () => api.strategyEvidence(runId),
+    retry: 0,
+    staleTime: 60_000,
+  })
+
+  const ev: BacktestEvidence | undefined = q.data
+  const failed = ev?.lookahead.status === 'failed'
+
+  return (
+    <Modal
+      title="回测核查报告"
+      width={720}
+      onClose={onClose}
+      footer={
+        <>
+          <span className="dim" style={{ fontSize: 11 }}>
+            {ev ? `记录于 ${new Date(ev.created_at).toLocaleString('zh-CN')}` : ''}
+          </span>
+          <div className="spacer" />
+          <button className="btn" onClick={onClose}>
+            关闭
+          </button>
+          {ev && (
+            <button className="btn" onClick={() => downloadJson(ev, `backtest-evidence-${runId}.json`)}>
+              导出 JSON
+            </button>
+          )}
+        </>
+      }
+    >
+      {q.isPending && <Loading text="读取报告…" />}
+      {q.isError && (
+        <div className="pane-empty">
+          该回测没有版本记录（旧结果不生成）。重新跑一次回测即可生成。
+        </div>
+      )}
+      {ev && (
+        <div className="evidence">
+          <div className={'banner ' + (failed ? '' : 'ok')}>
+            <span>未来数据检查：{EVIDENCE_STATUS[ev.lookahead.status] ?? ev.lookahead.status}</span>
+          </div>
+          {failed && (
+            <p className="evidence-note">
+              改变未来数据后部分历史输出发生变化，请结合导出的差异记录排查策略或指标。
+            </p>
+          )}
+          {ev.execution_timing?.status === 'failed' && (
+            <p className="evidence-note">
+              信号与成交时间关系异常，共 {ev.execution_timing.differences} 处。
+            </p>
+          )}
+          {ev.strategy.changed_during_run && (
+            <p className="evidence-note">策略定义在回测期间发生变化，请重新回测确认。</p>
+          )}
+
+          <dl className="bind-kv-grid">
+            <div>
+              <dt>数据版本</dt>
+              <dd className="num">{ev.data.sha256.slice(0, 20)}</dd>
+            </div>
+            <div>
+              <dt>策略版本</dt>
+              <dd className="num">{ev.strategy.sha256.slice(0, 20)}</dd>
+            </div>
+            <div>
+              <dt>参数版本</dt>
+              <dd className="num">{ev.config_sha256.slice(0, 20)}</dd>
+            </div>
+            <div>
+              <dt>执行后端</dt>
+              <dd className="num">{ev.strategy.backend}</dd>
+            </div>
+            <div className="wide">
+              <dt>本次数据范围</dt>
+              <dd>
+                {Object.entries(ev.data.datasets)
+                  .slice(0, 8)
+                  .map(([name, d]) => `${name} ${int(d.rows)} 行${d.start ? ` · ${d.start}~${d.end}` : ''}`)
+                  .join('　')}
+                {Object.keys(ev.data.datasets).length > 8 &&
+                  `　共 ${Object.keys(ev.data.datasets).length} 批，完整范围见导出`}
+              </dd>
+            </div>
+          </dl>
+
+          <p className="evidence-note dim">
+            抽样检查本次加载的输入、特征与信号，不是全时点无未来数据证明；供应商历史修订、
+            历史股票池与静态维表的时点正确性需另行核实。
+          </p>
+        </div>
+      )}
+    </Modal>
+  )
+}
+
+function ParamField({
+  def,
+  value,
+  onChange,
+}: {
+  def: StrategyDetail['params'][number]
+  value: number | string | boolean
+  onChange: (v: number | string | boolean) => void
+}) {
+  if (def.type === 'bool') {
+    return (
+      <div className="fld">
+        <label>{def.label}</label>
+        <div
+          className="switch"
+          data-on={String(Boolean(value))}
+          role="switch"
+          aria-checked={Boolean(value)}
+          tabIndex={0}
+          onClick={() => onChange(!value)}
+          onKeyDown={(e) => {
+            if (e.key === ' ' || e.key === 'Enter') {
+              e.preventDefault()
+              onChange(!value)
+            }
+          }}
+        />
+      </div>
+    )
+  }
+  if (def.type === 'select') {
+    return (
+      <div className="fld">
+        <label>{def.label}</label>
+        <select
+          className="input"
+          value={String(value)}
+          onChange={(e) => onChange(e.target.value)}
+          style={{ width: 130 }}
+        >
+          {(def.options ?? []).map((o) => (
+            <option key={o} value={o}>
+              {o}
+            </option>
+          ))}
+        </select>
+      </div>
+    )
+  }
+  return (
+    <div className="fld">
+      <label>{def.label}</label>
+      <input
+        className="input"
+        style={{ width: 130 }}
+        type={def.type === 'string' ? 'text' : 'number'}
+        min={def.min}
+        max={def.max}
+        step={def.step}
+        value={String(value)}
+        onChange={(e) =>
+          onChange(def.type === 'string' ? e.target.value : Number(e.target.value))
+        }
+      />
+    </div>
+  )
+}
+
+// ── 工具 ────────────────────────────────────────────────
+
+function msgOf(err: unknown): string {
+  return err instanceof Error ? err.message : '未知错误'
+}
+
+function downloadBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
+function downloadJson(value: unknown, filename: string) {
+  downloadBlob(
+    new Blob([JSON.stringify(value, null, 2)], { type: 'application/json;charset=utf-8' }),
+    filename,
+  )
+}
+
+/** 后端给的是引擎枚举（engine.py:207），界面说人话 */
+const REASON_TEXT: Record<string, string> = {
+  signal: '信号',
+  stop_loss: '止损',
+  take_profit: '止盈',
+  trailing_stop: '移动止损',
+  trailing_take_profit: '移动止盈',
+  max_hold: '到期',
+  end: '回测结束',
+}
+
+function reasonText(r: string): string {
+  return REASON_TEXT[r] ?? (r || '—')
+}

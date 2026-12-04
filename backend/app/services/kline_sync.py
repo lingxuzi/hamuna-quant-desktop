@@ -1378,35 +1378,132 @@ def _daily_file_windows(
     return days or None
 
 
+# 日K整文件路径的并发段数。
+#
+# 与 _MINUTE_FETCH_WORKERS 不同, 这里可以远高于 4: `/v1/files` 是整文件下发,
+# 不进 minuteSem 并发闸 (闸只拦 /v1/minute 的 CPU 密集窄读, 见 concurrency.go)。
+# 实测中心 (2026-12-03, 8 核): 单请求 p50 0.31s, 4 路 12.8 天/秒, 8 路 24.3,
+# 16 路 33.4, 32 路 52.4 —— 32 路下 p50 仅升到 0.44s, 零 503。
+#
+# 取 32: 10 年 2849 天回补 ~55s (4 路要 3.8 分钟)。代价是中心是共享的,
+# 本机独占 32 路会把整文件带宽吃走大半; 若有他人在回补, 可下调本值。
+_DAILY_FETCH_WORKERS = 32
+
+# 段线程结束哨兵。不能复用 None —— DataFrame 流里 None 不是合法元素。
+_SEG_END = object()
+
+
+def _split_days_contiguous(days: list[datetime], n: int) -> list[list[datetime]]:
+    """把日期列表切成 n 段连续区间。段内日期相邻, 便于同一线程顺序拉取。"""
+    if n <= 1 or len(days) <= 1:
+        return [days]
+    size = (len(days) + n - 1) // n
+    return [days[i:i + size] for i in range(0, len(days), size)]
+
+
+def iter_partition_frames(
+    days: list[datetime],
+    fetch_segment: Callable[[list[str]], Iterator[pl.DataFrame]],
+    *,
+    workers: int = _DAILY_FETCH_WORKERS,
+    on_day_done: Callable[[int, int], None] | None = None,
+    label: str = "整分区",
+) -> Iterator:
+    """把日期切成 N 段并发拉整分区帧, 主线程按「谁先完成谁先出」消费。
+
+    `fetch_segment` 收到一段 ISO 日期串, 段内自行逐日拉取 (provider 契约不变)。
+    `fetch_segment` 既可以产出裸 DataFrame (丢弃日期标签), 也可以产出
+    `(日期, DataFrame)` 二元组 —— 后者原样透传给调用方。不要在段内套
+    `_iter_with_timeout`: 它每个实例都起一个后台泵线程, 段内逐日调用会累积
+    泄漏线程; 单日超时由这里对每个段的拉取流加一层兜底。
+
+    单一共享队列 (容量 = 段数 × 2) 是这里唯一正确的主线程模型 —— 早期「每段一个
+    maxsize=1 队列 + 按段顺序抽干」把 32 路并发退化成串行 (实测 200 天 37.6s,
+    纯并发下载只要 4.5s)。落盘顺序无关紧要: 每个日期只属于一个段。
+
+    调用方负责消费并落盘; 落盘在主线程串行, 因此内存驻留上限 = (段数 + 队列) × 帧。
+    """
+    if not days:
+        return
+    dates_by_seg = [
+        [dt.date().isoformat() for dt in seg]
+        for seg in _split_days_contiguous(days, workers)
+    ]
+    total = len(days)
+    done = 0
+    done_lock = threading.Lock()
+
+    def _fetch(seg_dates: list[str]) -> Iterator:
+        nonlocal done
+        for item in _iter_with_timeout(fetch_segment(seg_dates), label):
+            if on_day_done is not None:
+                with done_lock:  # 段是并发的, 计数必须加锁
+                    done += 1
+                    cur = done
+                on_day_done(cur, total)
+            yield item
+
+    if len(dates_by_seg) <= 1:
+        yield from _fetch(dates_by_seg[0])
+        return
+
+    import queue as _queue
+
+    q: _queue.Queue = _queue.Queue(maxsize=len(dates_by_seg) * 2)
+
+    def _pump(seg_dates: list[str]) -> None:
+        try:
+            for df in _fetch(seg_dates):
+                q.put(df)              # 满则阻塞, 天然背压
+        except BaseException as e:      # noqa: BLE001 - 异常要传回主线程
+            q.put(e)
+        finally:
+            q.put(_SEG_END)
+
+    with ThreadPoolExecutor(max_workers=len(dates_by_seg)) as pool:
+        for seg_dates in dates_by_seg:
+            pool.submit(_pump, seg_dates)
+        remaining = len(dates_by_seg)
+        while remaining:
+            item = q.get()
+            if item is _SEG_END:
+                remaining -= 1
+                continue
+            if isinstance(item, BaseException):
+                raise item
+            yield item
+
+
 def _sync_daily_from_bulk_files(
     symbols: list[str],
     days: list[datetime],
     repo: KlineRepository,
     on_chunk_done: Callable[[int, int], None] | None,
 ) -> int:
-    """逐日拉整分区日K -> 过滤 -> 走与流式路径相同的 staging 持久化。
+    """按日期分段并发拉整分区日K -> 过滤 -> 走与流式路径相同的 staging 持久化。
 
-    与分钟整文件路径两点不同:
-      - 日K 有内存友好的 `_persist_daily_chunks` (按行数上限合文件再落盘),
-        复用它而不是逐日直写, 免得同一天产生多个碎片;
-      - 鉴权失败保留已落盘部分, 由上层决定是否回退 API。
+    并发与背压由 `iter_partition_frames` 统一提供; 这里只负责喂 provider 和选
+    内存友好的落盘路径 (按行数上限合文件, 免得同一天产生多个碎片)。
+
+    鉴权失败上抛, 由调用方终止本轮 —— 令牌无效时再逐页打 /v1/daily 只会全 401,
+    白跑几千个请求。已收完的分区在 `_persist_daily_chunks` 里已提交。
     """
     provider, _ = _dataset_provider("daily")
     if provider is None or not callable(getattr(provider, "iter_daily_files", None)):
         return 0
-    dates = [dt.date().isoformat() for dt in days]
-
-    def _chunks():
-        for _d, df in _iter_with_timeout(
-            provider.iter_daily_files(dates, symbols), "日K整文件",
-        ):
-            if on_chunk_done:
-                on_chunk_done(1, 1)  # 中心侧不知道总页数, 进度只前进
-            yield df
-
-    # 鉴权失败上抛, 由调用方终止本轮 —— 令牌无效时再逐页打 /v1/daily 只会
-    # 全 401, 白跑几千个请求。已收完的分区在 _persist_daily_chunks 里已提交。
-    return _persist_daily_chunks(_chunks(), repo)
+    return _persist_daily_chunks(
+        (
+            # provider 按 (日期, 帧) 产出; 落盘侧按帧内的 date 列分区, 日期标签多余
+            item[1] if isinstance(item, tuple) else item
+            for item in iter_partition_frames(
+                days,
+                lambda seg: provider.iter_daily_files(seg, symbols),
+                label="日K整文件",
+                on_day_done=on_chunk_done,
+            )
+        ),
+        repo,
+    )
 
 
 def _sync_minute_from_bulk_files(
@@ -1989,6 +2086,7 @@ def sync_and_persist_minute(
     force_full_days: bool = False,
     *,
     asset_type: AssetType | None = None,
+    prefer_bulk: bool = False,
 ) -> int:
     """同步分钟 K 并存到 Parquet。返回写入行数。
 
@@ -1998,6 +2096,10 @@ def sync_and_persist_minute(
     on_chunk_done(current, total) 每个 chunk 完成后回调。
     force_full_days=True 时强制回溯 days 自然日 (不增量补, 用于个股补齐历史)。
     未指定资产类型时按维表拆分股票/ETF，分别取数、落盘与刷新视图。
+
+    prefer_bulk=True: 全市场例行补齐也走整分区文件通道。整文件与 API 的打平点
+    只取决于标的覆盖率 (≈8%), 与窗口长度近似无关, 所以「只补 5 天」并不构成
+    走 API 的理由。仍保留覆盖率闸 —— 少量标的走整文件会慢 6 倍。
     """
     if not symbols:
         return 0
@@ -2013,6 +2115,8 @@ def sync_and_persist_minute(
                         group, repo, capset, days=days, on_chunk_done=on_chunk_done,
                         extend_backward=extend_backward, force_full_days=force_full_days,
                         asset_type=asset,
+                        # 拆分后仍要带上显式开关, 否则 ETF 那半批退回 API 通道
+                        prefer_bulk=prefer_bulk,
                     )
             return written
         asset_type = "stock"
@@ -2048,13 +2152,18 @@ def sync_and_persist_minute(
         # 按交易日换算自然日 (7/5 系数)。>41 交易日时 +10 天余量覆盖节假日。
         # (分段由 sync_minute_batch 的 segment_trading_days 控制, 与此处的区间天数独立。)
         calendar_days = int(days * 7 / 5) + (10 if days > 41 else 0)
-        if earliest_dt:
-            end_time = earliest_dt
-            start_time = end_time - timedelta(days=calendar_days)
-        else:
-            # 本地无数据 → 从今天往前拉
-            start_time = now - timedelta(days=calendar_days)
-            end_time = now
+        # 端点必须到 now, 不能停在 earliest_dt: 停在最早日期的话整个窗口都在本地
+        # 数据**之前**, 今天一根都不拉, 最新日期永远卡在昨天, 补齐永远不生效。
+        # 一次覆盖 [earliest-span, now] 也顺带补上「中间断档」(本地有 7 月与
+        # 11 月、中间整段缺失时, 从最早往前扩补回来的不是这段)。
+        # 代价是窗口内本地已有的分区会被重下一次 (整文件只跳周末); 落盘走
+        # merge-upsert 幂等, 不产生重复行。向前扩展是一次性的: 补满源深度后
+        # minute_needs_backfill 转为 False, 之后只走增量, 不会再重下。
+        end_time = now
+        start_time = (
+            earliest_dt - timedelta(days=calendar_days) if earliest_dt
+            else now - timedelta(days=calendar_days)
+        )
     else:
         # 默认增量模式: 首次拉取回溯 N 天, 已有数据则从最新时间增量补到今天
         # force_full_days=True: 强制回溯 days 自然日 (个股补齐历史, 不增量)
@@ -2106,8 +2215,12 @@ def sync_and_persist_minute(
     # 只读约 2MB —— 实测 25 天 50 只: API 4.7s vs 整文件 30.9s (慢 6 倍)。
     # 整文件只在「要的是全市场(或大半)」时才划算, 所以按覆盖率设闸。
     bulk_files_allowed = (
-        (force_full_days or extend_backward)
-        and end_time - start_time >= timedelta(days=_BULK_FILES_MIN_DAYS)
+        (
+            ((force_full_days or extend_backward)
+             and end_time - start_time >= timedelta(days=_BULK_FILES_MIN_DAYS))
+            # prefer_bulk: 窗口短也走整文件 (打平点由覆盖率决定, 不看天数)
+            or prefer_bulk
+        )
         and _symbol_coverage(repo, symbols, asset_type) >= _BULK_FILES_MIN_COVERAGE
     )
     try:
@@ -2119,9 +2232,9 @@ def sync_and_persist_minute(
             on_segment=_persist,
             asset_type=asset_type,
             raw_basis=minute_adjust.minute_basis_is_raw(repo.store.data_dir),
-            # 整分区文件路径: 全量回补/向前扩展这类「搬整段历史」的窗口走它,
-            # 逐日 GET 一块 16MB parquet 本地过滤, 不再让中心按符号遍历窗口内
-            # 每张全市场分区解码。增量(窄窗口)仍走 /v1/minute。
+            # 整分区文件路径: 逐日 GET 一块 16MB parquet 本地过滤, 不让中心按符号
+            # 遍历窗口内每张全市场分区解码。是否够格走它由上面的
+            # bulk_files_allowed 决定 (覆盖率闸 + 窗口/显式开关)。
             prefer_bulk_files=bulk_files_allowed,
         )
     finally:

@@ -280,7 +280,7 @@ class AIIterateRequest(BaseModel):
     description: str = ""
     direction: str = "long"
     rules: str = ""
-    execution_backend: Literal["auto", "polars_expr", "python_history_legacy", "matrix_native", "minute_filter"] = "auto"
+    execution_backend: Literal["auto", "auto_qmt", "polars_expr", "python_history_legacy", "matrix_native", "minute_filter"] = "auto"
     max_rounds: int = Field(default=4, ge=1, le=10)
 
 
@@ -615,7 +615,7 @@ class BuildRequest(BaseModel):
     direction: str = "long"
     rules: str = ""
     strategy_id: str = ""
-    execution_backend: Literal["auto", "polars_expr", "python_history_legacy", "matrix_native", "minute_filter"] = "auto"
+    execution_backend: Literal["auto", "auto_qmt", "polars_expr", "python_history_legacy", "matrix_native", "minute_filter"] = "auto"
     # 用户「默认基础参数」(策略页设置): 生成代码的 META.basic_filter 优先采用
     basic_filter: dict[str, Any] | None = None
     # step2 字段
@@ -634,18 +634,44 @@ def _find_meta_dict(code: str) -> ast.Dict:
     return found[1]
 
 
+def _meta_key_spans(block: str) -> dict[str, tuple[int, int, int]]:
+    """{键: (行号, 值起始列, 值结束列)} —— 用 AST 定位, 不猜字符串边界。
+
+    正则版只认「键在行首」: AI 常把多个键挤在一行
+    (``"id": "ai_x", "name": "旧名", ...``), 第二个键永远匹配不到, 于是
+    _insert_meta_field 又追加一个同名键 —— 字典里出现两份 name, 后者生效,
+    用户在左栏填的名字被静默丢弃。
+    """
+    try:
+        node = _find_meta_dict(block)
+    except ValueError:
+        return {}
+    spans: dict[str, tuple[int, int, int]] = {}
+    for key_node, value_node in zip(node.keys, node.values):
+        if not isinstance(key_node, ast.Constant) or not isinstance(key_node.value, str):
+            continue
+        spans[key_node.value] = (
+            value_node.lineno,
+            value_node.col_offset,
+            value_node.end_col_offset or value_node.col_offset,
+        )
+    return spans
+
+
 def _set_meta_string_field(block: str, field: str, value: str) -> str:
-    pattern = re.compile(
-        rf"(?m)^(\s*[\"']{re.escape(field)}[\"']\s*:\s*)([\"'])(?:\\.|[^\n\\])*?\2"
-    )
-    next_block, count = pattern.subn(
-        lambda m: f"{m.group(1)}{_py_string(value)}",
-        block,
-        count=1,
-    )
-    if count:
-        return next_block
-    return _insert_meta_field(block, field, _py_string(value))
+    span = _meta_key_spans(block).get(field)
+    if span is None:
+        return _insert_meta_field(block, field, _py_string(value))
+    lineno, start_col, end_col = span
+    lines = block.splitlines(keepends=True)
+    # ast 的 col_offset 是 UTF-8 字节偏移, 不是字符下标 —— 行内有中文时直接当
+    # 字符下标切会把后面的键吃掉。按字节切, 与 _normalize_strategy_meta 里
+    # 改 META 变量名的那段同一口径。
+    raw = lines[lineno - 1].encode("utf-8")
+    lines[lineno - 1] = (
+        raw[:start_col] + _py_string(value).encode("utf-8") + raw[end_col:]
+    ).decode("utf-8")
+    return "".join(lines)
 
 
 def _insert_meta_field(block: str, field: str, value_repr: str) -> str:
@@ -1126,7 +1152,7 @@ def _build_prompt(req: BuildRequest) -> str:
 
 def _build_execution_backend(req: BuildRequest) -> str:
     # step2 修改已有策略: 后端必须跟着现有代码走, 不让 AI 在修改时悄悄换后端。
-    if req.step == 2 and (req.execution_backend == "auto"
+    if req.step == 2 and (req.execution_backend in {"auto", "auto_qmt"}
                           or "execution_backend" not in req.model_fields_set):
         try:
             meta = AIStrategyGenerator._extract_meta(req.current_code)
