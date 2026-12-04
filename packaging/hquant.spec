@@ -33,7 +33,14 @@ block_cipher = None
 ROOT = Path(SPECPATH).parent
 # HQUANT_FRONTEND=lite 打包前端精简版; 未设置时与原来完全一致
 _FRONTEND = os.environ.get("HQUANT_FRONTEND", "v2").lower()
-FRONTEND_DIST = str(ROOT / ("frontend_lite/dist-lite" if _FRONTEND == "lite" else "frontend_v2/dist"))
+_IS_LITE = _FRONTEND == "lite"
+FRONTEND_DIST = str(ROOT / ("frontend_lite/dist-lite" if _IS_LITE else "frontend_v2/dist"))
+# 产物目录名 = 安装身份。lite 用 HQuantLite 而非 HQuant: 两者要能并存安装
+# (Inno 的 {app} 目录、macOS .app 名、开始菜单项都按它区分), 也让 PyInstaller
+# 的 COLLECT 输出目录不互相覆盖。lite_runtime_hook.py 在进程启动前设
+# PROFILE=lite, 后端据此走 router 白名单。
+_APP_DIR = "HQuantLite" if _IS_LITE else "HQuant"
+_LITE_HOOK = str(ROOT / "packaging" / "lite_runtime_hook.py")
 RESEARCH_TEMPLATE = str(ROOT / "backend" / "app" / "strategy" / "research")
 # 内置策略种子目录 (strategy_seeds 按路径读文本, frozen 下需落盘, 同 research)
 # 图标按平台选: Windows 用 brand/icon.ico, macOS 用 brand/icon.icns —
@@ -185,7 +192,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
-    runtime_hooks=[],
+    runtime_hooks=[_LITE_HOOK] if _IS_LITE else [],
     excludes=excludes,
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
@@ -200,7 +207,7 @@ exe = EXE(
     a.scripts,
     [],
     exclude_binaries=True,
-    name="HQuant",
+    name=_APP_DIR,
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
@@ -222,7 +229,7 @@ coll = COLLECT(
     strip=False,
     upx=False,
     upx_exclude=[],
-    name="HQuant",
+    name=_APP_DIR,
 )
 
 # ── macOS: 封装成 .app 包 ────────────────────────────────────────────
@@ -243,13 +250,15 @@ if _IS_MACOS:
 
     app = BUNDLE(
         coll,
-        name="HQuant.app",
+        name=f"{_APP_DIR}.app",
         icon=APP_ICON,
-        bundle_identifier="com.tickflow.stockpanel",
+        # bundle_identifier 必须与完整版不同, 否则 LaunchServices 认为同一个应用,
+        # 两者不能并存安装。
+        bundle_identifier="com.tickflow.stockpanel.lite" if _IS_LITE else "com.tickflow.stockpanel",
         version=APP_VERSION,   # → CFBundleShortVersionString / CFBundleVersion
         info_plist={
-            "CFBundleName": "Tick Stock Panel",
-            "CFBundleDisplayName": "HQuant",
+            "CFBundleName": "Tick Stock Panel Lite" if _IS_LITE else "Tick Stock Panel",
+            "CFBundleDisplayName": _APP_DIR,
             "CFBundleVersion": APP_VERSION,
             "NSHighResolutionCapable": True,
             "LSMinimumSystemVersion": "10.13",

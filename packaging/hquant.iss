@@ -9,6 +9,11 @@
 ;   2. 再跑 Inno Setup:   ISCC.exe packaging\hquant.iss
 ;   3. 产物: packaging\Output\HQuant-Setup-x.x.x.exe
 ;
+; 完整版 / lite 版:
+;   默认 (MyVariant=full) 打完整版; ISCC.exe /DMyVariant=lite 打 lite 版。
+;   两者的 AppId / 安装目录 / exe 名 / 快捷方式全部不同, 可并存安装。
+;   lite 版要求 PyInstaller 先按 HQUANT_FRONTEND=lite 打包 (产出 dist/HQuantLite/)。
+;
 ; 设计决策:
 ;   - 装到用户目录 {localappdata}\Programs\ (不弹 UAC, 不需管理员)
 ;   - 用户数据存在 {app}\data\ (与程序同处一个总目录, 视觉直观)
@@ -18,9 +23,29 @@
 ;   - 卸载入口 (控制面板可见)
 ; ===========================================================================
 
-#define MyAppName          "H-Quant"
-#define MyAppNameEN       "H-Quant"
-#define MyAppExeName      "HQuant.exe"
+; ── 安装身份: 完整版与 lite 版必须全部不同, 否则会互相覆盖 ──────────
+; AppId 相同 = 同一个应用 (Inno 认为升级, 直接覆盖对方目录并复用卸载项);
+; 目录/快捷方式相同 = 并存安装后互相踩文件。CI 通过 /DMyVariant=lite 切换。
+#ifndef MyVariant
+  #define MyVariant         "full"
+#endif
+#if MyVariant == "lite"
+  #define MyAppName         "H-Quant Lite"
+  #define MyAppId           "{{C4A8E1F7-9B32-4D6E-8A15-7F3D2E9C5B61}"
+  #define MyDirName         "H-Quant-Lite"
+  #define MySrcDir          "HQuantLite"
+  #define MyExeName         "HQuantLite.exe"
+  #define MyOutputName      "HQuantLite-Setup"
+#else
+  #define MyAppName         "H-Quant"
+  #define MyAppId           "{{B7F4C9E2-3A51-4D8E-9C60-5E8A2F1D7B43}"
+  #define MyDirName         "H-Quant"
+  #define MySrcDir          "HQuant"
+  #define MyExeName         "HQuant.exe"
+  #define MyOutputName      "HQuant-Setup"
+#endif
+#define MyAppNameEN       {#MyAppName}
+#define MyAppExeName      {#MyExeName}
 #define MyAppPublisher    "H-Quant"
 
 ; 版本号: 从 frontend_v2/package.json 读取, 与 Release tag 保持一致
@@ -33,18 +58,18 @@
 ; 基本信息
 ; AppId 固定 GUID: Inno 默认从 AppName 派生, 一旦改名旧安装会变成重复程序;
 ; 固定后应用名再调整也保持同一卸载/升级身份
-AppId={{B7F4C9E2-3A51-4D8E-9C60-5E8A2F1D7B43}
+AppId={#MyAppId}
 AppName={#MyAppName}
 AppVerName={#MyAppName} {#MyAppVersion}
 AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 ; 默认装到 D 盘 (非系统盘), 用户可在向导中改任意位置
 ; 若 D 盘不存在, [Code] 段 InitializeWizard 会自动回退到用户目录
-DefaultDirName=D:\H-Quant
+DefaultDirName=D:\{#MyDirName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=Output
-OutputBaseFilename=HQuant-Setup-{#MyAppVersion}
+OutputBaseFilename={#MyOutputName}-{#MyAppVersion}
 
 ; 关键: 不需要管理员权限, 永不弹 UAC
 ; 装到 D 盘普通目录 (非 Program Files) 不需要管理员权限
@@ -87,9 +112,12 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 ; 把 PyInstaller 产出的整个文件夹搬进安装目录
 ; Source 路径相对于 .iss 文件所在目录
-Source: "..\backend\dist\HQuant\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\backend\dist\{#MySrcDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; .NET 按 EXE 文件名读取同目录配置，不能放进 PyInstaller 的 _internal。
+; 只有完整版带这个文件 (给旧版 TSP 入口用), lite 版不装。
+#if MyVariant == "full"
 Source: "HQuant.exe.config"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 
 [InstallDelete]
 ; 旧版程序文件残留清理 (升级原地安装, 旧文件不会被新包覆盖删除):
@@ -143,7 +171,7 @@ begin
 end;
 
 // ── 安装前强制关闭正在运行的应用 ───────────────────────────────
-// 升级时报「无法替换 HQuant.exe / _internal 里的文件被占用」, 用户得自己
+// 升级时报「无法替换 {#MyExeName} / _internal 里的文件被占用」, 用户得自己
 // 去任务管理器结束进程再重装。这里在写文件之前先处理掉。
 //
 // 上一版把 /F 挂在 `if 软杀成功 then` 里, 结果一次都没执行到, 应用纹丝不动:
@@ -187,8 +215,8 @@ begin
   if IsAppRunning() then
   begin
     Log('HQuant 强制结束失败, 中止安装');
-    Result := 'H-Quant 仍在运行，无法完成安装。' + #13#10 + #13#10 +
-              '请先手动退出 H-Quant，然后重试安装。' + #13#10 +
+    Result := '{#MyAppName} 仍在运行，无法完成安装。' + #13#10 + #13#10 +
+              '请先手动退出 {#MyAppName}，然后重试安装。' + #13#10 +
               '如果它是以管理员身份启动的，本次安装没有权限关闭它。';
   end;
 end;
@@ -231,7 +259,7 @@ begin
   // D 盘存在 → 用 D 盘; 否则回退用户目录 (无需管理员权限)
   if not DirExists('D:\') then
   begin
-    DefaultDir := ExpandConstant('{localappdata}\Programs\H-Quant');
+    DefaultDir := ExpandConstant('{localappdata}\Programs\{#MyDirName}');
     WizardForm.DirEdit.Text := DefaultDir;
   end;
 end;

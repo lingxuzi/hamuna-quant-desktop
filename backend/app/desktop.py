@@ -32,7 +32,7 @@ from typing import BinaryIO
 
 logger = logging.getLogger(__name__)
 
-_APP_NAME = "H-Quant"
+_APP_NAME = "H-Quant-Lite" if os.environ.get("PROFILE", "").lower() == "lite" else "H-Quant"
 _BASE_PORT = 3018
 _PORT_PROBE_RANGE = 50  # 从 3018 起最多试 50 个端口
 _instance_lock: BinaryIO | None = None
@@ -344,9 +344,12 @@ def _download_installer(
 
     target_dir = Path(tempfile.gettempdir()) / "HQuant-Update" / version
     target_dir.mkdir(parents=True, exist_ok=True)
-    # 文件名带版本号: 安装器按 OutputBaseFilename=HQuant-Setup-<version> 自我识别,
-    # 同名会撞上仍在被占用的旧安装包。
-    exe = target_dir / f"HQuant-Setup-x64-{version}.exe"
+    # 文件名带版本号: 安装器按 OutputBaseFilename 自我识别, 同名会撞上仍在
+    # 被占用的旧安装包。lite 版从清单拿到的是 HQuantLite-Setup-x64-*, 名字
+    # 取自 url 的末段, 不再写死 —— 两个版本同时更新时不能互相覆盖临时文件。
+    _name = urllib.parse.urlparse(urls[0]).path.rsplit("/", 1)[-1]
+    _name = _name if _name.endswith(".exe") and "Setup" in _name else f"HQuant-Setup-x64-{version}.exe"
+    exe = target_dir / _name
     tmp = exe.with_suffix(".part")
 
     last: Exception | None = None

@@ -16,6 +16,11 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # 非 frozen 模式 (开发/Docker): 保持原有 __file__ 推导, 行为完全不变。
 _IS_FROZEN = getattr(sys, "frozen", False)
 
+# 产品名 — 打包身份 (macOS 数据目录 / 窗口标题) 的唯一来源。
+# lite 版由 packaging/lite_runtime_hook.py 在启动前把 PROFILE=lite 写进环境,
+# 这里据此换名, 让 lite 与完整版可以并存安装、各自独立的数据目录。
+_APP_DIRNAME = "H-Quant-Lite" if os.environ.get("PROFILE", "").lower() == "lite" else "H-Quant"
+
 
 def _user_data_root() -> Path:
     """桌面版用户数据根目录。
@@ -47,7 +52,7 @@ def _user_data_root() -> Path:
     if _IS_FROZEN:
         # macOS: 数据放 .app 包外 (升级替换 App 不丢数据), 位置为 mac 惯例路径
         if sys.platform == "darwin":
-            return Path.home() / "Library" / "Application Support" / "H-Quant"
+            return Path.home() / "Library" / "Application Support" / _APP_DIRNAME
         # Windows/Linux: exe 同级的 data/ 子目录 (与程序同一总目录, 覆盖安装不丢数据)
         exe_dir = Path(sys.executable).resolve().parent
         return exe_dir / "data"
