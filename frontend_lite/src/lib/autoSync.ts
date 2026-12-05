@@ -44,6 +44,17 @@ export const STAGE_TEXT: Record<string, string> = {
   done: '收尾',
 }
 
+/** 值不值得重试。只重试「后端还活着但这一轮没成」的瞬时故障：
+ *  - status 0 = 网络中断 / 超时 / 服务端 5xx 被 api.ts 归一成 0，重试有意义；
+ *  - 4xx = 配置错 (没有财务源、未知数据集) 或 409 已在跑 —— 重试只会得到
+ *    同一个答案，还会把「已在跑」误报成失败。
+ *
+ *  按鸭子类型判 status，不 import ApiError：这层是纯逻辑，被 node 直接跑自检，
+ *  不能把带 window 的 api.ts 拉进依赖图。 */
+export function worthRetry(e: unknown): boolean {
+  return typeof (e as { status?: unknown } | null)?.status === 'number' && (e as { status: number }).status === 0
+}
+
 /** 自动补齐的执行顺序 —— 底料在前，派生物在后。
  *
  *  顺序不是展示顺序：enriched 依赖日K，日K 补齐又会连带补除权因子，所以

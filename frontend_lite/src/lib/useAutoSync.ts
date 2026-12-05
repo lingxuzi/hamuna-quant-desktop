@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, ApiError, type PipelineJob } from './api'
-import { DATASET_API, planAutoSync, STAGE_TEXT } from './autoSync'
+import { DATASET_API, planAutoSync, STAGE_TEXT, worthRetry } from './autoSync'
 import { buildRows, friendlyError } from './dataRows'
 
 /** 每个浏览器会话只自动同步一次。
@@ -36,6 +36,9 @@ function markStarted(): void {
  *  这是「跳过」，不是「失败」—— 单飞机制下其余数据集也都会被复用，
  *  逐个记成失败只会刷出 8 条一样的红字。整轮直接收尾。 */
 class SyncBusyError extends Error {}
+
+const RETRY_DELAY_MS = 3_000
+const MAX_RETRIES = 2
 
 export type AutoSyncState = {
   /** 弹窗是否打开。补完/失败后仍然打开，由用户点关闭 —— 自动任务不能自己消失，
@@ -104,27 +107,45 @@ export function useAutoSync(enabled: boolean, statusReady = true): AutoSyncState
     let cancelled = false
     void (async () => {
       const failed: string[] = []
-      for (let i = 0; i < plan.length; i++) {
-        if (cancelled) return
-        const row = plan[i]
-        setCurrent(row.key)
-        setMessage(`正在补齐 ${row.name}`)
-        setDoneCount(i)
-        try {
-          await runOne(row.key)
-        } catch (e) {
-          // 已有一轮同步在跑：剩下的也会被单飞复用，整轮就此收尾
-          if (e instanceof SyncBusyError) {
-            setMessage('已有一轮同步在进行，稍后再打开本页补齐')
-            setDoneCount(plan.length)
-            setCurrent(null)
-            return
-          }
-          // 一个数据集失败不能拖垮其余：继续补后面的，结束时一并说明
-          failed.push(`${row.name}：${e instanceof ApiError ? friendlyError(e.message) : '启动失败'}`)
-          setFailures([...failed])
+      // 瞬时故障 (网络中断 / 后端重启中) 值得再试；配置类错误试多少次都一样。
+      // 只有一轮自动同步的机会，放弃得太早等于让用户自己去数据页逐个点补。
+      let pending = plan
+      for (let attempt = 0; attempt <= MAX_RETRIES && pending.length && !cancelled; attempt++) {
+        if (attempt > 0) {
+          setMessage(`正在重试 ${pending.length} 个未成功的数据集`)
+          await sleep(RETRY_DELAY_MS)
+          if (cancelled) return
         }
-        if (cancelled) return
+        const retry: typeof plan = []
+        for (let i = 0; i < pending.length; i++) {
+          if (cancelled) return
+          const row = pending[i]
+          setCurrent(row.key)
+          setMessage(attempt === 0 ? `正在补齐 ${row.name}` : `正在重试 ${row.name}`)
+          setDoneCount(plan.length - pending.length + i)
+          try {
+            await runOne(row.key)
+          } catch (e) {
+            // 已有一轮同步在跑：剩下的也会被单飞复用，整轮就此收尾
+            if (e instanceof SyncBusyError) {
+              setMessage('已有一轮同步在进行，稍后再打开本页补齐')
+              setDoneCount(plan.length)
+              setCurrent(null)
+              return
+            }
+            const msg = e instanceof ApiError ? friendlyError(e.message) : '启动失败'
+            if (worthRetry(e) && attempt < MAX_RETRIES) {
+              setMessage(`${row.name} 未成功，稍后重试`)
+              retry.push(row)
+              continue
+            }
+            // 一个数据集失败不能拖垮其余：继续补后面的，结束时一并说明
+            failed.push(`${row.name}：${msg}`)
+            setFailures([...failed])
+          }
+          if (cancelled) return
+        }
+        pending = retry
       }
       setDoneCount(plan.length)
       setCurrent(null)

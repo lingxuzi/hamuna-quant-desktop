@@ -1,7 +1,17 @@
 import assert from 'node:assert/strict'
 import { buildRows } from './dataRows.ts'
-import { DATASET_API, planAutoSync, STAGE_TEXT } from './autoSync.ts'
+import { DATASET_API, planAutoSync, STAGE_TEXT, worthRetry } from './autoSync.ts'
 import type { DataStatus } from './api.ts'
+
+/** api.ts 带 window 依赖且用无扩展名相对导入，node 直接跑不起来；
+ *  重试判定只看 status 字段，用同形状的对象就够了。 */
+class ApiError extends Error {
+  status: number
+  constructor(message: string, status: number) {
+    super(message)
+    this.status = status
+  }
+}
 
 /** 自检：`node --experimental-strip-types src/lib/autoSync.test.ts`。不引测试框架。 */
 
@@ -47,10 +57,22 @@ const rows = buildRows(st)
   assert.ok(!planAutoSync(fullDaily).some((r) => r.key === 'daily'), '满 10 年日K 不该进补齐计划')
 }
 
-// 上次失败的不再重试，否则一个源不支持的数据集会卡住整条自动同步
+// 显式 skip 的行不再进计划（保留给「能力不可用」这类永久性原因）
 {
   const plan = planAutoSync(rows, new Set(['minute']))
   assert.ok(!plan.some((r) => r.key === 'minute'), '已跳过的行不能再进计划')
+}
+
+// 重试闸：只有网络中断/超时/后端 5xx（api.ts 归一成 0）值得重试。
+// 4xx 是配置错 (没有财务源 / 未知数据集)，重试等于空转; 409 是「已在跑」，
+// 当失败重试会把正常状态误报成错误。
+{
+  assert.equal(worthRetry(new ApiError('网络中断', 0)), true, 'status 0 必须可重试')
+  assert.equal(worthRetry(new ApiError('财务数据源不可用', 409)), false, '409 不可重试')
+  assert.equal(worthRetry(new ApiError('未知数据集', 400)), false, '400 不可重试')
+  assert.equal(worthRetry(new ApiError('调度器未初始化', 503)), false, '有明确状态的 5xx 不重试')
+  assert.equal(worthRetry(new Error('boom')), false, '非 ApiError 不重试')
+  assert.equal(worthRetry(null), false)
 }
 
 // 每个计划里的行 key 都要有对应的后端端点

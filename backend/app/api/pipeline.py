@@ -347,8 +347,23 @@ async def run_dataset_sync(dataset: str, request: Request) -> dict:
         return await _submit_job(repo, quote_service, _run, long_running=True)
 
     if dataset == "financials":
+        from app.services.financial_sync import _financial_available
+
         fs = getattr(request.app.state, "financial_scheduler", None)
-        _need(bool(fs), "财务数据源不可用: 请先在 设置 → 数据源 中配置可用数据源")
+        # 两种「不可用」必须分开报, 否则把用户引向错误的修法:
+        #   调度器没挂上 = lifespan 没走到初始化那一步 (启动链异常 / 非标准挂载方式),
+        #     用户去「设置 → 数据源」改配置永远修不好, 只能重启后端 → 503;
+        #   调度器在、但没有任何生效数据源声明 financial → 真缺配置 → 409 + 指引。
+        if fs is None:
+            raise HTTPException(
+                status_code=503,
+                detail="财务调度器未初始化（后端启动未完成），请重启后端后再试",
+            )
+        if not _financial_available():
+            raise HTTPException(
+                status_code=409,
+                detail="财务数据源不可用: 请先在 设置 → 数据源 中配置可用的财务数据源",
+            )
         # 财务同步自带线程与防并发 (_is_syncing), 且不写 K 线 parquet —— 不占重任务槽。
         # 进度靠轮询 /api/financials/status 的 syncing 字段, 不在这张 job 表里。
         result = fs.trigger(None)
