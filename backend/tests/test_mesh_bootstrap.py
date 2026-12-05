@@ -104,9 +104,24 @@ def test_tun_present_parses_ip_output(monkeypatch):
 
     # 钉死走系统命令分支: 本机真有 10.144.x 时 psutil 会直接返回 True,
     # 不屏蔽就测不到解析逻辑。
+    # 还要钉死平台: Windows 分支解析的是 Get-NetIPAddress 的纯 IP 列表,
+    # 不认 "inet" 字段。不钉平台的话这条用例只在 Linux 上成立, 挪到
+    # 原生 Windows 的 CI 作业里必挂。
+    monkeypatch.setattr(mb.sys, "platform", "linux")
     monkeypatch.setattr(mb, "_tun_via_psutil", lambda: None)
     monkeypatch.setattr(mb.subprocess, "run", lambda *a, **k: R())
     monkeypatch.setattr(mb.shutil, "which", lambda _: "/usr/sbin/ip")
+    assert mb._tun_present() is True
+
+
+def test_tun_present_parses_windows_ip_list(monkeypatch):
+    """Windows 走 Get-NetIPAddress: 输出是一行一个纯 IP, 没有 inet 字段。"""
+    class R:
+        stdout = "192.168.1.2\n10.144.1.18\n"
+
+    monkeypatch.setattr(mb.sys, "platform", "win32")
+    monkeypatch.setattr(mb, "_tun_via_psutil", lambda: None)
+    monkeypatch.setattr(mb.subprocess, "run", lambda *a, **k: R())
     assert mb._tun_present() is True
 
 
@@ -114,6 +129,7 @@ def test_tun_absent(monkeypatch):
     class R:
         stdout = "1: lo inet 127.0.0.1/8\n2: eth0 inet 192.168.1.2/24\n"
 
+    monkeypatch.setattr(mb.sys, "platform", "linux")
     monkeypatch.setattr(mb, "_tun_via_psutil", lambda: None)
     monkeypatch.setattr(mb.subprocess, "run", lambda *a, **k: R())
     monkeypatch.setattr(mb.shutil, "which", lambda _: "/usr/sbin/ip")
