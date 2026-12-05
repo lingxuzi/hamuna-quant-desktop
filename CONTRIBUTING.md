@@ -390,15 +390,16 @@ Signed-off-by: Your Name <you@example.com>
 
 The full DCO statement is at <https://developercertificate.org/>. PRs without the sign-off will not be merged; the CI DCO check will block them.
 
-### 14.1.1 Install the Git Hooks (once per clone)
+### 14.1.1 Version Numbers Change Only When Releasing
 
-Every commit bumps the patch version and syncs it to the six version markers. This is enforced by a repo-tracked hook, so install it after cloning:
+Normal commits do **not** touch the version. Bump it once, when you cut a release, and let `scripts/sync_versions.py` propagate it to the companion markers:
 
 ```bash
-./scripts/install-hooks.sh
+python3 scripts/sync_versions.py --bump   # 0.3.40 -> 0.3.41, then sync five markers
+python3 scripts/sync_versions.py --check  # verify only, exits 1 on drift
 ```
 
-`frontend_v2/package.json` is the single source of truth; `scripts/sync_versions.py` propagates it to `VERSION`, `backend/pyproject.toml`, `backend/app/__init__.py`, `frontend_lite/package.json`, and `.github/workflows/release.yml`. The hook skips merge / revert / cherry-pick commits, empty commits, commits that only touch version files (it aligns them instead of bumping), and honors `SKIP_VERSION_BUMP=1 git commit ...` for genuine exceptions.
+`frontend_v2/package.json` is the single source of truth; the script syncs `VERSION`, `backend/pyproject.toml`, `backend/app/__init__.py`, `frontend_lite/package.json`, and `.github/workflows/release.yml`. CI runs `--check` on every push, so a half-synced version fails the build instead of shipping. `release.yml` additionally rejects a release tag that disagrees with `package.json`.
 
 ### 14.2 Contribution Relicense Grant
 
@@ -834,15 +835,16 @@ Signed-off-by: 你的名字 <you@example.com>
 
 DCO 完整声明见 <https://developercertificate.org/>。未签署的 PR 不予合并，CI 的 DCO 检查会拦下。
 
-### 14.1.1 安装 Git 钩子（每个克隆一次）
+### 14.1.1 版本号只在发版时变
 
-每次提交都会把 patch 版本号 +1 并同步到六处版本标记，由仓库内的钩子强制。克隆后先装一次：
+日常提交**不动**版本号。发版前统一升一次，由 `scripts/sync_versions.py` 同步到各处标记：
 
 ```bash
-./scripts/install-hooks.sh
+python3 scripts/sync_versions.py --bump   # 0.3.40 → 0.3.41, 并同步五处
+python3 scripts/sync_versions.py --check  # 只校验, 不一致退出码 1
 ```
 
-唯一真相是 `frontend_v2/package.json`，`scripts/sync_versions.py` 负责同步到 `VERSION`、`backend/pyproject.toml`、`backend/app/__init__.py`、`frontend_lite/package.json`、`.github/workflows/release.yml`。钩子跳过 merge / revert / cherry-pick 提交、空提交、只改版本文件的提交（这类只做对齐不再 +1），也支持 `SKIP_VERSION_BUMP=1 git commit ...` 作为显式例外。
+唯一真相是 `frontend_v2/package.json`，脚本负责同步到 `VERSION`、`backend/pyproject.toml`、`backend/app/__init__.py`、`frontend_lite/package.json`、`.github/workflows/release.yml`。CI 每次推送都跑 `--check`，版本只改了半截会直接失败；`release.yml` 另外还会拒绝与 `package.json` 不一致的发版 tag。
 
 ### 14.2 贡献再许可授权
 
