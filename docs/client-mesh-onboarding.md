@@ -26,15 +26,24 @@
   │       401 → 未登录/账号无效，继续启动
   │       200 → {network_name, network_secret, peers, ipv4, mtu}
   │
-  ├─4─ 写临时 toml（0600）→ 提权起 easytier-core -c <toml>
-  │       Windows: Start-Process -Verb RunAs（UAC）
+  ├─4─ 写临时 toml（0600，落在 data/）→ 提权起 easytier-core
+  │       路径走 ET_ 环境变量（Windows 的 ArgumentList 按空格拼串会拆坏含空格路径）
+  │       Windows: Start-Process -Verb RunAs（UAC），经 run.cmd 重定向 stdout
   │       macOS:   osascript ... with administrator privileges
   │       Linux:   pkexec（无则 sudo -n）
   │
-  ├─5─ 轮询等 TUN 出现 10.144.x 地址（25s 超时）
+  ├─5─ 轮询等 TUN 出现 10.144.x 地址（60s 预算）
+  │       已有 easytier-core 在跑时只等地址，不再起第二个进程
   │
-  └─6─ 删除临时 toml，继续启动后端
+  └─6─ 删除临时 toml
 ```
+
+启动路径是**后台线程**（`ensure_mesh_async`），窗口不等组网就打开；结果进
+`mesh_bootstrap` 的进程级状态，设置页「数据网段」实时显示，成功后自动转为已接入。
+
+失败原因不再只有「超时」：easytier 的 `--file-log-dir` 日志与 stdout 重定向
+（`data/logs/easytier/console.log`）尾部会拼进 detail。后者是必需的 —— easytier
+的文件日志异步刷盘，进程因建不出 TUN 立刻退出时 `easytier.log` 是 0 字节。
 
 任一步失败只记 warning，**不阻断后端启动**。用户在设置页可以手动填 `CENTER_URL`
 走直连（内网部署、已有专线的机器）。

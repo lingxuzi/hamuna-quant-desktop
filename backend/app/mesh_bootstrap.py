@@ -423,7 +423,7 @@ def ensure_mesh(api_key: str, cfg: dict | None = None) -> MeshResult:
 
 
 def ensure_mesh_async(api_key: str, cfg: dict | None = None) -> None:
-    """后台建网，不阻塞调用方（登录响应不能等 25s 的 TUN 轮询）。"""
+    """后台建网，不阻塞调用方（登录响应和桌面窗口都不能等 60s 的 TUN 轮询）。"""
 
     def _run() -> None:
         try:
