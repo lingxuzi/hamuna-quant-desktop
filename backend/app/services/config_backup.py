@@ -326,6 +326,8 @@ def _backup_secrets(data_dir: Path) -> dict[str, Any]:
     from app.data_providers.custom import loader
     from app.services.ext_data import ext_api_key_field, get_ext_api_key
 
+    # load() 返回的是解密后的明文 (见 secrets_store), 所以这里的 key 都是可用的;
+    # 解不开的字段 load() 已剔除, 不会让「换台机器解不开的密文」进了备份。
     payload = secrets_store.load()
     ai_key = secrets_store.get_ai_key()
     if ai_key:
@@ -380,6 +382,10 @@ def build_backup(*, categories: Iterable[str] | None = None) -> tuple[bytes, str
             if category in SENSITIVE_CATEGORIES and not (
                 selected is not None and category in selected
             ):
+                continue
+            # secrets.json 不在这里打包: 盘上是密文, 换台机器解不开。它统一由下面的
+            # _backup_secrets 以「解密后的明文」重建 (仅显式勾选 secrets 时)。
+            if category == "secrets":
                 continue
             payload = _export_payload(path, category, include_secrets=include_secrets)
             if payload is None:

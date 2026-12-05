@@ -4,6 +4,11 @@
 优先级:secrets.json > .env > 空(Free 模式)。
 
 UI 改 Key 时只动这个文件,不动 .env。
+
+**密钥字段落盘加密**(见 `app/services/secret_box.py`): 名字像密钥的字段
+(`*_key` / `*_secret` / `*_password` / `*_token`) 写盘前加密, 读时解密到内存;
+`load()` 对外仍返回明文 (调用方不需要知道存储形态)。旧版明文文件原样可读,
+下次写入自动转成密文。非密钥字段 (地址/模型) 保持明文, 用户可以直接用编辑器改。
 """
 from __future__ import annotations
 
@@ -21,6 +26,62 @@ logger = logging.getLogger(__name__)
 # 实时行情每轮的 webhook/邮件判定会多次读 secrets, 避免每次全文件读+JSON 解析。
 _cache: dict | None = None
 _cache_sig: tuple[int, int] | None = None
+
+# 名字像密钥的字段才加密; 地址/模型这类要留给用户手改编辑器。
+_SECRET_SUFFIXES = ("_key", "_secret", "_password", "_token")
+
+# 解不开的字段名 (主密钥被换/文件损坏)。save 时从磁盘原样搬回,
+# 否则一次「读不到 → 合并写回」就会把用户唯一的密钥抹成空。
+_broken: set[str] = set()
+
+
+def _is_secret_field(name: str) -> bool:
+    return name.endswith(_SECRET_SUFFIXES)
+
+
+def _decrypt_fields(raw: dict) -> tuple[dict, set[str]]:
+    """把密文形式的密钥字段解密成明文; 解不开的键删掉并记进 _broken。"""
+    from app.services import secret_box
+
+    broken = {
+        k for k, v in raw.items()
+        if _is_secret_field(k) and isinstance(v, str) and secret_box.is_encrypted(v)
+    }
+    out = dict(raw)
+    for k in list(broken):
+        val = secret_box.decrypt(out[k])
+        if val:
+            out[k] = val
+            broken.discard(k)
+        else:
+            out.pop(k, None)
+    return out, broken
+
+
+def _encrypt_fields(data: dict) -> dict:
+    """写盘前把密钥字段加密。空值保持空 (清空就是清空)。"""
+    from app.services import secret_box
+
+    return {
+        k: (secret_box.encrypt(v) if _is_secret_field(k) and isinstance(v, str) else v)
+        for k, v in data.items()
+    }
+
+
+def _write(data: dict) -> None:
+    """加密落盘。_broken 里的字段从磁盘原样搬回, 不解不覆写。"""
+    payload = _encrypt_fields(data)
+    if _broken:
+        try:
+            disk = json.loads(_path().read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 - 读不到就当没这回事
+            disk = {}
+        for k in _broken:
+            if k not in data and k in disk:
+                payload[k] = disk[k]
+    atomic_write_text(
+        _path(), json.dumps(payload, indent=2, ensure_ascii=False), mode=0o600,
+    )
 
 
 def _path() -> Path:
@@ -42,7 +103,7 @@ def file_path() -> Path:
 
 def load() -> dict:
     """读取 secrets.json (带 mtime 签名缓存)。返回深拷贝, 调用方可自由修改。"""
-    global _cache, _cache_sig
+    global _cache, _cache_sig, _broken
     p = _path()
     try:
         sig = (p.stat().st_mtime_ns, p.stat().st_size)
@@ -57,6 +118,10 @@ def load() -> dict:
     except Exception as e:  # noqa: BLE001
         logger.warning("secrets.json malformed: %s", e)
         return {}
+    if not isinstance(data, dict):
+        logger.warning("secrets.json 顶层不是对象, 忽略")
+        return {}
+    data, _broken = _decrypt_fields(data)
     _cache = data
     _cache_sig = sig
     return copy.deepcopy(_cache)
@@ -66,10 +131,7 @@ def save(updates: dict) -> dict:
     """合并写入(不会清掉未提及的字段)。返回新内容。"""
     current = load()
     current.update({k: v for k, v in updates.items() if v is not None})
-    p = _path()
-    atomic_write_text(
-        p, json.dumps(current, indent=2, ensure_ascii=False), mode=0o600,
-    )
+    _write(current)
     return current
 
 
@@ -84,9 +146,9 @@ def clear(*keys: str) -> dict:
     current = load()
     for k in keys:
         current.pop(k, None)
-    atomic_write_text(
-        p, json.dumps(current, indent=2, ensure_ascii=False), mode=0o600,
-    )
+        # 显式清空时不该被「解不开就原样保留」救回来。
+        _broken.discard(k)
+    _write(current)
     return current
 
 

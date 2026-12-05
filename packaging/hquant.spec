@@ -142,6 +142,11 @@ hiddenimports += collect_submodules("webview.platforms")
 # 发布过启动崩溃版本)。
 hiddenimports += ["proxy_tools", "bottle", "clr_loader", "pythonnet"]
 
+# ── 凭据落盘加密 (app/services/secret_box.py) ─────────────────────────
+# AESGCM 是函数内延迟 import, 静态分析扫得到; 显式再声明一次当金丝雀:
+# 构建环境少装 cryptography 时直接报错, 而不是产出一个「配了 Key 才崩」的包。
+hiddenimports += ["cryptography.hazmat.primitives.ciphers.aead"]
+
 # ── 系统托盘 (app/desktop_tray.py) ───────────────────────────────────
 # pystray 顶层按平台动态 import 后端 (_win32/_darwin/_xorg/...), 只声明当前
 # 平台那个 —— 别用 collect_submodules: 它 import 全部后端, Linux 构建机上

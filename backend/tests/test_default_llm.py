@@ -25,6 +25,7 @@ def env(monkeypatch):
     monkeypatch.setattr(settings, "tracker_url", "http://tracker.test", raising=False)
     monkeypatch.setattr(settings, "ai_base_url", "https://builtin/v1", raising=False)
     monkeypatch.setattr(settings, "ai_model", "builtin-model", raising=False)
+    monkeypatch.setattr(settings, "ai_api_key", "", raising=False)
     import app.secrets_store as ss
 
     monkeypatch.setattr(ss, "load", lambda: {})
@@ -88,3 +89,33 @@ def test_http_error_is_ignored(env, monkeypatch):
     _fake(monkeypatch, {}, status=500)
     assert default_llm.apply_from_tracker("key") is False
     assert env.ai_base_url == "https://builtin/v1"
+
+
+def test_applies_delivered_key(env, monkeypatch):
+    """密钥随地址一起下发; 只写运行期 settings, 不落 secrets.json。"""
+    _fake(monkeypatch, {
+        "enabled": True, "ai_base_url": "https://relay/v1",
+        "ai_model": "gpt-x", "ai_api_key": "sk-abc",
+    })
+    assert default_llm.apply_from_tracker("key") is True
+    assert env.ai_api_key == "sk-abc"
+
+
+def test_empty_key_does_not_blank_existing(env, monkeypatch):
+    monkeypatch.setattr(env, "ai_api_key", "local-key")
+    _fake(monkeypatch, {"enabled": True, "ai_base_url": "https://relay/v1", "ai_api_key": ""})
+    default_llm.apply_from_tracker("key")
+    assert env.ai_api_key == "local-key"
+
+
+def test_user_key_wins_over_delivered(env, monkeypatch):
+    import app.secrets_store as ss
+
+    monkeypatch.setattr(ss, "load", lambda: {"ai_api_key": "mine"})
+    monkeypatch.setattr(ss, "get_ai_key", lambda: "mine")
+    _fake(monkeypatch, {
+        "enabled": True, "ai_base_url": "https://relay/v1", "ai_api_key": "sk-abc",
+    })
+    assert default_llm.apply_from_tracker("key") is True
+    assert env.ai_api_key == "sk-abc"          # 运行期默认被填
+    assert ss.get_ai_key() == "mine"           # 但用户手填的仍然优先

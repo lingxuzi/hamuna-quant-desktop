@@ -153,6 +153,18 @@ def _rescue_legacy_user_data(legacy_dir: Path, data_dir: Path) -> None:
             dest.parent.mkdir(parents=True, exist_ok=True)
             # copy2 保留源文件权限位 (secrets.json 为 0600)
             shutil.copy2(source, dest)
+            if name == "secrets.json":
+                # 盘上是密文, 少了主密钥就解不开。新目录还没有主密钥时才搬;
+                # 两边都有说明新装已经跑过, 搬过去也解不开, 只记一条日志。
+                key_src = legacy_dir / "user_data" / ".secret.key"
+                key_dst = dest.parent / ".secret.key"
+                if key_src.is_file():
+                    if not key_dst.exists():
+                        shutil.copy2(key_src, key_dst)
+                    elif key_src.read_bytes() != key_dst.read_bytes():
+                        logger.warning(
+                            "legacy 密钥主密钥与新目录不同, 迁过来的密钥需要重新填写",
+                        )
             logger.info("rescued legacy %s (%s) %s -> %s", name, note, source, dest)
         except (OSError, ValueError) as e:
             logger.warning("legacy %s rescue skipped: %s", name, e)

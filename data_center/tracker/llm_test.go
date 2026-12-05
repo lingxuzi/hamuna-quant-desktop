@@ -143,3 +143,64 @@ func TestLLMClear(t *testing.T) {
 		t.Fatal("clear should disable")
 	}
 }
+
+func TestLLMKeyDeliveredAndMasked(t *testing.T) {
+	store, _ := openLLMStore("")
+	s := llmServer(t, store)
+	body := `{"ai_base_url":"https://relay/v1","ai_model":"m","ai_api_key":"sk-secret-123456789"}`
+	r := httptest.NewRequest("POST", "/console/llm", bytes.NewReader([]byte(body)))
+	r.Header.Set("Authorization", "Bearer admin")
+	w := httptest.NewRecorder()
+	s.consoleLLM(w, r)
+	if w.Code != 200 {
+		t.Fatalf("save: %d %s", w.Code, w.Body.String())
+	}
+
+	// 客户端拿到完整密钥
+	r2 := httptest.NewRequest("GET", "/v1/llm/default", nil)
+	r2.Header.Set("Authorization", "Bearer "+accountKey(t, s, "alice"))
+	w2 := httptest.NewRecorder()
+	s.llmDefault(w2, r2)
+	var out map[string]any
+	_ = json.Unmarshal(w2.Body.Bytes(), &out)
+	if out["ai_api_key"] != "sk-secret-123456789" {
+		t.Fatalf("client should get full key, got %v", out["ai_api_key"])
+	}
+
+	// 监控台读到的是脱敏值
+	r3 := httptest.NewRequest("GET", "/console/llm", nil)
+	r3.Header.Set("Authorization", "Bearer admin")
+	w3 := httptest.NewRecorder()
+	s.consoleLLM(w3, r3)
+	var admin map[string]any
+	_ = json.Unmarshal(w3.Body.Bytes(), &admin)
+	if admin["ai_api_key"] == "sk-secret-123456789" || admin["key_set"] != true {
+		t.Fatalf("console must mask: %v", admin)
+	}
+}
+
+func TestLLMKeyKeptWhenPlaceholderResubmitted(t *testing.T) {
+	store, _ := openLLMStore("")
+	s := llmServer(t, store)
+	_ = store.set(llmConfig{BaseURL: "https://relay/v1", Model: "m", APIKey: "sk-orig-1234567890"})
+	masked := maskSecret("sk-orig-1234567890")
+	body := `{"ai_base_url":"https://relay/v1","ai_model":"m2","ai_api_key":"` + masked + `"}`
+	r := httptest.NewRequest("POST", "/console/llm", bytes.NewReader([]byte(body)))
+	r.Header.Set("Authorization", "Bearer admin")
+	w := httptest.NewRecorder()
+	s.consoleLLM(w, r)
+	if w.Code != 200 {
+		t.Fatalf("save: %d %s", w.Code, w.Body.String())
+	}
+	// 只改模型不该把 key 抹掉
+	if store.get().APIKey != "sk-orig-1234567890" || store.get().Model != "m2" {
+		t.Fatalf("key lost: %+v", store.get())
+	}
+}
+
+func TestLLMKeyRequiresBaseURL(t *testing.T) {
+	store, _ := openLLMStore("")
+	if err := store.set(llmConfig{APIKey: "sk-x"}); err == nil {
+		t.Fatal("key without url should be rejected")
+	}
+}

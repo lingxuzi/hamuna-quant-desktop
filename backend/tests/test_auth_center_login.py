@@ -54,10 +54,12 @@ def client() -> TestClient:
 
 
 def _secrets(tmp_path: Path) -> dict:
-    import json
+    """读生效配置 (盘上是密文, 走 secrets_store 拿到明文)。"""
+    import app.secrets_store as ss
 
-    p = tmp_path / "user_data" / "secrets.json"
-    return json.loads(p.read_text(encoding="utf-8")) if p.exists() else {}
+    ss._cache = None
+    ss._cache_sig = None
+    return ss.load()
 
 
 def test_center_status_configured_true(client, monkeypatch):
@@ -188,10 +190,10 @@ def test_register_success_stores_key(client, tmp_path, monkeypatch):
     _set_center(monkeypatch)
     monkeypatch.setattr(
         account_client, "register",
-        lambda u, p, inv="": CenterAccount(username=u, api_key="hqc_newkey456"),
+        lambda u, p: CenterAccount(username=u, api_key="hqc_newkey456"),
     )
     r = client.post("/api/auth/register", json={
-        "username": "bob", "password": "secret123", "invite_code": "",
+        "username": "bob", "password": "secret123",
     })
     assert r.status_code == 200, r.text
     assert _secrets(tmp_path).get("center_api_key") == "hqc_newkey456"
@@ -204,7 +206,7 @@ def test_register_allowed_from_any_ip(client, tmp_path, monkeypatch):
     monkeypatch.setattr(auth_api, "_client_ip", lambda request: "8.8.8.8")
     monkeypatch.setattr(
         account_client, "register",
-        lambda u, p, inv="": CenterAccount(username=u, api_key="hqc_publicip"),
+        lambda u, p: CenterAccount(username=u, api_key="hqc_publicip"),
     )
     r = client.post("/api/auth/register", json={"username": "bob", "password": "secret123"})
     assert r.status_code == 200, r.text

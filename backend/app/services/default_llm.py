@@ -1,13 +1,15 @@
-"""默认 AI 端点 —— 从 tracker 拉管理员下发的默认值。
+"""默认 AI 端点 —— 从 tracker 拉管理员下发的默认值 (地址 / 模型 / 密钥)。
 
-用户没自己配过 ai_base_url / ai_model 时, 用 tracker 下发的值作为默认。一旦
-用户通过设置页写过其一 (secrets.json 里出现该键), 就不再覆盖 —— 用户的选择
-优先于远端默认。
+用户没自己配过时, 用 tracker 下发的值作为默认。一旦用户通过设置页写过地址或
+模型 (secrets.json 里出现该键), 就不再覆盖 —— 用户的选择优先于远端默认。
 
 下发值只写进运行期 ``settings``, 不落 secrets.json:
   - secrets.json 是「用户配置」, 把远端默认混进去会让「用户配过没有」判断失效,
     下一次下发就再也写不进来了。
   - 代价是每次启动要拉一次; 拉不到就退回 config 里的内置默认, 不影响可用性。
+
+密钥同理: 只写运行期 settings.ai_api_key (它与 secrets.json 的 ai_api_key 是
+两条路 —— 取 key 时 secrets.json 优先, 用户手填的不会被下发值顶掉)。
 """
 from __future__ import annotations
 
@@ -21,6 +23,8 @@ _TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
 
 # 用户可能自定义的键; 任一出现即视为「用户已接管」。
 _USER_KEYS = ("ai_base_url", "ai_model")
+# 下发项: 前两个是「用户接管」判据, 密钥只跟着地址一起下发。
+_APPLY_KEYS = ("ai_base_url", "ai_model", "ai_api_key")
 
 
 def apply_from_tracker(token: str) -> bool:
@@ -65,16 +69,17 @@ def apply_from_tracker(token: str) -> bool:
         return False
 
     changed = False
-    for key in _USER_KEYS:
+    for key in _APPLY_KEYS:
         val = str(body.get(key) or "").strip()
         # 只覆盖有值的项: tracker 允许只配模型不配地址, 空值不该抹掉内置默认。
         if val and getattr(settings, key, "") != val:
             setattr(settings, key, val)
             changed = True
     if changed:
+        # 密钥不进日志, 只记有没有。
         logger.info(
-            "默认 AI 端点已应用: base_url=%s model=%s",
-            settings.ai_base_url, settings.ai_model,
+            "默认 AI 端点已应用: base_url=%s model=%s 密钥=%s",
+            settings.ai_base_url, settings.ai_model, bool(settings.ai_api_key),
         )
     return changed
 
