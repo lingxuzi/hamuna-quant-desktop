@@ -7,10 +7,7 @@ from __future__ import annotations
 import os
 
 from app import mesh_bootstrap as mb
-
-
 from app.plugins.center.account_client import MeshConfig
-
 
 CFG = {
     "network_name": "HMCZ-MESH",
@@ -64,6 +61,9 @@ def test_tun_present_parses_ip_output(monkeypatch):
     class R:
         stdout = "1: lo inet 127.0.0.1/8\n2: tun0 inet 10.144.1.18/16\n"
 
+    # 钉死走系统命令分支: 本机真有 10.144.x 时 psutil 会直接返回 True,
+    # 不屏蔽就测不到解析逻辑。
+    monkeypatch.setattr(mb, "_tun_via_psutil", lambda: None)
     monkeypatch.setattr(mb.subprocess, "run", lambda *a, **k: R())
     monkeypatch.setattr(mb.shutil, "which", lambda _: "/usr/sbin/ip")
     assert mb._tun_present() is True
@@ -73,9 +73,19 @@ def test_tun_absent(monkeypatch):
     class R:
         stdout = "1: lo inet 127.0.0.1/8\n2: eth0 inet 192.168.1.2/24\n"
 
+    monkeypatch.setattr(mb, "_tun_via_psutil", lambda: None)
     monkeypatch.setattr(mb.subprocess, "run", lambda *a, **k: R())
     monkeypatch.setattr(mb.shutil, "which", lambda _: "/usr/sbin/ip")
     assert mb._tun_present() is False
+
+
+def test_tun_uses_psutil_fast_path(monkeypatch):
+    """psutil 可用时不走子进程 (Windows 上起 PowerShell 要 1s)。"""
+    called = []
+    monkeypatch.setattr(mb, "_tun_via_psutil", lambda: True)
+    monkeypatch.setattr(mb.subprocess, "run", lambda *a, **k: called.append(a))
+    assert mb._tun_present() is True
+    assert called == []
 
 
 def test_ensure_mesh_already_ready_skips_everything(monkeypatch):
@@ -113,6 +123,7 @@ def test_ensure_mesh_elevation_cancelled(monkeypatch):
     monkeypatch.setattr(mb, "_tun_present", lambda: False)
     monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
+    monkeypatch.setattr(mb, "_core_running", lambda: False)
     monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: False)
     r = mb.ensure_mesh("key")
     assert not r.ok and "授权" in r.detail
@@ -122,11 +133,29 @@ def test_ensure_mesh_success(monkeypatch):
     state = {"n": 0}
     monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
+    monkeypatch.setattr(mb, "_core_running", lambda: False)
     monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: True)
     # 两次前置检查（锁外 + 锁内）+ 一次轮询: 第 3 次才就绪
     monkeypatch.setattr(mb, "_tun_present", lambda: state.__setitem__("n", state["n"] + 1) or state["n"] > 2)
     r = mb.ensure_mesh("key")
     assert r.ok and "10.144.1.18/16" in r.detail
+
+
+def test_ensure_mesh_reuses_running_core(monkeypatch):
+    """已有 easytier-core 在跑时不再 spawn —— 两个进程抢同一个 dev_name 会互相踩死。"""
+    spawned = []
+    monkeypatch.setattr(mb, "_tun_present", lambda: False)
+    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
+    monkeypatch.setattr(mb, "_core_running", lambda: True)
+    monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: spawned.append(a) or True)
+    monkeypatch.setattr(mb, "_MESH_READY_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(mb, "_MESH_POLL_INTERVAL_S", 0.005)
+
+    r = mb.ensure_mesh("key")
+    assert not r.ok
+    assert spawned == []
+    assert "已在运行" in r.detail
 
 
 def test_ensure_mesh_async_does_not_block(monkeypatch):
@@ -141,6 +170,8 @@ def test_ensure_mesh_async_does_not_block(monkeypatch):
 def test_ensure_mesh_timeout(monkeypatch):
     monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
+    # 开发机上可能真有 easytier-core 常驻, 不钉死会走「复用已在跑的进程」分支。
+    monkeypatch.setattr(mb, "_core_running", lambda: False)
     monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: True)
     monkeypatch.setattr(mb, "_tun_present", lambda: False)
     monkeypatch.setattr(mb, "_MESH_READY_TIMEOUT_S", 0.05)
@@ -163,7 +194,104 @@ def test_ensure_mesh_cleans_up_conf_file(monkeypatch, tmp_path):
     monkeypatch.setattr(mb, "_tun_present", lambda: False)
     monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
+    monkeypatch.setattr(mb, "_core_running", lambda: False)
     monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: False)  # 失败分支
     r = mb.ensure_mesh("key")
     assert not r.ok
     assert created and not created[0].exists()
+
+
+def test_log_tail_prefers_console_log(monkeypatch, tmp_path):
+    """console.log 优先: easytier 的文件日志异步刷盘, 启动即退时是 0 字节。"""
+    (tmp_path / "console.log").write_text(
+        "ERROR CORE::INSTANCE: tun device error Operation not permitted\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "easytier.log").write_text("INFO nothing useful\n", encoding="utf-8")
+    monkeypatch.setattr(mb, "_log_dir", lambda: tmp_path)
+
+    tail = mb._log_tail()
+    assert "Operation not permitted" in tail
+    assert "nothing useful" not in tail
+
+
+def test_spawn_passes_paths_via_env(monkeypatch, tmp_path):
+    """路径必须走 ET_ 环境变量: Windows 的 ArgumentList 按空格拼串会拆坏含空格路径。"""
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = cmd
+        seen["env"] = kw.get("env") or {}
+
+        class R:
+            returncode = 0
+            stderr = ""
+            stdout = ""
+
+        return R()
+
+    monkeypatch.setattr(mb.sys, "platform", "linux")
+    monkeypatch.setattr(mb.shutil, "which", lambda _: "/usr/bin/pkexec")
+    monkeypatch.setattr(mb.subprocess, "run", fake_run)
+    monkeypatch.setattr(mb, "_console_log", lambda: tmp_path / "console.log")
+
+    ok = mb._spawn_elevated(mb.Path("/opt/et/easytier-core"),
+                            tmp_path / "a b.toml", tmp_path)
+    assert ok
+    shell_cmd = seen["cmd"][-1]
+    assert "ET_CONFIG_FILE=" in shell_cmd
+    assert "ET_FILE_LOG_DIR=" in shell_cmd
+    assert "console.log" in shell_cmd
+    # 含空格路径必须被引号包住, 否则 shell 拆成两个参数
+    assert "'/tmp" in shell_cmd or '"' in shell_cmd
+
+
+def test_timeout_detail_carries_easytier_log(monkeypatch, tmp_path):
+    """超时必须带上 easytier 自己的日志 —— 提权进程的 stderr 我们拿不到。
+
+    没有这段, 现场只有一句「超时」, 分不清是 secret 错、peer 不通还是 TUN 没建。
+    """
+    log_dir = tmp_path / "easytier"
+    log_dir.mkdir()
+    (log_dir / "easytier.log").write_text(
+        "INFO CORE: Starting easytier\n"
+        "WARN CONN: connect peer tcp://1.2.3.4:12010 failed\n"
+        "ERROR TUN: create device hquant0 failed\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(mb, "_log_dir", lambda: log_dir)
+    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
+    monkeypatch.setattr(mb, "_core_running", lambda: False)
+    monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: True)
+    monkeypatch.setattr(mb, "_tun_present", lambda: False)
+    monkeypatch.setattr(mb, "_MESH_READY_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(mb, "_MESH_POLL_INTERVAL_S", 0.005)
+
+    r = mb.ensure_mesh("key")
+    assert not r.ok
+    assert "超时" in r.detail
+    assert "create device hquant0 failed" in r.detail, r.detail
+
+
+def test_async_thread_exception_is_recorded(monkeypatch):
+    """后台建网线程抛异常必须落进 last_result —— console=False 下没人看得到 traceback。"""
+    import threading
+
+    def boom(_k, _c=None):
+        raise RuntimeError("simulated")
+
+    done = threading.Event()
+    monkeypatch.setattr(mb, "ensure_mesh", boom)
+    monkeypatch.setattr(mb, "_set_last", lambda r: done.set() or r)
+
+    mb.ensure_mesh_async("key")
+    assert done.wait(2.0), "异常分支未写回状态"
+    assert mb.last_result() is not None
+
+
+def test_ensure_mesh_records_last_result(monkeypatch):
+    monkeypatch.setattr(mb, "_tun_present", lambda: True)
+    r = mb.ensure_mesh("key")
+    assert r.ok
+    assert mb.last_result() == r

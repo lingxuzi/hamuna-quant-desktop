@@ -81,3 +81,45 @@ def capabilities() -> dict:
     return {
         "capabilities": capset.to_dict(),
     }
+
+
+@router.get("/api/mesh/status")
+def mesh_status() -> dict:
+    """网段接入状态 —— 建网失败在 UI 上可见, 而不是只写日志。
+
+    connected 以「本机是否真有 10.144.x 地址」为准 (实时探测), 不信上次结果:
+    easytier-core 可能在两次调用之间崩掉。
+    """
+    from app import mesh_bootstrap
+
+    connected = mesh_bootstrap._tun_present()
+    last = mesh_bootstrap.last_result()
+    return {
+        "connected": connected,
+        "ok": last.ok if last else None,
+        "detail": last.detail if last else "",
+        "core_present": mesh_bootstrap._core_binary() is not None,
+        # 进程在跑但没拿到地址 ≠ 进程根本没起来, 两种故障的下一步完全不同,
+        # 所以状态里要能分开看。
+        "core_running": mesh_bootstrap._core_running(),
+    }
+
+
+@router.post("/api/mesh/reconnect")
+def mesh_reconnect() -> dict:
+    """手动重试建网 (设置页「重试」)。
+
+    同步执行: 失败时用户就在等结果, 且这是显式点击 —— 与启动/登录时的
+    fire-and-forget 不同, 这里要把原因直接还给调用方。
+
+    端点是 def 而非 async def: FastAPI 会把 def 端点丢进线程池, 25s 的 TUN
+    轮询不会卡住事件循环。
+    """
+    from app import mesh_bootstrap
+    from app.plugins.center.provider import center_token
+
+    token = center_token()
+    if not token:
+        return {"ok": False, "detail": "未登录，无法换取网段配置"}
+    result = mesh_bootstrap.ensure_mesh(token)
+    return {"ok": result.ok, "detail": result.detail}

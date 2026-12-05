@@ -108,6 +108,8 @@ export const QK = {
   dataStatus:           ['data-status'] as const,
   dataIntegrity:        ['data-integrity'] as const,
   signalHealth:         ['signal-health'] as const,
+  /** 网段 (EasyTier TUN) 接入状态 */
+  meshStatus:           ['mesh-status'] as const,
   /** 分钟数据缺口体检 (发现本地分区中不完整的 标的×交易日) */
   minuteGaps:           ['minute-gaps'] as const,
   pipelineJobs:         ['pipeline-jobs'] as const,

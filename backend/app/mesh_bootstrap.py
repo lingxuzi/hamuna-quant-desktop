@@ -10,15 +10,24 @@
 限制，不是实现偷懒。用户看到一次弹窗，之后每次启动都复用已通过的规则（Windows
 的计划任务 / macOS 的 launchd 项 / Linux 的 polkit 规则）。
 
-失败语义：任何一步失败都不抛异常到主流程，返回 (None, 原因)；调用方继续起
-后端，用户在设置页手动填中心地址即可 —— 不让组网把整个应用拖死。
+失败语义：任何一步失败都不抛异常到主流程，返回 MeshResult(ok=False, detail=原因)；
+调用方继续起后端，用户在设置页手动填中心地址即可 —— 不让组网把整个应用拖死。
+
+可诊断性：easytier-core 是提权后的独立进程，父进程拿不到它的 stderr。所以启动
+时做两件事：`--file-log-dir` 让它自己落日志，console 输出重定向到
+data/logs/easytier/console.log。失败时把日志尾部拼进 detail —— 否则「进程起来了
+但没连上」永远只剩一句「超时」，现场无从判断是 secret 错、peer 不通还是 TUN
+没建起来。console.log 是必需的：easytier 的文件日志异步刷盘，进程因建不出 TUN
+立刻退出时 easytier.log 是 0 字节，真正的原因只在 stdout。
 """
 from __future__ import annotations
 
 import logging
 import os
 import platform
+import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -31,14 +40,36 @@ logger = logging.getLogger(__name__)
 
 # 网段就绪判定：本机 TUN 上出现该前缀的地址。
 _MESH_PREFIX = "10.144."
-_MESH_READY_TIMEOUT_S = 25.0
+# 60s 而不是 25s: Windows 首次运行要先装 wintun 驱动再建适配器, 实测这一步
+# 在冷启动 + 杀软扫描下能吃掉二三十秒; UAC 授权框的等待时间也计入这里。
+# 超时不再等于失败 —— 提权进程还活着时它会继续启动, 状态端点会自动转成已接入。
+_MESH_READY_TIMEOUT_S = 60.0
 _MESH_POLL_INTERVAL_S = 0.5
+# easytier 自写日志的尾部最多带多少行到失败原因里 (够看出握手/TUN 哪步断的)
+_LOG_TAIL_LINES = 8
 
+# 最近一次建网结果, 供 /api/mesh/status 与设置页展示。
+# 进程级单例: 登录路径 (后台线程) 写, 状态端点读。
+_LAST: MeshResult | None = None
+_LAST_LOCK = threading.Lock()
 
 
 class MeshResult(NamedTuple):
     ok: bool
     detail: str
+
+
+def last_result() -> MeshResult | None:
+    """最近一次建网结果; 进程启动后从未尝试过则 None。"""
+    with _LAST_LOCK:
+        return _LAST
+
+
+def _set_last(result: MeshResult) -> MeshResult:
+    global _LAST
+    with _LAST_LOCK:
+        _LAST = result
+    return result
 
 
 def _bundle_root() -> Path:
@@ -58,8 +89,77 @@ def _core_binary() -> Path | None:
     return p if p.exists() else None
 
 
+def _log_dir() -> Path:
+    """easytier-core 自写日志目录 (data/logs/easytier/)。
+
+    easytier 要求目录已存在, 不会自己建。
+    """
+    from app.config import settings
+
+    d = settings.data_dir / "logs" / "easytier"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _console_log() -> Path:
+    """提权进程的 stdout/stderr 落点。
+
+    easytier 的文件日志是异步缓冲的: 进程因 TUN 建不起来立刻退出时, 它的
+    easytier.log 是 0 字节, 真正的原因 (「Operation not permitted」) 只出现在
+    stdout 上。所以 Windows 上额外把 console 输出重定向到这个文件。
+    """
+    return _log_dir() / "console.log"
+
+
+def _log_tail(limit: int = _LOG_TAIL_LINES) -> str:
+    """读 easytier 日志尾部, 失败原因里带上它。
+
+    优先 console.log (含启动即退出的致命错误), 它为空再退到 easytier 自写的
+    *.log。Windows 上那个文件名带 .exe 后缀 (easytier-core.exe.log), 平台间
+    不一致, 所以按目录取最新的。
+    """
+    for path in (_console_log(),):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        tail = [ln.strip() for ln in lines[-limit:] if ln.strip()]
+        if tail:
+            return " | ".join(tail)
+    try:
+        logs = sorted(_log_dir().glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if not logs:
+            return ""
+        lines = logs[0].read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    tail = [ln.strip() for ln in lines[-limit:] if ln.strip()]
+    return " | ".join(tail)
+
+
+def _tun_via_psutil() -> bool | None:
+    """psutil 探测; None = 不可用 (未安装/权限受限), 调用方退回系统命令。
+
+    Windows 上起 PowerShell 要 0.5-1s, 而建网轮询是 0.5s 一次 —— 走子进程会把
+    轮询变成串行的 1.5s/次, 25s 内只能探十几次。
+    """
+    try:
+        import psutil
+
+        for addrs in psutil.net_if_addrs().values():
+            for a in addrs:
+                if a.family == socket.AF_INET and (a.address or "").startswith(_MESH_PREFIX):
+                    return True
+        return False
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _tun_present() -> bool:
     """本机是否已有网段地址（TUN 已建且路由就绪）。"""
+    quick = _tun_via_psutil()
+    if quick is not None:
+        return quick
     try:
         if sys.platform == "win32":
             out = subprocess.run(
@@ -111,8 +211,18 @@ def _fetch_config(api_key: str) -> dict | None:
     }
 
 def _write_conf(cfg: dict) -> Path:
-    """把配置写成 easytier-core 的 toml（0600，含密钥）。"""
-    fd, path = tempfile.mkstemp(prefix="hquant-mesh-", suffix=".toml")
+    """把配置写成 easytier-core 的 toml（0600，含密钥）。
+
+    落在 data/ 而不是系统 Temp: easytier-core 是提权后的另一个安全上下文,
+    跨用户提权 (UAC 输入管理员凭据) 时用户 Temp 可能读不到; data/ 是应用
+    自己的目录, 两个上下文权限一致。
+    """
+    from app.config import settings
+
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+    fd, path = tempfile.mkstemp(
+        prefix=".hquant-mesh-", suffix=".toml", dir=settings.data_dir
+    )
     lines = [
         f'hostname = "{platform.node() or "hquant-client"}"',
         'instance_name = "hquant"',
@@ -145,39 +255,100 @@ def _write_conf(cfg: dict) -> Path:
     return Path(path)
 
 
-def _spawn_elevated(core: Path, conf: Path) -> bool:
-    """以提权方式启动 easytier-core（后台常驻）。返回是否成功发起。"""
+def _spawn_elevated(core: Path, conf: Path, log_dir: Path) -> bool:
+    """以提权方式启动 easytier-core（后台常驻）。返回是否成功发起。
+
+    两个日志参数都是必需的:
+      - --file-log-dir 让 easytier 自己落盘 (正常运行时能看到握手/TUN 全过程)
+      - console 输出重定向到 console.log, 因为 easytier 的文件日志是异步缓冲的:
+        进程因建不出 TUN 立刻退出时 easytier.log 是 0 字节, 真正的错误只在
+        stdout。两者缺一个, 现场就只剩一句「超时」。
+    """
+    console_log = _console_log()
+    # easytier 的 ET_ 环境变量等价于同名命令行参数。用环境变量而不是命令行
+    # 传路径: Windows 上 Start-Process 的 ArgumentList 按空格拼串, 含空格的
+    # 安装路径 (C:\Program Files\...) 会被拆成多个参数; 环境变量没有这个问题。
+    # warn 级足够: 启动即退的致命错误都是 ERROR, info 级会把上千行握手日志
+    # 塞进重定向文件, 拼进失败原因时反而把关键那行挤掉。
+    et_env = {
+        "ET_CONFIG_FILE": str(conf),
+        "ET_FILE_LOG_DIR": str(log_dir),
+        "ET_CONSOLE_LOG_LEVEL": "warn",
+    }
+
     if sys.platform == "win32":
         # Start-Process -Verb RunAs 触发 UAC。窗口隐藏，进程独立于桌面应用。
+        #
+        # 为什么绕一层 .cmd: -Verb 走 UseShellExecute 参数集, 不能同时用
+        # RedirectStandardOutput (那是 Default 参数集); 而 -WindowStyle Hidden
+        # 在 UseShellExecute 下对 cmd 子进程的继承也不可靠。写个 .cmd 由它做
+        # 重定向, 是唯一同时满足「提权 + 隐藏 + 拿到 stdout」的写法。
+        # UAC 提权保留调用方的环境变量 (同一用户), 故 ET_* 会传下去。
+        script = log_dir / "run.cmd"
+        script.write_text(
+            "@echo off\r\n"
+            f'"{core}" > "{console_log}" 2>&1\r\n',
+            encoding="utf-8",
+        )
         ps = (
-            f"Start-Process -FilePath '{core}' -ArgumentList '-c','{conf}' "
-            f"-Verb RunAs -WindowStyle Hidden"
+            f'Start-Process -FilePath "{script}" '
+            f'-Verb RunAs -WindowStyle Hidden'
         )
         r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                           capture_output=True, text=True, timeout=60)
+                           capture_output=True, text=True, timeout=60,
+                           env={**os.environ, **et_env})
+        if r.returncode != 0:
+            logger.warning("easytier 提权启动失败: %s", (r.stderr or r.stdout or "").strip()[:500])
         return r.returncode == 0
+
+    # macOS 的 do shell script 与 Linux 的 pkexec 都会丢环境变量, 显式带上。
+    env_prefix = " ".join(f"{k}={shlex.quote(v)}" for k, v in et_env.items())
+    redirect = f"> {shlex.quote(str(console_log))} 2>&1"
     if sys.platform == "darwin":
         # osascript 管理员授权，后台不占终端。nohup 防 shell 退出时把子进程带走。
-        script = (f'do shell script "nohup {core} -c {conf} > /dev/null 2>&1 &" '
-                  f'with administrator privileges')
+        script = (f'do shell script "nohup env {env_prefix} {shlex.quote(str(core))} '
+                  f'{redirect} &" with administrator privileges')
         r = subprocess.run(["osascript", "-e", script],
                            capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            logger.warning("easytier 提权启动失败: %s", (r.stderr or r.stdout or "").strip()[:500])
         return r.returncode == 0
     # Linux: 优先 pkexec（图形授权框），否则 sudo -n（已配免密时可用）。
     # 必须 setsid + 后台: easytier-core 无 daemon 参数, 前台跑会一直阻塞调用方
     # 且随父进程退出被回收。setsid 脱离会话后与桌面应用生命周期解耦。
-    cmd = f"setsid {core} -c {conf} >/dev/null 2>&1 < /dev/null &"
+    cmd = f"setsid env {env_prefix} {shlex.quote(str(core))} {redirect} < /dev/null &"
     if shutil.which("pkexec"):
         r = subprocess.run(["pkexec", "/bin/sh", "-c", cmd],
                            capture_output=True, text=True, timeout=120)
-        return r.returncode == 0
-    r = subprocess.run(["sudo", "-n", "/bin/sh", "-c", cmd],
-                       capture_output=True, text=True, timeout=30)
+    else:
+        r = subprocess.run(["sudo", "-n", "/bin/sh", "-c", cmd],
+                           capture_output=True, text=True, timeout=30)
+    if r.returncode != 0:
+        logger.warning("easytier 提权启动失败: %s", (r.stderr or r.stdout or "").strip()[:500])
     return r.returncode == 0
 
 
+def _core_running() -> bool:
+    """本机是否已有 easytier-core 在跑。
+
+    提权进程和我们没有父子关系, 只能按进程名找。重试接入时必须先看这个:
+    第一次的进程还活着 (可能正慢慢装 wintun 驱动), 再 spawn 一个会抢同一个
+    dev_name, 两个都建不出 TUN。
+    """
+    try:
+        import psutil
+
+        for p in psutil.process_iter(["name"]):
+            name = (p.info.get("name") or "").lower()
+            if name in ("easytier-core", "easytier-core.exe"):
+                return True
+    except Exception:  # noqa: BLE001
+        return False
+    return False
+
+
 def _join_mesh(api_key: str, cfg: dict | None = None) -> MeshResult:
-    """实际建立网段连接。调用方负责去重，本函数可并发安全但会重复起进程。
+    """实际建立网段连接。调用方负责去重 (见 ensure_mesh 的 _JOIN_LOCK)。
 
     cfg 由调用方从登录响应直接传入时省一次 tracker 往返; 缺省则凭 key 现取。
     """
@@ -190,20 +361,42 @@ def _join_mesh(api_key: str, cfg: dict | None = None) -> MeshResult:
     if cfg is None:
         return MeshResult(False, "无法获取网段配置（检查网络或登录状态）")
 
+    # 已有进程在跑就别再起一个: 重试时第一个进程往往还活着 (Windows 首次
+    # 建 TUN 要装驱动, 几十秒), 两个进程抢同一个 dev_name 会互相踩死。
+    if _core_running():
+        return _wait_for_tun(cfg, spawned=False)
+
     conf_path = _write_conf(cfg)
     try:
-        if not _spawn_elevated(core, conf_path):
+        log_dir = _log_dir()
+        if not _spawn_elevated(core, conf_path, log_dir):
             return MeshResult(False, "用户取消了授权，或系统拒绝提权启动")
-        deadline = time.monotonic() + _MESH_READY_TIMEOUT_S
-        while time.monotonic() < deadline:
-            if _tun_present():
-                logger.info("网段就绪: %s", cfg["ipv4"])
-                return MeshResult(True, f"已接入 {cfg['ipv4']}")
-            time.sleep(_MESH_POLL_INTERVAL_S)
-        return MeshResult(False, "网段连接超时（25s 内未获得地址）")
+        return _wait_for_tun(cfg, spawned=True)
     finally:
         # 配置只在启动时用一次；进程已把内容读进内存，删掉不留密钥残片。
+        # 必须等轮询结束再删: Start-Process 是异步的, 提权进程可能在轮询
+        # 开始后才真正读文件 —— 提前删会让它拿着空配置起不来。
         conf_path.unlink(missing_ok=True)
+
+
+def _wait_for_tun(cfg: dict, *, spawned: bool) -> MeshResult:
+    """等 TUN 上出现网段地址。超时不等于失败 —— 进程还活着就继续连。"""
+    deadline = time.monotonic() + _MESH_READY_TIMEOUT_S
+    while time.monotonic() < deadline:
+        if _tun_present():
+            logger.info("网段就绪: %s", cfg["ipv4"])
+            return MeshResult(True, f"已接入 {cfg['ipv4']}")
+        time.sleep(_MESH_POLL_INTERVAL_S)
+
+    tail = _log_tail()
+    if not spawned:
+        detail = "easytier 已在运行，但网段地址仍未出现"
+    else:
+        detail = f"网段连接超时（{int(_MESH_READY_TIMEOUT_S)}s 内未获得地址）"
+    if tail:
+        detail += f" — easytier: {tail}"
+    logger.warning("网段未就绪, easytier 日志尾部: %s", tail or "(无日志)")
+    return MeshResult(False, detail)
 
 
 # 同一时刻只允许一个建网流程：启动时一次 + 首次登录成功后一次，两者可能撞车。
@@ -214,21 +407,28 @@ _JOIN_LOCK = threading.Lock()
 def ensure_mesh(api_key: str, cfg: dict | None = None) -> MeshResult:
     """确保本机在网段里。已就绪直接返回；否则换配置 → 提权起进程 → 等 IP。"""
     if _tun_present():
-        return MeshResult(True, "已在网段内")
+        return _set_last(MeshResult(True, "已在网段内"))
     if not api_key:
-        return MeshResult(False, "未登录，无法换取网段配置")
+        return _set_last(MeshResult(False, "未登录，无法换取网段配置"))
     with _JOIN_LOCK:
         # 等锁期间另一个流程可能已经建好网。
         if _tun_present():
-            return MeshResult(True, "已在网段内")
-        return _join_mesh(api_key, cfg)
+            return _set_last(MeshResult(True, "已在网段内"))
+        return _set_last(_join_mesh(api_key, cfg))
 
 
 def ensure_mesh_async(api_key: str, cfg: dict | None = None) -> None:
     """后台建网，不阻塞调用方（登录响应不能等 25s 的 TUN 轮询）。"""
 
     def _run() -> None:
-        result = ensure_mesh(api_key, cfg)
+        try:
+            result = ensure_mesh(api_key, cfg)
+        except Exception:
+            # 线程内未捕获异常不会冒到任何调用方 —— 桌面版 console=False,
+            # 连 traceback 都看不到。必须自己落盘并记进状态。
+            logger.exception("网段建网线程异常")
+            _set_last(MeshResult(False, "建网线程异常，详见 data/logs/desktop.log"))
+            return
         if not result.ok:
             logger.warning("网段未接入: %s", result.detail)
 

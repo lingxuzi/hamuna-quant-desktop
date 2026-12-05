@@ -3006,6 +3006,24 @@ export interface LabReport {
 export const api = {
   health: () => request<{ status: string; version: string; mode: string }>('/health'),
 
+  /** 网段接入状态。connected 是实时探测, detail 是最近一次建网的失败原因。 */
+  meshStatus: () =>
+    request<{
+      connected: boolean
+      ok: boolean | null
+      detail: string
+      core_present: boolean
+      core_running: boolean
+    }>('/api/mesh/status'),
+  /** 重新申请配置并请求一次系统授权建网 (用户点「重试」)。 */
+  meshReconnect: () =>
+    // 最长 60s 的 TUN 轮询, 远超默认 30s 请求超时 —— 超时会让用户看到
+    // 「请求超时」而不是真实的失败原因, 所以这里显式放宽。
+    request<{ ok: boolean; detail: string }>('/api/mesh/reconnect', {
+      method: 'POST',
+      timeoutMs: 90_000,
+    }),
+
   // ===== Auth (访问认证) =====
   // mode: 'center' = 账号由 team 数据中心管理; 'local' = 本地密码
   authStatus: () =>
