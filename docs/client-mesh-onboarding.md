@@ -96,6 +96,7 @@
 1. `POST /v1/account/register`（或 `login`）→ 返回 `api_key` + 完整入网配置
    （`network_name` / `network_secret` / `peers` / `ipv4` / `mtu`）；
 2. `api_key` 落 `secrets.json` 的 `center_api_key`（唯一凭证：数据面 + 心跳 + 候选）；
+   该字段落盘加密（AES-256-GCM，主密钥在 `data/user_data/.secret.key`），不备份出去就不会丢；
 3. 直接用响应里的配置建 TUN，不再额外打一次 tracker。
 
 登录/注册全程不碰中心 —— 中心在家宽后面、公网不可达，登录阶段本来也用不到它。

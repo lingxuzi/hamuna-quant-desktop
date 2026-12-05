@@ -65,7 +65,9 @@ key_manage_label: "获取 Key / 查看用量"    # (可选)缺省为「管理 Ke
 1. entry 模块需提供模块级 `probe_api_key(key) -> (ok, reason)`,
    后端用候选 Key 实探一次, **无效不落盘**
 2. 有效则写入 `data/user_data/secrets.json` 的 `{name}_api_key` 字段
-   (0600 权限, 优先级高于 `.env` / 环境变量)
+   (文件 0600 权限, 优先级高于 `.env` / 环境变量)。
+   密钥字段落盘前用 AES-256-GCM 加密 (主密钥在 `data/user_data/.secret.key`),
+   插件读到的仍是明文 —— 见 `app/services/secret_box.py`
 3. 保存后自动重载数据源注册表, 插件即刻变为可切换
 4. 插件取 Key 用 `secrets_store.get_env_backed_secret("{name}_api_key", api_key_env)`,
    保证 secrets.json 与 .env 两条配置路径一致
