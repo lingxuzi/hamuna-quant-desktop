@@ -19,6 +19,8 @@
     --accent-bg: #0c2138;
   }
   * { box-sizing: border-box; }
+  /* hidden 属性会被 .login-wrap 的 display:flex 盖掉, 必须显式压回去 */
+  [hidden] { display: none !important; }
   body {
     margin: 0;
     background: var(--bg);
@@ -56,6 +58,23 @@
   .btn.revoke { color: var(--dim); }
   .btn.revoke:hover, .btn.revoke:focus-visible { color: var(--bad); border-color: var(--bad); }
   .btn:disabled { opacity: .45; cursor: default; }
+  .btn.pri { background: var(--accent); border-color: var(--accent); color: #06121f; font-weight: 600; }
+
+  /* 登录层: 无导航、无说明, 只留标题 + 密码 + 进入 */
+  .login-wrap {
+    min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+  }
+  .login-card {
+    width: 100%; max-width: 320px; display: flex; flex-direction: column; gap: 12px;
+    padding: 28px 24px; background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+  }
+  .login-card h1 { font-size: 16px; margin: 0 0 4px; }
+  .login-card input {
+    height: 34px; padding: 0 12px; border-radius: 6px; outline: none;
+    border: 1px solid var(--line); background: var(--bg); color: var(--text); font-size: 13px;
+  }
+  .login-card input:focus { border-color: var(--accent); }
+  .login-card .btn { height: 34px; }
 
   .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
   input[type=search] {
@@ -135,7 +154,16 @@
 </style>
 </head>
 <body>
-<div class="wrap">
+<div id="login" class="login-wrap" hidden>
+  <form class="login-card" id="loginForm">
+    <h1>节点监控台</h1>
+    <input type="password" id="loginPwd" placeholder="密码" autocomplete="current-password" required>
+    <button class="btn pri" type="submit" id="loginBtn">进入</button>
+    <p class="err" id="loginErr" hidden></p>
+  </form>
+</div>
+
+<div class="wrap" id="main" hidden>
   <header>
     <h1>节点监控台</h1>
     <div class="pills">
@@ -195,6 +223,23 @@
       <div class="err" id="usersErr" hidden></div>
     </div>
   </section>
+
+  <section>
+    <h2>默认 AI 端点</h2>
+    <div class="panel" style="padding:0">
+      <form id="llmForm" style="display:flex;flex-wrap:wrap;gap:10px;padding:14px 16px">
+        <input type="text" id="llmBase" placeholder="https://llm.example.com/v1"
+               style="flex:2 1 260px;min-width:0;height:32px;padding:0 12px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--text);font-size:13px;outline:none">
+        <input type="text" id="llmModel" placeholder="模型名，如 openai/gpt-6-astra-saver"
+               style="flex:1 1 180px;min-width:0;height:32px;padding:0 12px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--text);font-size:13px;outline:none">
+        <input type="password" id="llmKey" placeholder="API Key（留空则不启用）" autocomplete="new-password"
+               style="flex:1 1 220px;min-width:0;height:32px;padding:0 12px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--text);font-size:13px;outline:none">
+        <button class="btn pri" type="submit" id="llmSave">保存</button>
+        <button class="btn" type="button" id="llmClear">清除</button>
+      </form>
+      <p class="err" id="llmErr" hidden style="padding:0 16px 12px"></p>
+    </div>
+  </section>
 </div>
 <div class="toast" id="toast"></div>
 
@@ -212,12 +257,56 @@ function toast(msg, bad) {
   t._h = setTimeout(() => { t.className = "toast"; }, 2600);
 }
 
+let needLogin = false;
+
 async function api(path, opts) {
   const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts));
-  if (r.status === 401) { location.href = "/console"; throw new Error("未授权"); }
   const body = await r.json().catch(() => ({}));
+  // 401 分两种: 登录接口自己报「密码错误」, 其余是会话失效需重新登录。
+  if (r.status === 401 && path !== "/console/login") {
+    needLogin = true;
+    throw new Error("未授权");
+  }
   if (!r.ok) throw new Error(body.error || ("HTTP " + r.status));
   return body;
+}
+
+function showLogin() {
+  clearInterval(timer); timer = null;
+  $("main").hidden = true;
+  $("login").hidden = false;
+  $("loginPwd").focus();
+}
+
+function showMain(fetchNow = true) {
+  $("login").hidden = true;
+  $("main").hidden = false;
+  clearInterval(timer);
+  if (fetchNow) refresh();
+  // 只在进入主界面时回填一次: 10s 轮询里回填会覆盖正在输入的内容。
+  loadLLM();
+  timer = setInterval(refresh, 10000);
+}
+
+async function login(ev) {
+  ev.preventDefault();
+  const btn = $("loginBtn");
+  btn.disabled = true;
+  $("loginErr").hidden = true;
+  try {
+    await api("/console/login", {
+      method: "POST",
+      body: JSON.stringify({ password: $("loginPwd").value }),
+    });
+    $("loginPwd").value = "";
+    showMain();
+  } catch (e) {
+    needLogin = false;
+    $("loginErr").hidden = false;
+    $("loginErr").textContent = e.message;
+  } finally {
+    btn.disabled = false;
+  }
 }
 
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({
@@ -326,8 +415,67 @@ async function loadUsers() {
   }
 }
 
+async function loadLLM() {
+  try {
+    const d = await api("/console/llm");
+    $("llmBase").value = d.ai_base_url || "";
+    $("llmModel").value = d.ai_model || "";
+    // 只回填脱敏值: 后端收到一模一样的占位会保留原密钥, 不会把它抹掉。
+    $("llmKey").value = d.ai_api_key || "";
+    $("llmKey").placeholder = d.key_set ? "已设置，留空或回传占位则保持不变" : "API Key（留空则不启用）";
+    $("llmErr").hidden = true;
+  } catch (e) {
+    $("llmErr").hidden = false;
+    $("llmErr").textContent = "默认端点加载失败：" + e.message;
+  }
+}
+
+async function saveLLM(ev) {
+  ev.preventDefault();
+  const btn = $("llmSave");
+  btn.disabled = true;
+  try {
+    await api("/console/llm", {
+      method: "POST",
+      body: JSON.stringify({
+        ai_base_url: $("llmBase").value.trim(),
+        ai_model: $("llmModel").value.trim(),
+        ai_api_key: $("llmKey").value.trim(),
+      }),
+    });
+    toast("默认 AI 端点已保存");
+    $("llmErr").hidden = true;
+    await loadLLM();
+  } catch (e) {
+    $("llmErr").hidden = false;
+    $("llmErr").textContent = e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+async function clearLLM() {
+  if (!confirm("清除默认 AI 端点？已下发的客户端不会自动回退。")) return;
+  try {
+    await api("/console/llm", { method: "POST", body: JSON.stringify({ clear: true }) });
+    toast("默认 AI 端点已清除");
+    await loadLLM();
+  } catch (e) {
+    $("llmErr").hidden = false;
+    $("llmErr").textContent = e.message;
+  }
+}
+
+$("llmForm").onsubmit = saveLLM;
+$("llmClear").onclick = clearLLM;
+
 async function refresh() {
+  needLogin = false;
   await Promise.all([loadNodes(), loadUsers()]);
+  // loadNodes/loadUsers 把错误吞进各自的行内提示; 401 由 api() 标记,
+  // 这里统一回到密码框, 否则用户会停在「加载失败」的假界面。
+  if (needLogin) showLogin();
+  return needLogin;
 }
 
 $("q").oninput = renderNodes;
@@ -353,9 +501,13 @@ $("usersBody").onclick = async ev => {
   }
 };
 
-refresh();
-timer = setInterval(refresh, 10000);
+$("loginForm").onsubmit = login;
+
+// 先探一次数据接口: 带有效 Cookie 直接进主界面, 否则 refresh 内部已切到密码框。
+// loadNodes/loadUsers 自己吞错误, refresh 不会 reject, 只能靠返回值 (needLogin) 判断。
+refresh().then(needAuth => { if (!needAuth) showMain(false); });
 document.addEventListener("visibilitychange", () => {
+  if ($("main").hidden) return;
   if (document.hidden) { clearInterval(timer); timer = null; }
   else if (!timer) { refresh(); timer = setInterval(refresh, 10000); }
 });

@@ -57,9 +57,8 @@ func clientIP(r *http.Request) string {
 }
 
 type authIn struct {
-	Username   string `json:"username"`
-	Password   string `json:"password"`
-	InviteCode string `json:"invite_code"`
+	Username string `json:"username"`
+	Password string `json:"password"`
 }
 
 // meshOut 是登录/注册响应里的入网参数, 字段名与客户端解析一一对应。
@@ -178,14 +177,11 @@ func (s *server) register(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
 		return
 	}
-	acct, err := s.accts.Register(in.Username, in.Password, in.InviteCode)
+	acct, err := s.accts.Register(in.Username, in.Password)
 	if err != nil {
 		code := http.StatusBadRequest
-		switch {
-		case errors.Is(err, errExists):
+		if errors.Is(err, errExists) {
 			code = http.StatusConflict
-		case errors.Is(err, errInviteCode):
-			code = http.StatusForbidden
 		}
 		writeJSON(w, code, map[string]string{"error": err.Error()})
 		return

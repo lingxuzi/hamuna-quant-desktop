@@ -9,7 +9,7 @@
 // 一致 (那里也是明文存数据源 Key)。
 //
 // 语义 (与产品约定一致):
-//   - 注册开放 (可选用邀请码收紧, 见 Store.InviteCode);
+//   - 注册开放;
 //   - API Key 永久有效, 只有管理员吊销才失效 —— 凌晨的无人值守同步不该因为
 //     凭证过期静默失败;
 //   - 吊销后该账号所有旧 Key 立即失效, 客户端下一次拉取会收到 401。
@@ -17,7 +17,6 @@ package account
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -51,7 +50,6 @@ var (
 	ErrExists      = errors.New("账号已存在")
 	ErrNoAccount   = errors.New("账号或密码错误")
 	ErrRevoked     = errors.New("账号已被吊销, 请联系管理员")
-	ErrInviteCode  = errors.New("邀请码无效")
 )
 
 // Account 是一个账号。APIKey 明文存储, 见包注释。
@@ -68,8 +66,6 @@ type Account struct {
 // Store 是账号存储。读路径 (VerifyKey) 走 RWMutex 读锁, 每请求一次。
 type Store struct {
 	path string
-	// InviteCode 非空时注册必须带上该码; 空 = 开放注册。
-	InviteCode string
 
 	mu     sync.RWMutex
 	byName map[string]*Account
@@ -120,12 +116,7 @@ func (s *Store) Len() int {
 
 // Register 创建账号并返回其 API Key。返回副本 —— 调用方拿到后不代表库里那份，
 // 否则与 Revoke 的写锁相撞成 data race。
-func (s *Store) Register(username, password, inviteCode string) (Account, error) {
-	if s.InviteCode != "" && subtle.ConstantTimeCompare(
-		[]byte(inviteCode), []byte(s.InviteCode),
-	) != 1 {
-		return Account{}, ErrInviteCode
-	}
+func (s *Store) Register(username, password string) (Account, error) {
 	if !nameRE.MatchString(username) {
 		return Account{}, ErrBadUsername
 	}

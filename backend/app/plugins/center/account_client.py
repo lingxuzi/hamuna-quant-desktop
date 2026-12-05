@@ -191,7 +191,5 @@ def login(username: str, password: str) -> CenterAccount:
     return _call("/v1/account/login", {"username": username, "password": password})
 
 
-def register(username: str, password: str, invite_code: str = "") -> CenterAccount:
-    return _call("/v1/account/register", {
-        "username": username, "password": password, "invite_code": invite_code or "",
-    })
+def register(username: str, password: str) -> CenterAccount:
+    return _call("/v1/account/register", {"username": username, "password": password})

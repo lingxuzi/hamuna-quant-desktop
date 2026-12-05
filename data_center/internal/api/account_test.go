@@ -44,7 +44,7 @@ func postJSON(t *testing.T, h http.Handler, path string, body any, bearer string
 func TestMirrorKeyFetchesDataPlane(t *testing.T) {
 	s, st := newAccountServer(t, "root-token")
 	h := s.Handler()
-	acct, err := st.Register("alice", "secret123", "")
+	acct, err := st.Register("alice", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +69,7 @@ func TestMirrorKeyFetchesDataPlane(t *testing.T) {
 func TestRevokeViaAdminBlocksKey(t *testing.T) {
 	s, st := newAccountServer(t, "root-token")
 	h := s.Handler()
-	acct, _ := st.Register("dora", "secret123", "")
+	acct, _ := st.Register("dora", "secret123")
 
 	w := postJSON(t, h, "/v1/admin/accounts/dora/revoke", nil, "root-token")
 	if w.Code != http.StatusOK {
@@ -92,7 +92,7 @@ func TestRevokeViaAdminBlocksKey(t *testing.T) {
 
 func TestConsolePageAndSummary(t *testing.T) {
 	s, st := newAccountServer(t, "root-token")
-	if _, err := st.Register("erin", "secret123", ""); err != nil {
+	if _, err := st.Register("erin", "secret123"); err != nil {
 		t.Fatal(err)
 	}
 	h := s.Handler()
@@ -155,7 +155,7 @@ func TestConsolePageAndSummary(t *testing.T) {
 
 func TestClientStatsNotPlaintext(t *testing.T) {
 	s, st := newAccountServer(t, "root-token")
-	acct, _ := st.Register("fay", "secret123", "")
+	acct, _ := st.Register("fay", "secret123")
 	h := s.Handler()
 
 	req := httptest.NewRequest("GET", "/v1/partitions?dataset=daily", nil)

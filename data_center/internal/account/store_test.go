@@ -20,7 +20,7 @@ func openTemp(t *testing.T) (*Store, string) {
 func TestRegisterLoginVerify(t *testing.T) {
 	s, _ := openTemp(t)
 
-	a, err := s.Register("alice", "secret123", "")
+	a, err := s.Register("alice", "secret123")
 	if err != nil {
 		t.Fatalf("Register: %v", err)
 	}
@@ -47,39 +47,25 @@ func TestRegisterLoginVerify(t *testing.T) {
 
 func TestRegisterRejectsDuplicateAndBadInput(t *testing.T) {
 	s, _ := openTemp(t)
-	if _, err := s.Register("bob", "secret123", ""); err != nil {
+	if _, err := s.Register("bob", "secret123"); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
-	if _, err := s.Register("bob", "other1234", ""); err != ErrExists {
+	if _, err := s.Register("bob", "other1234"); err != ErrExists {
 		t.Fatalf("重复注册应 ErrExists, got %v", err)
 	}
 	for _, u := range []string{"ab", "has space", "../evil", ""} {
-		if _, err := s.Register(u, "secret123", ""); err != ErrBadUsername {
+		if _, err := s.Register(u, "secret123"); err != ErrBadUsername {
 			t.Fatalf("用户名 %q 应 ErrBadUsername, got %v", u, err)
 		}
 	}
-	if _, err := s.Register("carol", "12345", ""); err != ErrBadPassword {
+	if _, err := s.Register("carol", "12345"); err != ErrBadPassword {
 		t.Fatalf("短密码应 ErrBadPassword, got %v", err)
-	}
-}
-
-func TestInviteCodeRequired(t *testing.T) {
-	s, _ := openTemp(t)
-	s.InviteCode = "topsecret"
-	if _, err := s.Register("dave", "secret123", ""); err != ErrInviteCode {
-		t.Fatalf("无邀请码应 ErrInviteCode, got %v", err)
-	}
-	if _, err := s.Register("dave", "secret123", "wrong"); err != ErrInviteCode {
-		t.Fatalf("错邀请码应 ErrInviteCode, got %v", err)
-	}
-	if _, err := s.Register("dave", "secret123", "topsecret"); err != nil {
-		t.Fatalf("正确邀请码应通过: %v", err)
 	}
 }
 
 func TestLoginWrongPasswordAndUnknownUser(t *testing.T) {
 	s, _ := openTemp(t)
-	if _, err := s.Register("erin", "secret123", ""); err != nil {
+	if _, err := s.Register("erin", "secret123"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Login("erin", "nope"); err != ErrNoAccount {
@@ -92,7 +78,7 @@ func TestLoginWrongPasswordAndUnknownUser(t *testing.T) {
 
 func TestRevokeInvalidatesKeyAndLogin(t *testing.T) {
 	s, _ := openTemp(t)
-	a, err := s.Register("frank", "secret123", "")
+	a, err := s.Register("frank", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +102,7 @@ func TestRevokeInvalidatesKeyAndLogin(t *testing.T) {
 
 func TestDeleteRemovesKey(t *testing.T) {
 	s, _ := openTemp(t)
-	a, err := s.Register("gina", "secret123", "")
+	a, err := s.Register("gina", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -137,7 +123,7 @@ func TestDeleteRemovesKey(t *testing.T) {
 // 返回值必须是副本: 调用方改它不能影响库内那份。
 func TestReturnedAccountIsCopy(t *testing.T) {
 	s, _ := openTemp(t)
-	a, err := s.Register("hank", "secret123", "")
+	a, err := s.Register("hank", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,7 +142,7 @@ func TestReturnedAccountIsCopy(t *testing.T) {
 
 func TestListMasksKeyAndHidesHash(t *testing.T) {
 	s, _ := openTemp(t)
-	a, _ := s.Register("ivy", "secret123", "")
+	a, _ := s.Register("ivy", "secret123")
 	items := s.List()
 	if len(items) != 1 {
 		t.Fatalf("List len = %d", len(items))
@@ -176,7 +162,7 @@ func TestListMasksKeyAndHidesHash(t *testing.T) {
 // 落盘用 0600; 重启后账号仍在 (含 key 与吊销状态)。
 func TestPersistRoundTripAndMode(t *testing.T) {
 	s, path := openTemp(t)
-	a, _ := s.Register("jack", "secret123", "")
+	a, _ := s.Register("jack", "secret123")
 	if err := s.Revoke("jack", true); err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +205,7 @@ func TestOpenMissingFileIsEmptyAndDoesNotWrite(t *testing.T) {
 // 并发读写: Login/VerifyKey/List 与 Revoke 并行, race detector 下不应报警。
 func TestConcurrentReadWriteNoRace(t *testing.T) {
 	s, _ := openTemp(t)
-	a, err := s.Register("kate", "secret123", "")
+	a, err := s.Register("kate", "secret123")
 	if err != nil {
 		t.Fatal(err)
 	}

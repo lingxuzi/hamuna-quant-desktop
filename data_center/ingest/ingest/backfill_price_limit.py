@@ -20,8 +20,10 @@
 
 运行 (服务器上 detached, 别放在调度里 —— 会和常驻任务抢 eltdx 通道)::
 
-    nohup python -m ingest.backfill_price_limit --data-dir /data \\
-        > /data/.backfill_price_limit.log 2>&1 &
+    nohup python -m ingest.backfill_price_limit --data-dir /data >/dev/null 2>&1 &
+
+日志由脚本自己写 ``<data-dir>/.backfill_price_limit.log`` (1MB 轮转, 只留 .1),
+不要用 ``>`` 重定向 —— 那样没人轮转, 一跑七八小时能攒出几百 MB。
 
 已落盘的日子默认跳过, 可中断续跑。
 """
@@ -32,6 +34,7 @@ import argparse
 import logging
 import sys
 from datetime import date, timedelta
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import polars as pl
@@ -117,6 +120,14 @@ def main(argv: list[str] | None = None) -> int:
         )
         print(f"待回填约 {todo} 个工作日 ({a.start} ~ {end})")
         return 0
+
+    # detached 跑七八小时, 终端输出全丢; 日志落盘由脚本自己管, 1MB 轮转留一份。
+    _fh = RotatingFileHandler(
+        a.data_dir / ".backfill_price_limit.log",
+        maxBytes=1024 * 1024, backupCount=1, encoding="utf-8", errors="replace",
+    )
+    _fh.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logging.getLogger().addHandler(_fh)
 
     client = ElTdxClient()
     try:

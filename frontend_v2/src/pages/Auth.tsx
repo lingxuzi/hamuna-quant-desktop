@@ -37,7 +37,6 @@ export function Auth() {
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
-  const [inviteCode, setInviteCode] = useState('')
   const [showPwd, setShowPwd] = useState(false)
   const [localError, setLocalError] = useState('')
   // center 模式的面板: login | register
@@ -58,7 +57,7 @@ export function Auth() {
 
   const submitMut = useMutation({
     mutationFn: async () => {
-      if (isRegister) return api.authRegister(username, password, inviteCode)
+      if (isRegister) return api.authRegister(username, password)
       if (isCenter) return api.authLogin(password, username)
       if (isSetup) return api.authSetup(password)
       return api.authLogin(password)
@@ -191,21 +190,6 @@ export function Auth() {
                   onChange={e => setConfirmPassword(e.target.value)}
                   placeholder="再次输入密码"
                   autoComplete="new-password"
-                />
-              </>
-            )}
-
-            {isRegister && (
-              <>
-                <label htmlFor="inv" className="mt-4">邀请码 (可选)</label>
-                <input
-                  id="inv"
-                  className="ctl ctl-md ctl-input w-full"
-                  type="text"
-                  value={inviteCode}
-                  onChange={e => setInviteCode(e.target.value)}
-                  placeholder="团队邀请码, 无则留空"
-                  autoComplete="off"
                 />
               </>
             )}

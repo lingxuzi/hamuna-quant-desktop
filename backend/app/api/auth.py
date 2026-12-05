@@ -128,7 +128,6 @@ class LoginIn(BaseModel):
 class RegisterIn(BaseModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=6, max_length=128)
-    invite_code: str = Field(default="", max_length=128)
 
 
 class ChangePasswordIn(BaseModel):
@@ -226,7 +225,7 @@ def register(req: RegisterIn, request: Request, response: Response) -> dict:
     """注册中心账号 (仅 center 模式)。
 
     客户端是用户装在本机的桌面应用, 来源天然是回环地址, 不做公网门禁;
-    滥用风险由中心侧限流/邀请码兜底。注册成功即登录: 下发 API Key → 落盘 → 建会话。
+    滥用风险由 tracker 侧限流兜底。注册成功即登录: 下发 API Key → 落盘 → 建会话。
     """
     if auth.mode() != "center":
         raise HTTPException(status_code=410, detail="当前为本地密码模式, 不支持注册")
@@ -235,7 +234,7 @@ def register(req: RegisterIn, request: Request, response: Response) -> dict:
     _check_login_rate_limit(ip)
 
     try:
-        acct = account_client.register(req.username, req.password, req.invite_code)
+        acct = account_client.register(req.username, req.password)
     except CenterAuthError as e:
         status = _CENTER_ERR_STATUS.get(e.kind, 502)
         raise HTTPException(status_code=status, detail=e.message) from e

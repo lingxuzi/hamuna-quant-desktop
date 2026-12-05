@@ -22,8 +22,13 @@ func newTestServer(token string) (*server, *time.Time) {
 	if err != nil {
 		panic(err)
 	}
+	llm, err := openLLMStore("") // 内存态
+	if err != nil {
+		panic(err)
+	}
 	return &server{
-		reg: reg, token: token, accts: accts, allowReg: true,
+		reg: reg, token: token, accts: accts, llm: llm, allowReg: true,
+		consolePass: token, consoleLimit: newRateLimiter(time.Minute, 100),
 		loginLimit: newRateLimiter(time.Minute, 100),
 		regLimit:   newRateLimiter(time.Minute, 100),
 	}, &now
@@ -355,7 +360,7 @@ func TestMeshConfigByAPIKey(t *testing.T) {
 	s, _ := newTestServer("ops")
 	s.meshSecret = "s3cret"
 	s.meshPeers = []string{"tcp://1.2.3.4:12010"}
-	acct, _ := s.accts.Register("alice", "secret123", "")
+	acct, _ := s.accts.Register("alice", "secret123")
 	get := func(bearer string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("GET", "/v1/mesh/config", nil)
 		if bearer != "" {
@@ -446,48 +451,40 @@ func TestOfflineTombstoneCapped(t *testing.T) {
 	}
 }
 
-func TestConsoleRequiresOpsToken(t *testing.T) {
+func consoleLoginReq(body map[string]any) *http.Request {
+	b, _ := json.Marshal(body)
+	return httptest.NewRequest("POST", "/console/login", bytes.NewReader(b))
+}
+
+func TestConsolePasswordLogin(t *testing.T) {
 	s, _ := newTestServer("")
-	// token 为空 → 监控台不可用
+	// 未配密码 → 监控台不可用
 	r := httptest.NewRequest("GET", "/console", nil)
 	w := httptest.NewRecorder()
 	s.consolePage(w, r)
 	if w.Code != http.StatusServiceUnavailable {
-		t.Fatalf("未配令牌应 503, 实际 %d", w.Code)
+		t.Fatalf("未配密码应 503, 实际 %d", w.Code)
 	}
 
-	s2, _ := newTestServer("sekret")
+	s2, _ := newTestServer("hmcz1234")
+
+	// 密码错 → 401, 不种 Cookie
 	w = httptest.NewRecorder()
-	s2.consolePage(w, httptest.NewRequest("GET", "/console", nil))
+	s2.consoleLogin(w, consoleLoginReq(map[string]any{"password": "bad"}))
 	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("无令牌访问应 401, 实际 %d", w.Code)
+		t.Fatalf("错密码应 401, 实际 %d", w.Code)
+	}
+	for _, c := range w.Result().Cookies() {
+		if c.Name == consoleCookie && c.Value != "" {
+			t.Fatal("错密码不该种 Cookie")
+		}
 	}
 
-	// 账号 api_key 不能进监控台 (越权)
-	key := registerProbe(t, s2, "alice")
-	req := httptest.NewRequest("GET", "/console/nodes", nil)
-	req.Header.Set("Authorization", "Bearer "+key)
+	// 密码对 → 200 + HttpOnly Cookie
 	w = httptest.NewRecorder()
-	s2.consoleNodes(w, req)
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("账号 key 不应通过监控台鉴权, 实际 %d", w.Code)
-	}
-
-	req = httptest.NewRequest("GET", "/console/nodes", nil)
-	req.Header.Set("Authorization", "Bearer sekret")
-	w = httptest.NewRecorder()
-	s2.consoleNodes(w, req)
+	s2.consoleLogin(w, consoleLoginReq(map[string]any{"password": "hmcz1234"}))
 	if w.Code != 200 {
-		t.Fatalf("运维令牌应 200, 实际 %d", w.Code)
-	}
-}
-
-func TestConsoleTokenInQuerySetsCookie(t *testing.T) {
-	s, _ := newTestServer("sekret")
-	w := httptest.NewRecorder()
-	s.consolePage(w, httptest.NewRequest("GET", "/console?token=sekret", nil))
-	if w.Code != http.StatusSeeOther {
-		t.Fatalf("带令牌应重定向种 Cookie, 实际 %d", w.Code)
+		t.Fatalf("正确密码应 200, 实际 %d (%s)", w.Code, w.Body)
 	}
 	var got *http.Cookie
 	for _, c := range w.Result().Cookies() {
@@ -495,19 +492,53 @@ func TestConsoleTokenInQuerySetsCookie(t *testing.T) {
 			got = c
 		}
 	}
-	if got == nil || got.Value != "sekret" || !got.HttpOnly {
+	if got == nil || got.Value != "hmcz1234" || !got.HttpOnly {
 		t.Fatalf("Cookie 未正确种下: %+v", got)
+	}
+
+	// 未登录访问页面只拿到登录壳, 数据接口 401
+	if w := httptest.NewRecorder(); true {
+		s2.consolePage(w, httptest.NewRequest("GET", "/console", nil))
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `id="loginForm"`) {
+			t.Fatalf("未登录应返回登录页: %d", w.Code)
+		}
+	}
+	req := httptest.NewRequest("GET", "/console/nodes", nil)
+	if w := httptest.NewRecorder(); true {
+		s2.consoleNodes(w, req)
+		if w.Code != http.StatusUnauthorized {
+			t.Fatalf("未登录取数据应 401, 实际 %d", w.Code)
+		}
+	}
+
+	// 账号 api_key 不能进监控台 (越权)
+	key := registerProbe(t, s2, "alice")
+	req = httptest.NewRequest("GET", "/console/nodes", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	w = httptest.NewRecorder()
+	s2.consoleNodes(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("账号 key 不应通过监控台鉴权, 实际 %d", w.Code)
+	}
+
+	// 带 Cookie 取数据 → 200
+	req = httptest.NewRequest("GET", "/console/nodes", nil)
+	req.AddCookie(got)
+	w = httptest.NewRecorder()
+	s2.consoleNodes(w, req)
+	if w.Code != 200 {
+		t.Fatalf("登录后取数据应 200, 实际 %d", w.Code)
 	}
 }
 
 func TestConsoleRevokeUser(t *testing.T) {
-	s, _ := newTestServer("sekret")
+	s, _ := newTestServer("hmcz1234")
 	key := registerProbe(t, s, "alice")
 
 	post := func(user string, revoked bool) *httptest.ResponseRecorder {
 		b, _ := json.Marshal(map[string]any{"username": user, "revoked": revoked})
 		r := httptest.NewRequest("POST", "/console/users/revoke", bytes.NewReader(b))
-		r.Header.Set("Authorization", "Bearer sekret")
+		r.Header.Set("Authorization", "Bearer hmcz1234")
 		w := httptest.NewRecorder()
 		s.consoleRevoke(w, r)
 		return w
@@ -537,26 +568,12 @@ func TestConsoleRevokeUser(t *testing.T) {
 }
 
 func TestConsoleRejectsForgedCookie(t *testing.T) {
-	s, _ := newTestServer("sekret")
-	r := httptest.NewRequest("GET", "/console", nil)
-	r.AddCookie(&http.Cookie{Name: consoleCookie, Value: "forged"})
+	s, _ := newTestServer("hmcz1234")
+	req := httptest.NewRequest("GET", "/console/nodes", nil)
+	req.AddCookie(&http.Cookie{Name: consoleCookie, Value: "forged"})
 	w := httptest.NewRecorder()
-	s.consolePage(w, r)
+	s.consoleNodes(w, req)
 	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("假 Cookie 不应拿到页面, 实际 %d", w.Code)
-	}
-}
-
-func TestConsoleClearsStaleCookieOnReauth(t *testing.T) {
-	s, _ := newTestServer("sekret")
-	r := httptest.NewRequest("GET", "/console?token=sekret", nil)
-	r.AddCookie(&http.Cookie{Name: consoleCookie, Value: "stale"})
-	w := httptest.NewRecorder()
-	s.consolePage(w, r)
-	if w.Code != http.StatusSeeOther {
-		t.Fatalf("带正确令牌应重定向, 实际 %d", w.Code)
-	}
-	if loc := w.Header().Get("Location"); loc != "/console" {
-		t.Fatalf("应重定向到不带令牌的 /console, 实际 %q", loc)
+		t.Fatalf("假 Cookie 不应拿到数据, 实际 %d", w.Code)
 	}
 }

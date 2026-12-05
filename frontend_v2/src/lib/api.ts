@@ -3062,10 +3062,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ username, password }),
     }),
-  authRegister: (username: string, password: string, inviteCode = '') =>
+  authRegister: (username: string, password: string) =>
     request<{ ok: boolean; username?: string }>('/api/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ username, password, invite_code: inviteCode }),
+      body: JSON.stringify({ username, password }),
     }),
   authLogout: () =>
     request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),

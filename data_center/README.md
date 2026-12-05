@@ -100,7 +100,7 @@ docker run -d --name hquant-center \
   -v /srv/hquant/center-state:/state \
   -e CENTER_TOKEN=<随机长串> \
   -e CENTER_ACCOUNTS=/state/accounts.json \
-  -e CENTER_INVITE_CODE=<可选邀请码> \
+  
   -e CENTER_REALTIME_URL=http://127.0.0.1:3019 \
   --restart unless-stopped \
   hquant-center:0.1.0
@@ -123,11 +123,10 @@ realtime / index_realtime / depth5 三个端点会恒返回空。
 | `CENTER_TOKEN` | 空 | 全局管理令牌：拉数 + 管理面/控制台。空=不鉴权（仅限内网自用） |
 | `CENTER_REALTIME_URL` | 空 | Python ingest 实时端点，如 `http://127.0.0.1:3019` |
 | `CENTER_ACCOUNTS` | 空=账号功能关闭 | 账号库路径（JSON, 0600）。须落在可写卷（如 `/state/accounts.json`） |
-| `CENTER_INVITE_CODE` | 空=开放注册 | 非空时注册必须带该邀请码 |
 | `CENTER_FUYAO_KEY`（ingest） | 空 | 特色数据源密钥（财务/龙虎榜/竞价/概念行业/交易日历）。空=这些任务跳过，行情类不受影响 |
 | `CENTER_SNAPSHOT_BUDGET_MB`（serve） | 2048 | 分区行数据 LRU 内存预算（MB）；超出按最久未用淘汰。服务器多容器共存可下调 |
 
-命令行参数 `-addr` / `-data` / `-token` / `-realtime-url` / `-accounts` / `-invite-code`
+命令行参数 `-addr` / `-data` / `-token` / `-realtime-url` / `-accounts`
 优先于环境变量。
 
 ### 账号与控制台
@@ -135,10 +134,10 @@ realtime / index_realtime / depth5 三个端点会恒返回空。
 中心可以自己签发账号，客户端登录即用中心账号认证（不再手工填共享令牌）：
 
 ```bash
-# 注册（开放时免邀请码）→ 返回明文 api_key，仅此一次
+# 注册 → 返回明文 api_key，仅此一次
 curl -X POST localhost:3020/v1/account/register \
   -H 'Content-Type: application/json' \
-  -d '{"username":"alice","password":"secret123","invite_code":"<可选>"}'
+  -d '{"username":"alice","password":"secret123"}'
 
 # 登录 → 返回同一把 api_key
 curl -X POST localhost:3020/v1/account/login \

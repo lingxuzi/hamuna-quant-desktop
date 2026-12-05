@@ -10,7 +10,6 @@ package main
 
 import (
 	"crypto/rand"
-	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -41,7 +40,6 @@ var (
 	errExists      = errors.New("账号已存在")
 	errNoAccount   = errors.New("账号或密码错误")
 	errRevoked     = errors.New("账号已被吊销, 请联系管理员")
-	errInviteCode  = errors.New("邀请码无效")
 )
 
 // Account 是一个账号。APIKey 明文存储, 见包注释。
@@ -61,8 +59,6 @@ type accountFile struct {
 // accountStore 是账号存储。读路径 (VerifyKey) 走读锁, 每请求一次。
 type accountStore struct {
 	path string
-	// InviteCode 非空时注册必须带上该码。
-	InviteCode string
 
 	mu     sync.RWMutex
 	byName map[string]*Account
@@ -123,12 +119,7 @@ func newKey() (string, error) {
 	return "hqc_" + base64.RawURLEncoding.EncodeToString(b), nil
 }
 
-func (s *accountStore) Register(username, password, inviteCode string) (Account, error) {
-	if s.InviteCode != "" && subtle.ConstantTimeCompare(
-		[]byte(inviteCode), []byte(s.InviteCode),
-	) != 1 {
-		return Account{}, errInviteCode
-	}
+func (s *accountStore) Register(username, password string) (Account, error) {
 	if !nameRE.MatchString(username) {
 		return Account{}, errBadUsername
 	}

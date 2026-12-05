@@ -181,14 +181,16 @@ type server struct {
 	token string // 运维令牌 (统计/导出/迁移用)
 	accts *accountStore
 	// mesh 配置随登录一起下发 —— 客户端只配 tracker 地址, 入网参数只能从这里拿。
-	networkName string   // 网段名
-	meshSecret  string   // 网段密钥
-	meshPeers   []string // 初始 peer
-	meshMTU     int
-	allowReg    bool
-	inviteCode  string
-	loginLimit  *rateLimiter
-	regLimit    *rateLimiter
+	networkName  string   // 网段名
+	meshSecret   string   // 网段密钥
+	meshPeers    []string // 初始 peer
+	meshMTU      int
+	allowReg     bool
+	loginLimit   *rateLimiter
+	regLimit     *rateLimiter
+	consolePass  string // 监控台密码; 空 = 监控台禁用
+	consoleLimit *rateLimiter
+	llm          *llmStore // 默认 LLM 端点, 监控台可改
 }
 
 func (s *server) authed(r *http.Request) bool {
@@ -324,11 +326,11 @@ func (s *server) stats(w http.ResponseWriter, r *http.Request) {
 
 // ── 运维监控台 ────────────────────────────────────────────────────
 //
-// 单文件 HTML (console.html) 内嵌进二进制, 只认运维令牌。鉴权方式:
-//   - 浏览器首次访问 ?token=xxx, 服务端校验通过后种 HttpOnly Cookie;
-//   - 之后的 /console/api/* 只读 Cookie 或 Authorization 头。
+// 单文件 HTML (console.html) 内嵌进二进制, 只认监控台密码。鉴权方式:
+//   - 浏览器首次访问 /console 输入密码, 校验通过后种 HttpOnly Cookie;
+//   - 之后的 /console/api/* 只读 Cookie 或 Bearer 头 (密码本身)。
 //
-// 为何不用 Bearer 头: 浏览器手输地址时没法带自定义头, 而把 api_key 或令牌
+// 为何不用 Bearer 头: 浏览器手输地址时没法带自定义头, 而把 api_key 或密码
 // 塞进前端存储比 HttpOnly Cookie 更容易泄漏。
 
 //go:embed console.html
@@ -336,61 +338,63 @@ var consoleHTML []byte
 
 const consoleCookie = "hq_tracker_ops"
 
-func (s *server) consolePage(w http.ResponseWriter, r *http.Request) {
-	if s.token == "" {
+// consoleLogin 校验监控台密码并种 Cookie。
+func (s *server) consoleLogin(w http.ResponseWriter, r *http.Request) {
+	if s.consolePass == "" {
 		writeJSON(w, http.StatusServiceUnavailable,
-			map[string]string{"error": "未配置 TRACKER_TOKEN，监控台不可用"})
+			map[string]string{"error": "未配置监控台密码，监控台不可用"})
 		return
 	}
-	authorized := false
-	if c, err := r.Cookie(consoleCookie); err == nil &&
-		subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.token)) == 1 {
-		authorized = true
-	} else if err == nil {
-		// 过期/错误的 Cookie 必须清掉: 否则 页面→API 401→回 /console→
-		// 又看到错 Cookie → 永远进不去, 也换不了新令牌。
-		http.SetCookie(w, &http.Cookie{
-			Name: consoleCookie, Path: "/console", MaxAge: -1, HttpOnly: true,
-		})
+	if !s.consoleLimit.allow(clientIP(r), time.Now()) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "尝试过于频繁，请稍后再试"})
+		return
 	}
-
-	viaQuery := subtle.ConstantTimeCompare(
-		[]byte(r.URL.Query().Get("token")), []byte(s.token)) == 1
-	if !authorized && !viaQuery && !s.authed(r) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		w.WriteHeader(http.StatusUnauthorized)
-		_, _ = w.Write([]byte("监控台需要运维令牌: /console?token=<TRACKER_TOKEN>"))
+	var in struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(in.Password), []byte(s.consolePass)) != 1 {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "密码错误"})
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name: consoleCookie, Value: s.token, Path: "/console",
+		Name: consoleCookie, Value: s.consolePass, Path: "/console",
 		HttpOnly: true, SameSite: http.SameSiteStrictMode,
 		// 公网默认走 TLS 反代; 直接 http 调试时 Secure 会让 Cookie 不生效,
 		// 所以按请求 TLS 状态决定。
 		Secure: r.TLS != nil,
 		MaxAge: 12 * 3600,
 	})
-	if viaQuery {
-		// 从地址栏抹掉令牌, 不在历史记录里留。
-		http.Redirect(w, r, "/console", http.StatusSeeOther)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *server) consolePage(w http.ResponseWriter, r *http.Request) {
+	if s.consolePass == "" {
+		writeJSON(w, http.StatusServiceUnavailable,
+			map[string]string{"error": "未配置监控台密码，监控台不可用"})
 		return
 	}
+	// 页面本身不鉴权: 未登录时前端渲染密码框, 数据接口各自 401 拦截。
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = w.Write(consoleHTML)
 }
 
-// consoleAuthed: 只认运维令牌 (Cookie 或 Bearer), 不认账号 api_key ——
+// consoleAuthed: 只认监控台密码 (Cookie 或 Bearer), 不认账号 api_key ——
 // 账号能看到别人的节点和其余账号, 是越权。
 func (s *server) consoleAuthed(r *http.Request) bool {
-	if s.token == "" {
+	if s.consolePass == "" {
 		return false
 	}
 	if c, err := r.Cookie(consoleCookie); err == nil &&
-		subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.token)) == 1 {
+		subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.consolePass)) == 1 {
 		return true
 	}
-	return s.authed(r)
+	key := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return subtle.ConstantTimeCompare([]byte(key), []byte(s.consolePass)) == 1
 }
 
 // consoleNodeJSON 在 nodeJSON 基础上补运营商/地域: 候选响应不需要它
@@ -463,8 +467,8 @@ func main() {
 	token := flag.String("token", os.Getenv("TRACKER_TOKEN"), "运维令牌；空=不启用")
 	accounts := flag.String("accounts", os.Getenv("TRACKER_ACCOUNTS"),
 		"账号文件路径; 空=内存态(重启清空, 仅联调)")
-	inviteCode := flag.String("invite-code", os.Getenv("TRACKER_INVITE_CODE"),
-		"注册邀请码; 空=开放注册")
+	consolePass := flag.String("console-password",
+		envStr("TRACKER_CONSOLE_PASSWORD", "hmcz1234"), "监控台登录密码; 空=监控台禁用")
 	noRegister := flag.Bool("no-register", os.Getenv("TRACKER_NO_REGISTER") == "1",
 		"关闭注册端点 (已有账号不受影响)")
 	meshSecret := flag.String("mesh-secret", os.Getenv("TRACKER_MESH_SECRET"),
@@ -483,20 +487,26 @@ func main() {
 		slog.Error("账号文件加载失败", "path", *accounts, "err", err)
 		os.Exit(1)
 	}
-	accts.InviteCode = *inviteCode
-
+	llm, err := openLLMStore(*accounts)
+	if err != nil {
+		// 与账号库同理: llm.json 坏了不能静默当成「未配置」。
+		slog.Error("默认 LLM 端点加载失败", "err", err)
+		os.Exit(1)
+	}
 	s := &server{
-		reg:         newRegistry(),
-		token:       *token,
-		accts:       accts,
-		networkName: *meshName,
-		meshSecret:  *meshSecret,
-		meshPeers:   splitCSV(*meshPeers),
-		meshMTU:     *meshMTU,
-		allowReg:    !*noRegister,
-		inviteCode:  *inviteCode,
-		loginLimit:  newRateLimiter(5*time.Minute, 5),
-		regLimit:    newRateLimiter(time.Hour, 5),
+		reg:          newRegistry(),
+		token:        *token,
+		accts:        accts,
+		llm:          llm,
+		networkName:  *meshName,
+		meshSecret:   *meshSecret,
+		meshPeers:    splitCSV(*meshPeers),
+		meshMTU:      *meshMTU,
+		allowReg:     !*noRegister,
+		consolePass:  *consolePass,
+		consoleLimit: newRateLimiter(5*time.Minute, 5),
+		loginLimit:   newRateLimiter(5*time.Minute, 5),
+		regLimit:     newRateLimiter(time.Hour, 5),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /v1/account/register", s.register)
@@ -507,13 +517,17 @@ func main() {
 	mux.HandleFunc("GET /v1/candidates", s.candidates)
 	mux.HandleFunc("GET /v1/stats", s.stats)
 	mux.HandleFunc("GET /console", s.consolePage)
+	mux.HandleFunc("POST /console/login", s.consoleLogin)
 	mux.HandleFunc("GET /console/nodes", s.consoleNodes)
 	mux.HandleFunc("GET /console/users", s.consoleUsers)
 	mux.HandleFunc("POST /console/users/revoke", s.consoleRevoke)
+	mux.HandleFunc("GET /console/llm", s.consoleLLM)
+	mux.HandleFunc("POST /console/llm", s.consoleLLM)
+	mux.HandleFunc("GET /v1/llm/default", s.llmDefault)
 	mux.HandleFunc("GET /healthz", s.healthz)
 
 	slog.Info("tracker 启动", "addr", *addr,
-		"运维令牌", *token != "", "账号库", *accounts != "",
+		"运维令牌", *token != "", "监控台", *consolePass != "", "账号库", *accounts != "",
 		"账号数", accts.Len(), "注册", !*noRegister,
 		"网段下发", *meshSecret != "")
 	srv := &http.Server{
