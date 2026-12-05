@@ -1,0 +1,58 @@
+#!/bin/sh
+# pre-commit: 每次提交都把 patch 版本号 +1, 并同步五处伴生标记。
+#
+# 版本号是发版契约, 谁提交谁递增 —— 漏一次就会让「本次提交的安装包」和
+# 「仓库里的版本」对不上。钩子放仓库里靠 scripts/install-hooks.sh 安装。
+#
+# 例外:
+#   - 合并 / revert / cherry-pick 提交: 版本已在各自分支递增过;
+#   - 只改了版本文件的提交: 不 +1, 只按唯一真相 (frontend_v2/package.json)
+#     把其余五处对齐 —— 否则手动改版本会被再 +1, 永远追不平;
+#   - 空提交 (没有暂存任何内容): 没改代码, 不动版本;
+#   - SKIP_VERSION_BUMP=1 git commit ...
+
+set -e
+
+repo_root=$(git rev-parse --show-toplevel)
+cd "$repo_root"
+
+[ "${SKIP_VERSION_BUMP:-}" = "1" ] && exit 0
+
+# 判定「这次是合并/revert」靠 git 的进行中状态, 不能看提交信息:
+# pre-commit 阶段 COMMIT_EDITMSG 可能还是上一条消息, 标题匹配不可靠。
+git_dir=$(git rev-parse --git-dir)
+for state in MERGE_HEAD REVERT_HEAD CHERRY_PICK_HEAD; do
+    [ -f "$git_dir/$state" ] && exit 0
+done
+
+version_files="VERSION frontend_v2/package.json frontend_lite/package.json \
+backend/pyproject.toml backend/app/__init__.py .github/workflows/release.yml"
+
+# 暂存区里除版本文件外还有别的东西吗? 一个都没有 = 空提交或纯改版本。
+other=0
+for f in $(git diff --cached --name-only); do
+    keep=0
+    for v in $version_files; do
+        [ "$f" = "$v" ] && keep=1 && break
+    done
+    [ "$keep" = 0 ] && other=1 && break
+done
+
+if [ "$other" = 0 ]; then
+    # 只改了版本文件: 把人手写的版本号同步到五处, 不再递增。
+    # 空提交时 sync 是幂等的, 不会产生改动。
+    python3 scripts/sync_versions.py >/dev/null
+    git add $version_files
+else
+    python3 scripts/sync_versions.py --bump
+    git add $version_files
+fi
+
+# 串联用户/全局钩子 (~/.config/git/hooks 等, 可能是索引或 lint 工具)。
+# 用环境变量哨兵防递归: 万一 GIT_GLOBAL_HOOKS 指回本目录也不会死循环。
+if [ -z "${HQUANT_HOOK_CHAINED:-}" ]; then
+    chain="${GIT_GLOBAL_HOOKS:-$HOME/.config/git/hooks}/pre-commit"
+    if [ -x "$chain" ]; then
+        HQUANT_HOOK_CHAINED=1 "$chain" "$@" || exit $?
+    fi
+fi

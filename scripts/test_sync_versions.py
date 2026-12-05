@@ -111,3 +111,17 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def test_next_patch():
+    from sync_versions import next_patch
+
+    assert next_patch("0.3.40") == "0.3.41"
+    assert next_patch("1.0.0") == "1.0.1"
+    assert next_patch("0.9.99") == "0.9.100"
+    for bad in ("0.3", "v0.3.40", "0.3.40-rc1", "0.3.x"):
+        try:
+            next_patch(bad)
+        except SystemExit:
+            continue
+        raise AssertionError(f"应拒绝 {bad!r}")

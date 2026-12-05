@@ -15,6 +15,7 @@ backend/pyproject.toml / _FALLBACK_VERSION 三处伴生标记会漂移; Docker �
 用法:
     python3 scripts/sync_versions.py            # 幂等写回五处 (无变化则零写入)
     python3 scripts/sync_versions.py --check    # 只校验不一致并退出码 1 (CI 可选)
+    python3 scripts/sync_versions.py --bump     # patch +1 后同步五处 (pre-commit 钩子用)
 
 release.yml / docker.yml 在检出后调用本脚本, 保证构建产物内版本一致;
 本地改完 package.json 后也可手动跑一次。
@@ -33,6 +34,15 @@ PKG = ROOT / "frontend_v2" / "package.json"
 
 def pkg_version() -> str:
     return str(json.loads(PKG.read_text(encoding="utf-8"))["version"]).strip()
+
+
+def next_patch(ver: str) -> str:
+    """0.3.40 → 0.3.41。预发布后缀 (0.3.40-rc1) 直接拒绝 —— 自动递增只处理
+    三段数字, 猜错方向不如报错让人手工改。"""
+    parts = ver.split(".")
+    if len(parts) != 3 or not all(p.isdigit() for p in parts):
+        raise SystemExit(f"版本号不是三段数字, 无法自动递增: {ver!r}")
+    return f"{parts[0]}.{parts[1]}.{int(parts[2]) + 1}"
 
 
 def _replace_once(text: str, pattern: str, repl: str, path: Path) -> str:
@@ -80,9 +90,25 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true", help="只报告不一致, 不写文件")
+    parser.add_argument(
+        "--bump", action="store_true",
+        help="先把 frontend_v2/package.json 的 patch 号 +1, 再同步五处 (与 --check 互斥)",
+    )
     args = parser.parse_args()
+    if args.bump and args.check:
+        parser.error("--bump 与 --check 不能同时用")
 
-    ver = pkg_version()
+    if args.bump:
+        old = pkg_version()
+        ver = next_patch(old)
+        text = PKG.read_text(encoding="utf-8")
+        new = _replace_once(
+            text, r'"version": "[^"]*"', f'"version": "{ver}"', PKG,
+        )
+        PKG.write_text(new, encoding="utf-8")
+        print(f"版本号 {old} → {ver}")
+    else:
+        ver = pkg_version()
     changed = sync(ver, check=args.check)
     if changed:
         action = "需要同步" if args.check else "已同步"
