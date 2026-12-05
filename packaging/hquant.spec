@@ -63,7 +63,9 @@ if sys.platform == "win32":
         FixedFileInfo, StringFileInfo, StringStruct, StringTable,
         VarFileInfo, VarStruct, VSVersionInfo,
     )
-    _ver = tuple(int(x) for x in APP_VERSION.split(".")) + (0,) * (4 - len(APP_VERSION.split(".")))
+    # FixedFileInfo 要 4 段; package.json 可能是 "0.3.38" 也可能是 "0.3.38.1" 或 "1.0"
+    _ver = tuple(int(x) for x in APP_VERSION.split("."))[:4]
+    _ver = _ver + (0,) * (4 - len(_ver))
     _desc = "H-Quant Lite 量化交易终端" if _IS_LITE else "H-Quant 量化交易终端"
     _version_file = VSVersionInfo(
         ffi=FixedFileInfo(filevers=_ver, prodvers=_ver, mask=0x3F, flags=0x0,
@@ -197,7 +199,11 @@ datas += [(str(ROOT / "backend" / "app" / "strategy" / "seeds"), "app/strategy/s
 # 目录来源见 packaging/README-easytier.md (从官方 release 解压, 不入 Git)。
 _et_dir = ROOT / "packaging" / "easytier"
 if _et_dir.exists():
-    datas += [(str(_et_dir), "easytier")]
+    # 显式剔除 WinDivert / Packet.dll: 它们在旧构建机目录里可能还留着,
+    # 整个目录搬进去等于把内核驱动和 Npcap 组件又塞回安装包 (杀软误报主因)。
+    # CI 已经不下载它们, 这里再挡一道, 防止本地构建污染。
+    _et_ban = {"WinDivert64.sys", "WinDivert32.sys", "Packet.dll"}
+    datas += [(str(p), "easytier") for p in _et_dir.iterdir() if p.name not in _et_ban]
 else:
     print("警告: packaging/easytier 不存在, 打出的包不含组网组件", file=sys.stderr)
 
