@@ -19,6 +19,27 @@ CFG = {
 }
 
 
+def _as_platform(monkeypatch, platform: str) -> None:
+    """把被测模块看到的 sys.platform 换成指定值, 不动真 sys。
+
+    直接 monkeypatch 真 sys 模块的 platform 属性 = 改掉整个进程的平台判断
+    (pytest / pathlib / subprocess 都读它)。在原生 Windows 上把 sys.platform
+    改成 "linux" 会让测试自己跑歪 —— Linux 上是空操作, 恰好掩盖了这个问题。
+    这里换成一个只覆盖 platform 的代理对象, 其余属性转发给真 sys。
+    """
+    real = mb.sys
+
+    class _SysProxy:
+        def __init__(self, real_sys):
+            self._real = real_sys
+            self.platform = platform
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    monkeypatch.setattr(mb, "sys", _SysProxy(real))
+
+
 def _cmd_parse_argv(arg_str: str) -> list[str]:
     """模拟 cmd.exe 对 `cmd /s /c <串>` 的解析, 返回它实际切出的参数。
 
@@ -107,7 +128,7 @@ def test_tun_present_parses_ip_output(monkeypatch):
     # 还要钉死平台: Windows 分支解析的是 Get-NetIPAddress 的纯 IP 列表,
     # 不认 "inet" 字段。不钉平台的话这条用例只在 Linux 上成立, 挪到
     # 原生 Windows 的 CI 作业里必挂。
-    monkeypatch.setattr(mb.sys, "platform", "linux")
+    _as_platform(monkeypatch, "linux")
     monkeypatch.setattr(mb, "_tun_via_psutil", lambda: None)
     monkeypatch.setattr(mb.subprocess, "run", lambda *a, **k: R())
     monkeypatch.setattr(mb.shutil, "which", lambda _: "/usr/sbin/ip")
@@ -119,7 +140,7 @@ def test_tun_present_parses_windows_ip_list(monkeypatch):
     class R:
         stdout = "192.168.1.2\n10.144.1.18\n"
 
-    monkeypatch.setattr(mb.sys, "platform", "win32")
+    _as_platform(monkeypatch, "win32")
     monkeypatch.setattr(mb, "_tun_via_psutil", lambda: None)
     monkeypatch.setattr(mb.subprocess, "run", lambda *a, **k: R())
     assert mb._tun_present() is True
@@ -129,7 +150,7 @@ def test_tun_absent(monkeypatch):
     class R:
         stdout = "1: lo inet 127.0.0.1/8\n2: eth0 inet 192.168.1.2/24\n"
 
-    monkeypatch.setattr(mb.sys, "platform", "linux")
+    _as_platform(monkeypatch, "linux")
     monkeypatch.setattr(mb, "_tun_via_psutil", lambda: None)
     monkeypatch.setattr(mb.subprocess, "run", lambda *a, **k: R())
     monkeypatch.setattr(mb.shutil, "which", lambda _: "/usr/sbin/ip")
@@ -168,7 +189,7 @@ def test_missing_deps_reports_static_import_libs(monkeypatch, tmp_path):
     Packet.dll 是 easytier-core.exe 的静态导入 (PE 导入表实测), 缺了它
     Windows 加载器直接弹框退出 —— 轮询只能看到「超时」, 现场无从判断。
     """
-    monkeypatch.setattr(mb.sys, "platform", "win32")
+    _as_platform(monkeypatch, "win32")
     core = tmp_path / "easytier-core.exe"
     core.write_bytes(b"MZ")
     assert mb._missing_deps(core) == ["Packet.dll", "wintun.dll"]
@@ -182,7 +203,7 @@ def test_missing_deps_reports_static_import_libs(monkeypatch, tmp_path):
 
 def test_ensure_mesh_missing_dlls_before_spawn(monkeypatch, tmp_path):
     """缺依赖时不得 spawn 提权进程, 直接返回缺哪个文件。"""
-    monkeypatch.setattr(mb.sys, "platform", "win32")
+    _as_platform(monkeypatch, "win32")
     core = tmp_path / "easytier-core.exe"
     core.write_bytes(b"MZ")
     spawned = []
@@ -417,7 +438,7 @@ def test_spawn_windows_passes_paths_as_command_line(monkeypatch, tmp_path):
 
         return R()
 
-    monkeypatch.setattr(mb.sys, "platform", "win32")
+    _as_platform(monkeypatch, "win32")
     monkeypatch.setattr(mb.subprocess, "run", fake_run)
     monkeypatch.setattr(mb, "_console_log", lambda: tmp_path / "console.log")
 
@@ -475,7 +496,7 @@ def test_spawn_windows_args_survive_cmd_quote_stripping(monkeypatch, tmp_path):
 
         return R()
 
-    monkeypatch.setattr(mb.sys, "platform", "win32")
+    _as_platform(monkeypatch, "win32")
     monkeypatch.setattr(mb.subprocess, "run", fake_run)
     monkeypatch.setattr(mb, "_console_log", lambda: tmp_path / "console.log")
 
@@ -505,7 +526,7 @@ def test_run_cmd_written_byte_exact(monkeypatch, tmp_path):
     assert b"\r\r\n" not in mb._WIN_RUN_CMD
     assert mb._WIN_RUN_CMD.count(b"\r\n") == mb._WIN_RUN_CMD.count(b"\n")
 
-    monkeypatch.setattr(mb.sys, "platform", "win32")
+    _as_platform(monkeypatch, "win32")
     monkeypatch.setattr(
         mb.subprocess, "run",
         lambda *a, **k: type("R", (), {"returncode": 0, "stderr": "", "stdout": ""})(),
@@ -536,7 +557,7 @@ def test_spawn_passes_paths_via_env(monkeypatch, tmp_path):
 
         return R()
 
-    monkeypatch.setattr(mb.sys, "platform", "linux")
+    _as_platform(monkeypatch, "linux")
     monkeypatch.setattr(mb.shutil, "which", lambda _: "/usr/bin/pkexec")
     monkeypatch.setattr(mb.subprocess, "run", fake_run)
     monkeypatch.setattr(mb, "_console_log", lambda: tmp_path / "console.log")
