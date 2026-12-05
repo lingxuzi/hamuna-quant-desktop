@@ -51,12 +51,20 @@ jobs:
 
       # job 日志接口对非 admin 客户端返回 403, 拿不到失败输出; 失败摘要
       # 转成公开可读的 annotation (check-runs/annotations), 排查不用翻整份日志。
+      #
+      # !! 第一行必须 set +e !! GitHub 的 `shell: bash` 默认是
+      # `bash --noprofile --norc -eo pipefail {0}` —— 带 -e。pytest 一挂
+      # 整段脚本立刻中断, 后面的 annotation 那行根本执行不到, 于是失败 job
+      # 里一条自定义 annotation 都没有 (只剩系统自己写的 "Process completed
+      # with exit code 1")。所以先关掉 -e, 自己用 PIPESTATUS 收退出码。
       - name: 后端全量测试
+        shell: bash
         run: |
+          set +e
           set -o pipefail
           uv run pytest tests -q --tb=line 2>&1 | tee /tmp/pytest-backend.txt
           rc=${PIPESTATUS[0]}
-          uv run python ../scripts/ci_pytest_annotations.py /tmp/pytest-backend.txt
+          uv run --no-sync python ../scripts/ci_pytest_annotations.py /tmp/pytest-backend.txt
           exit $rc
 
   frontend:
@@ -136,25 +144,25 @@ jobs:
         run: uv python install 3.12
       - name: 安装依赖
         run: uv sync --extra dev --frozen
+      # pytest 的文件列表必须写在一行 —— YAML 的 `>-` 会把换行折成空格,
+      # 换成 `|` 块之后换行是真的换行, bash 会把后半段当命令执行。
       - name: 原生 Windows 锁、进程、接管和桌面启动回归
         shell: bash
         run: |
+          set +e
           set -o pipefail
-          uv run pytest tests/test_mining_process_lock.py
-          tests/test_mining_lock_admin.py tests/test_mining_lock_http.py
-          tests/test_main_mining_lifespan.py
-          tests/test_desktop_startup.py tests/test_spa_static_routes.py
-          tests/test_enriched_generation.py -q --tb=line 2>&1 | tee /tmp/pytest-win-lock.txt
+          uv run pytest tests/test_mining_process_lock.py tests/test_mining_lock_admin.py tests/test_mining_lock_http.py tests/test_main_mining_lifespan.py tests/test_desktop_startup.py tests/test_spa_static_routes.py tests/test_enriched_generation.py -q --tb=line 2>&1 | tee /tmp/pytest-win-lock.txt
           rc=${PIPESTATUS[0]}
-          uv run python ../scripts/ci_pytest_annotations.py /tmp/pytest-win-lock.txt
+          uv run --no-sync python ../scripts/ci_pytest_annotations.py /tmp/pytest-win-lock.txt
           exit $rc
       # 组网提权回归必须在原生 Windows 上跑: 批处理落盘是按字节写的,
       # write_text 在 Windows 上会把 "\r\n" 再翻成 "\r\r\n", Linux 上测不出来。
       - name: 原生 Windows 组网提权回归
         shell: bash
         run: |
+          set +e
           set -o pipefail
           uv run pytest tests/test_mesh_bootstrap.py -q --tb=line 2>&1 | tee /tmp/pytest-win-mesh.txt
           rc=${PIPESTATUS[0]}
-          uv run python ../scripts/ci_pytest_annotations.py /tmp/pytest-win-mesh.txt
+          uv run --no-sync python ../scripts/ci_pytest_annotations.py /tmp/pytest-win-mesh.txt
           exit $rc
