@@ -111,6 +111,16 @@ def _console_log() -> Path:
     return _log_dir() / "console.log"
 
 
+def _read_tail(path: Path, limit: int) -> str:
+    """读文件最后 limit 个非空行, 拼成一行; 读不到返回空串。"""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    tail = [ln.strip() for ln in lines[-limit:] if ln.strip()]
+    return " | ".join(tail)
+
+
 def _log_tail(limit: int = _LOG_TAIL_LINES) -> str:
     """读 easytier 日志尾部, 失败原因里带上它。
 
@@ -118,30 +128,21 @@ def _log_tail(limit: int = _LOG_TAIL_LINES) -> str:
     *.log。Windows 上那个文件名带 .exe 后缀 (easytier-core.exe.log), 平台间
     不一致, 所以按目录取最新的。
     """
-    for path in (_console_log(),):
-        try:
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
-        tail = [ln.strip() for ln in lines[-limit:] if ln.strip()]
-        if tail:
-            return " | ".join(tail)
+    tail = _read_tail(_console_log(), limit)
+    if tail:
+        return tail
     try:
         logs = sorted(_log_dir().glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
-        if not logs:
-            return ""
-        lines = logs[0].read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return ""
-    tail = [ln.strip() for ln in lines[-limit:] if ln.strip()]
-    return " | ".join(tail)
+    return _read_tail(logs[0], limit) if logs else ""
 
 
 def _tun_via_psutil() -> bool | None:
     """psutil 探测; None = 不可用 (未安装/权限受限), 调用方退回系统命令。
 
     Windows 上起 PowerShell 要 0.5-1s, 而建网轮询是 0.5s 一次 —— 走子进程会把
-    轮询变成串行的 1.5s/次, 25s 内只能探十几次。
+    轮询变成串行的 1.5s/次, 60s 预算内只能探几十次。
     """
     try:
         import psutil
@@ -284,11 +285,13 @@ def _spawn_elevated(core: Path, conf: Path, log_dir: Path) -> bool:
         # 在 UseShellExecute 下对 cmd 子进程的继承也不可靠。写个 .cmd 由它做
         # 重定向, 是唯一同时满足「提权 + 隐藏 + 拿到 stdout」的写法。
         # UAC 提权保留调用方的环境变量 (同一用户), 故 ET_* 会传下去。
+        # .cmd 内容保持纯 ASCII, 路径全部从环境变量取: cmd.exe 按系统代码页
+        # 解析批处理, 含中文的安装路径直接写进去会被读成乱码。
         script = log_dir / "run.cmd"
         script.write_text(
             "@echo off\r\n"
-            f'"{core}" > "{console_log}" 2>&1\r\n',
-            encoding="utf-8",
+            '"%HQUANT_ET_CORE%" > "%HQUANT_ET_CONSOLE%" 2>&1\r\n',
+            encoding="ascii",
         )
         ps = (
             f'Start-Process -FilePath "{script}" '
@@ -296,7 +299,9 @@ def _spawn_elevated(core: Path, conf: Path, log_dir: Path) -> bool:
         )
         r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
                            capture_output=True, text=True, timeout=60,
-                           env={**os.environ, **et_env})
+                           env={**os.environ, **et_env,
+                                "HQUANT_ET_CORE": str(core),
+                                "HQUANT_ET_CONSOLE": str(console_log)})
         if r.returncode != 0:
             logger.warning("easytier 提权启动失败: %s", (r.stderr or r.stdout or "").strip()[:500])
         return r.returncode == 0
