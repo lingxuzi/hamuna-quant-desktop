@@ -179,6 +179,56 @@ def _rotate_console_log(path: Path) -> None:
         pass
 
 
+def _spawn_debug_log() -> Path:
+    """把本次发给提权进程的原始命令与 PowerShell 的报错记下来。
+
+    这一份是唯一能回答「PowerShell 那一步到底发生了什么」的证据:
+    提权进程没留下任何痕迹时, 原因只可能是 PowerShell 层 (UAC 被拒 / 命令拼错 /
+    Start-Process 抛错), 而它的 stderr 只在 subprocess 返回值里, 线程一结束就丢。
+    """
+    return _log_dir() / "spawn.log"
+
+
+def _write_spawn_debug(ps: str, result: subprocess.CompletedProcess | None,
+                       error: str = "") -> None:
+    try:
+        lines = ["# PowerShell 命令", ps, ""]
+        if error:
+            lines += ["# subprocess 异常", error, ""]
+        if result is not None:
+            lines += [
+                f"# returncode={result.returncode}",
+                "# stdout:", (result.stdout or "").strip() or "(空)",
+                "# stderr:", (result.stderr or "").strip() or "(空)",
+            ]
+        _spawn_debug_log().write_text("\n".join(lines) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _probe_tail() -> str:
+    """提权批处理回显的参数与退出码 (Windows 专用, 其它平台为空)。
+
+    这条比 easytier 自己的日志更早: 它在 easytier 启动之前就写下了「我收到了
+    什么参数」。进程根本没起来时只有它会有内容。
+    """
+    return _read_tail(_log_dir() / "probe.log", _LOG_TAIL_LINES)
+
+
+def _spawn_debug_tail() -> str:
+    """PowerShell 那一层的报错尾部 (只在提权进程没留下痕迹时才需要)。"""
+    try:
+        lines = _spawn_debug_log().read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    keep = [
+        ln.strip() for ln in lines
+        if ln.strip() and not ln.startswith("# PowerShell 命令")
+        and not ln.startswith("try {")
+    ]
+    return " | ".join(keep[-_LOG_TAIL_LINES:])
+
+
 def _log_tail(limit: int = _LOG_TAIL_LINES) -> str:
     """读 easytier 日志尾部, 失败原因里带上它。
 
@@ -380,17 +430,28 @@ def _spawn_elevated(core: Path, conf: Path, log_dir: Path) -> bool:
         # .cmd 正文保持纯 ASCII、路径全靠 %~N 取: cmd.exe 按系统代码页解析
         # 批处理正文, 含中文的安装路径写死在里面会变乱码; 参数来自命令行,
         # cmd 内部按 Unicode 处理, 不受代码页影响。
+        # 批处理第一行先把收到的参数回显到 probe.log (路径经 %~5 传, 不写死正文,
+        # 中文用户目录不受代码页影响)。进程没起来 / 引号被剥 / 路径传成空串,
+        # 三种情况在这里就能分开, 不用再靠「(无日志)」猜。
+        # probe.log 由 cmd 自己创建, 不依赖 easytier 是否成功启动。
+        probe_log = log_dir / "probe.log"
+        # 上一次的探测记录必须清掉, 否则会把旧结果算到这次头上。
+        probe_log.unlink(missing_ok=True)
         script = log_dir / "run.cmd"
         script.write_text(
             "@echo off\r\n"
+            '>"%~5" echo [1]"%~1" [2]"%~2" [3]"%~3" [4]"%~4"\r\n'
+            'if exist "%~1" (>>"%~5" echo CORE_EXISTS=yes) '
+            'else (>>"%~5" echo CORE_EXISTS=no)\r\n'
             '"%~1" --config-file "%~2" --file-log-dir "%~3" '
             "--console-log-level warn --file-log-level info "
             "--file-log-size 1 --file-log-count 5 "
-            '>"%~4" 2>&1\r\n',
+            '>"%~4" 2>&1\r\n'
+            '>>"%~5" echo EXIT_CODE=%ERRORLEVEL%\r\n',
             encoding="ascii",
         )
         args = _win_arg_string((str(core), str(conf), str(log_dir),
-                                str(console_log)))
+                                str(console_log), str(probe_log)))
         # 用 cmd.exe /s /c 显式包一层, 而不是直接把 .cmd 交给 ShellExecute。
         # ShellExecute 起 .cmd 等价于 `cmd /c "脚本" 参数...`, 而 cmd 对 /c 后面
         # 的引号有「首尾引号剥离」规则: 引号数不等于 2 时它会砍掉第一个和最后
@@ -414,8 +475,14 @@ def _spawn_elevated(core: Path, conf: Path, log_dir: Path) -> bool:
                                capture_output=True, text=True, timeout=120)
         except subprocess.TimeoutExpired:
             # UAC 框一直没人点。进程可能已经起来了, 交给 TUN 轮询去判断。
+            _write_spawn_debug(ps, None, "subprocess 超时 (UAC 未响应)")
             logger.warning("easytier 提权启动等待超时 (UAC 未响应)")
             return False
+        except OSError as e:
+            _write_spawn_debug(ps, None, f"无法执行 powershell: {e}")
+            logger.warning("easytier 提权启动失败: %s", e)
+            return False
+        _write_spawn_debug(ps, r)
         if r.returncode != 0:
             logger.warning("easytier 提权启动失败: %s", (r.stderr or r.stdout or "").strip()[:500])
         return r.returncode == 0
@@ -514,19 +581,33 @@ def _wait_for_tun(cfg: dict, *, spawned: bool) -> MeshResult:
         time.sleep(_MESH_POLL_INTERVAL_S)
 
     tail = _log_tail()
+    probe = _probe_tail()
     if not spawned:
         detail = "连接进程已在运行，但网段地址仍未出现"
+        if probe:
+            detail += f" — 启动回显: {probe}"
+    elif probe:
+        # 批处理跑过了, 回显能直接看出参数全不全 / 退出码是多少。
+        detail = (
+            f"网段连接超时（{int(_MESH_READY_TIMEOUT_S)}s 内未获得地址）"
+            f" — 启动回显: {probe}"
+        )
     elif not tail:
-        # 有日志 = 进程启动过 (哪怕立刻失败); 一行都没有 = 根本没起来。
-        # 这是「提权失败 / 参数没传进提权进程」的指纹, 和「连上了但地址没分到」
-        # 是两回事, 混成一句「超时」现场无从判断。
+        # probe 也没有 = 提权进程连批处理第一行都没执行到 (UAC 被拒 / 参数没传进
+        # 提权进程)。有日志才是「跑起来但连不上」, 两者处置完全不同。
+        # 这时唯一有信息量的是 PowerShell 层的报错。
         detail = (
             f"网段连接超时（{int(_MESH_READY_TIMEOUT_S)}s 内未获得地址），"
-            "且没有产生任何运行日志 —— 提权进程未能启动"
+            "且提权进程未留下任何痕迹 —— 未能启动"
         )
+        spawn_err = _spawn_debug_tail()
+        if spawn_err:
+            detail += f" — 提权调用报错: {spawn_err}"
     else:
         detail = f"网段连接超时（{int(_MESH_READY_TIMEOUT_S)}s 内未获得地址） — 日志: {tail}"
-    logger.warning("网段未就绪, easytier 日志尾部: %s", tail or "(无日志)")
+    logger.warning(
+        "网段未就绪, probe=%s easytier 日志尾部=%s", probe or "(无)", tail or "(无日志)",
+    )
     return MeshResult(False, detail)
 
 

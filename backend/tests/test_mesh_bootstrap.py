@@ -225,14 +225,39 @@ def test_timeout_without_any_log_says_process_never_started(monkeypatch, tmp_pat
     monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: True)
     monkeypatch.setattr(mb, "_tun_present", lambda: False)
     monkeypatch.setattr(mb, "_log_tail", lambda limit=8: "")
+    monkeypatch.setattr(mb, "_probe_tail", lambda: "")
     monkeypatch.setattr(mb, "_MESH_READY_TIMEOUT_S", 0.05)
     monkeypatch.setattr(mb, "_MESH_POLL_INTERVAL_S", 0.01)
 
     r = mb.ensure_mesh("key")
     assert not r.ok
-    assert "提权进程未能启动" in r.detail
+    assert "未能启动" in r.detail
     # 不能把「日志: xxx」拼上 (那意味着有日志内容可读)
     assert "— 日志:" not in r.detail
+
+
+def test_timeout_surfaces_probe_when_batch_ran(monkeypatch):
+    """批处理跑过 (probe 有回显) 时, 直接把收到的参数与退出码报出来。
+
+    这是最容易判错的一档: 进程确实启动了但参数不对 / easytier 立刻退出,
+    只有 probe 能看出「参数传成了什么」。
+    """
+    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
+    monkeypatch.setattr(mb, "_core_running", lambda: False)
+    monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: True)
+    monkeypatch.setattr(mb, "_tun_present", lambda: False)
+    monkeypatch.setattr(mb, "_log_tail", lambda limit=8: "")
+    monkeypatch.setattr(
+        mb, "_probe_tail",
+        lambda: '[1]"C:\\x\\easytier-core.exe" [2]"" [3]"C:\\x\\logs" CORE_EXISTS=no',
+    )
+    monkeypatch.setattr(mb, "_MESH_READY_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(mb, "_MESH_POLL_INTERVAL_S", 0.01)
+
+    r = mb.ensure_mesh("key")
+    assert not r.ok
+    assert "启动回显" in r.detail and "CORE_EXISTS=no" in r.detail
 
 
 def test_ensure_mesh_cleans_up_conf_file(monkeypatch, tmp_path):
@@ -356,13 +381,17 @@ def test_spawn_windows_passes_paths_as_command_line(monkeypatch, tmp_path):
     # cmd 的首尾引号剥离坑: 必须 /s /c "" ... "" 双层引号
     assert '/s /c ""' in ps
     # 结尾那对引号闭合 ("" 紧跟最后一个带引号参数的收尾引号 → 三个 " 相连)
-    assert f'{tmp_path / "console.log"}"""' in ps
+    assert f'{tmp_path / "probe.log"}"""' in ps
 
     # .cmd 正文保持纯 ASCII (中文安装路径写进批处理会按代码页变乱码),
-    # 且只通过 %~N 取参数
+    # 且参数只通过 %~N 取
     script = (tmp_path / "run.cmd").read_text(encoding="ascii")
-    assert "%~1" in script and "%~4" in script
+    for n in ("%~1", "%~2", "%~3", "%~4", "%~5"):
+        assert n in script
     assert str(core) not in script
+    # 第一行就必须回显参数: 进程没起来时只有这里能留下证据
+    first_action = [ln for ln in script.splitlines() if ln.strip()][1]
+    assert '"%~5"' in first_action and "echo" in first_action
 
 
 def test_spawn_passes_paths_via_env(monkeypatch, tmp_path):
