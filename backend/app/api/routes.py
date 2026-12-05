@@ -141,6 +141,43 @@ def mesh_component_install(request: Request) -> dict:
     return {"ok": True, "detail": "已开始下载"}
 
 
+@router.post("/api/mesh/repair")
+def mesh_repair(request: Request) -> dict:
+    """一键修复: 校验本地文件 → 缺/坏就重下 → 文件齐了就重连。
+
+    按「最省事的一步先做」排序: 文件坏了重连也没用 (core 起不来), 所以先
+    校验文件; 文件齐全时重连一次即可, 不白白重下 25MB。返回 ``action`` 让
+    前端知道接下来该轮询下载进度还是直接看连通状态。
+    """
+    _require_local(request)
+    from app import mesh_bootstrap
+    from app.services import component_download
+
+    if not component_download.status()["required"]:
+        return {"ok": True, "action": "none", "detail": "当前部署无需组网"}
+
+    fine, reason = component_download.verify()
+    if not fine:
+        started = component_download.install_async()
+        return {
+            "ok": True,
+            "action": "download",
+            "detail": ("正在重新下载运行组件" if started else "正在下载") + f"（{reason}）",
+        }
+
+    from app.plugins.center.provider import center_token
+
+    token = center_token()
+    if not token:
+        return {"ok": False, "action": "login", "detail": "未登录，无法换取网段配置"}
+    result = mesh_bootstrap.ensure_mesh(token)
+    return {
+        "ok": result.ok,
+        "action": "reconnect",
+        "detail": result.detail if result.detail else ("已连接" if result.ok else "连接失败"),
+    }
+
+
 @router.post("/api/mesh/reconnect")
 def mesh_reconnect() -> dict:
     """手动重试建网 (设置页「重试」)。

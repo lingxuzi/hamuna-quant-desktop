@@ -249,6 +249,10 @@ def login_with_center(username: str, password: str) -> str:
     # 首次安装时启动阶段没有 Key, 网段建不起来; 这里拿到 Key 后补建一次。
     # 登录响应已带网段配置, 直接传下去省一次往返; 后台线程不阻塞响应。
     ensure_mesh_async(acct.api_key, mesh_cfg_dict(acct))
+    # 默认 AI 端点: 启动时通常还没登录, 这里拿到 Key 后补拉一次 (用户自定义则不覆盖)。
+    from app.services import default_llm
+
+    default_llm.sync_async(acct.api_key)
     return create_session()
 
 

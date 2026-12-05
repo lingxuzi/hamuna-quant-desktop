@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, Suspense, type ReactNode } from 'react'
 import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom'
 import { BootGate } from '@/components/BootGate'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'framer-motion'
 import { useQuoteStream, useQuoteStreamStatus } from '@/lib/useQuoteStream'
 import { ToastContainer, toast } from '@/components/Toast'
@@ -34,6 +34,8 @@ import { compareByDefaultNav, defaultNavIndex, seedHiddenForNewUser } from '@/li
 import {
   DatabaseZap,
   Loader2,
+  Network,
+  Wrench,
   Tags,
   BarChart3,
   Sparkles,
@@ -225,6 +227,44 @@ function capSquareCls(c: { id: string; usable: boolean }) {
   return c.usable ? 'bg-accent' : c.id === 'daily' ? 'bg-danger' : 'bg-warning/80'
 }
 
+// 侧栏徽标悬浮卡定位。aside 是 overflow-hidden, 卡片必须用 fixed 逃逸裁剪;
+// getBoundingClientRect 给的是视觉坐标, fixed 定位值是 #root 布局坐标 (缩放层),
+// 所以要 ÷ scale; 徽标靠近视口上下缘时按卡片实际高度回钳进视口。
+// 「数据源」「数据网络」两个徽标共用这一套, 不再各写一遍。
+function useHoverPopover<T extends HTMLElement>() {
+  const anchorRef = useRef<T>(null)
+  const popRef = useRef<HTMLDivElement>(null)
+  const closeTimer = useRef<number | undefined>(undefined)
+  const [pos, setPos] = useState<{ left: number; top: number } | null>(null)
+
+  const open = () => {
+    window.clearTimeout(closeTimer.current)
+    const rect = anchorRef.current?.getBoundingClientRect()
+    if (rect) {
+      const z = getPageScale()
+      setPos({ left: rect.right / z, top: (rect.top + rect.height / 2) / z })
+    }
+  }
+  // 80ms 延时关闭: 鼠标从徽标移到卡片要跨过间隙, 立即关会点不到按钮。
+  const close = () => {
+    closeTimer.current = window.setTimeout(() => setPos(null), 80)
+  }
+  const cancelClose = () => window.clearTimeout(closeTimer.current)
+
+  useEffect(() => () => window.clearTimeout(closeTimer.current), [])
+  useLayoutEffect(() => {
+    if (!pos || !popRef.current) return
+    const h = popRef.current.offsetHeight
+    const margin = 8
+    const minCenter = margin + h / 2
+    const maxCenter = window.innerHeight / getPageScale() - margin - h / 2
+    const clamped = Math.min(maxCenter, Math.max(minCenter, pos.top))
+    if (clamped !== pos.top) setPos({ ...pos, top: clamped })
+  }, [pos])
+
+  return { anchorRef, popRef, pos, setPos, open, close, cancelClose }
+}
+
 function DataSourceHealthBadge({ matrix, className }: { matrix: CapabilityMatrix | undefined; className?: string }) {
   const caps = matrix?.capabilities ?? []
   const loading = caps.length === 0
@@ -239,39 +279,13 @@ function DataSourceHealthBadge({ matrix, className }: { matrix: CapabilityMatrix
     : level === 'warn' ? 'text-warning'
     : 'text-muted'
 
-  // 悬浮卡: 侧栏 aside 是 overflow-hidden, 用 fixed 定位逃逸裁剪 (坐标取自徽标实时位置)。
-  // 徽标靠近屏幕顶部时居中定位会把卡片上半截推出视口 → 渲染后按实际高度钳制进视口。
-  const linkRef = useRef<HTMLAnchorElement>(null)
-  const popRef = useRef<HTMLDivElement>(null)
-  const closeTimer = useRef<number | undefined>(undefined)
-  const [popPos, setPopPos] = useState<{ left: number; top: number } | null>(null)
-  const openPop = () => {
-    window.clearTimeout(closeTimer.current)
-    const rect = linkRef.current?.getBoundingClientRect()
-    // rect 是视觉坐标, fixed 定位值是 #root 布局坐标 (缩放层), 需 ÷ scale 换算。
-    if (rect) {
-      const z = getPageScale()
-      setPopPos({ left: rect.right / z, top: (rect.top + rect.height / 2) / z })
-    }
-  }
-  const closePop = () => {
-    window.setTimeout(() => setPopPos(null), 80)
-  }
-  useEffect(() => () => window.clearTimeout(closeTimer.current), [])
-  useLayoutEffect(() => {
-    if (!popPos || !popRef.current) return
-    const h = popRef.current.offsetHeight
-    const margin = 8
-    const minCenter = margin + h / 2
-    const maxCenter = window.innerHeight / getPageScale() - margin - h / 2
-    const clamped = Math.min(maxCenter, Math.max(minCenter, popPos.top))
-    if (clamped !== popPos.top) setPopPos({ ...popPos, top: clamped })
-  }, [popPos])
+  const { anchorRef, popRef, pos: popPos, setPos: setPopPos, open: openPop, close: closePop, cancelClose } =
+    useHoverPopover<HTMLAnchorElement>()
 
   return (
     <>
       <NavLink
-        ref={linkRef}
+        ref={anchorRef}
         to="/settings?tab=data-sources"
         aria-label={`数据源能力 ${usableCount}/${caps.length || 5} 可用, 点击前往数据源配置`}
         onMouseEnter={openPop}
@@ -304,7 +318,7 @@ function DataSourceHealthBadge({ matrix, className }: { matrix: CapabilityMatrix
           ref={popRef}
           className="fixed z-50 -translate-y-1/2 pl-3"
           style={{ left: popPos.left, top: popPos.top }}
-          onMouseEnter={() => window.clearTimeout(closeTimer.current)}
+          onMouseEnter={cancelClose}
           onMouseLeave={closePop}
         >
           <motion.div
@@ -349,6 +363,124 @@ function DataSourceHealthBadge({ matrix, className }: { matrix: CapabilityMatrix
             <div className="mt-2 flex items-center gap-1 border-t border-border/60 pt-1.5 text-[10px] text-muted">
               点击前往数据源配置
               <ChevronRight className="h-[12px] w-[12px]" />
+            </div>
+          </motion.div>
+        </div>
+      )}
+    </>
+  )
+}
+
+// 数据网络状态: 网段通不通直接决定「同步有没有戏」, 必须常驻可见而不是藏在
+// 设置页深处。只有 required (桌面版 + 走网段中心) 时才显示 —— 自建/Docker 用不到。
+// 异常时卡片里给「一键修复」: 校验本地文件 → 缺/坏重下 → 齐了重连。
+function MeshBadge({ className }: { className?: string }) {
+  const qc = useQueryClient()
+  const { anchorRef, popRef, pos, open, close, cancelClose } = useHoverPopover<HTMLButtonElement>()
+  const { data: mesh } = useQuery({
+    queryKey: QK.meshStatus,
+    queryFn: api.meshStatus,
+    staleTime: 10_000,
+    // 下载中快轮询 (进度条要动), 其余 15s —— 与设置页一致。
+    refetchInterval: q => (q.state.data?.downloading ? 1_000 : 15_000),
+    retry: 0,
+  })
+  const repair = useMutation({
+    mutationFn: () => api.meshRepair(),
+    onSuccess: () => qc.invalidateQueries({ queryKey: QK.meshStatus }),
+    onError: e => toast((e as Error).message || '修复失败', 'error'),
+  })
+
+  if (!mesh?.component_required) return null
+
+  const downloading = mesh.downloading
+  const error = mesh.download_error
+  const ready = mesh.connected
+  const level = downloading ? 'loading' : ready ? 'ok' : 'bad'
+  const label = downloading ? '下载组件…'
+    : ready ? '已连接'
+    : !mesh.component_installed ? '缺组件'
+    : !mesh.core_present ? '缺组件'
+    : !mesh.core_running ? '未启动'
+    : '未连通'
+  const dotCls = level === 'ok' ? 'bg-bear' : level === 'loading' ? 'bg-accent animate-pulse' : 'bg-danger'
+  const labelCls = level === 'ok' ? 'text-secondary' : level === 'loading' ? 'text-accent' : 'text-danger'
+  // 收尾：失败的下一步说明。优先用最近一次建网 detail, 否则按下发状态给。
+  const hint = error || mesh.detail
+    || (!mesh.core_running ? '组网进程未运行，点「检查并修复」重新拉起。'
+      : '数据网段未接通，点「检查并修复」重新连接。')
+
+  return (
+    <>
+      <button
+        ref={anchorRef}
+        type="button"
+        aria-label={`数据网络 ${label}，点击查看并修复`}
+        onMouseEnter={open}
+        onMouseLeave={close}
+        onFocus={open}
+        onBlur={close}
+        onKeyDown={e => { if (e.key === 'Escape') close() }}
+        className={cn('group text-left flex items-center gap-2 overflow-hidden transition-colors duration-150 hover:text-foreground', className)}
+      >
+        <Network className="h-[12px] w-[12px] shrink-0 text-muted group-hover:text-foreground transition-colors" />
+        <span className="text-[10px] text-secondary group-hover:text-foreground transition-colors">数据网络</span>
+        <span className={cn('ml-auto text-[10px] font-mono leading-none shrink-0', labelCls)}>{label}</span>
+        <span className={cn('h-1.5 w-1.5 rounded-full shrink-0', dotCls)} />
+      </button>
+      {pos && (
+        <div
+          ref={popRef}
+          className="fixed z-50 -translate-y-1/2 pl-3"
+          style={{ left: pos.left, top: pos.top }}
+          onMouseEnter={cancelClose}
+          onMouseLeave={close}
+        >
+          <motion.div
+            initial={{ opacity: 0, x: -6 }}
+            animate={{ opacity: 1, x: 0 }}
+            transition={{ duration: 0.15, ease: [0.16, 1, 0.3, 1] }}
+            className="w-64 rounded-md border border-border bg-surface py-2.5 pl-3 pr-3.5 shadow-2xl shadow-scrim/40"
+          >
+            <div className="mb-2 flex items-center justify-between">
+              <span className="flex items-center gap-1.5 text-xs font-medium text-foreground">
+                <Network className="h-3.5 w-3.5 text-accent" />
+                数据网络
+              </span>
+              <span className={cn('text-[10px] font-mono font-bold', labelCls)}>{label}</span>
+            </div>
+
+            {downloading ? (
+              <div className="space-y-1.5 border-t border-border/60 pt-2">
+                <div className="h-1 w-full overflow-hidden rounded-full bg-border">
+                  <div className="h-full bg-accent transition-[width] duration-300" style={{ width: `${mesh.progress}%` }} />
+                </div>
+                <div className="text-[11px] text-muted">正在下载运行组件 {mesh.progress}%</div>
+              </div>
+            ) : ready ? (
+              <div className="border-t border-border/60 pt-2 text-[11px] text-muted">
+                数据网段已接通，同步与策略生成可正常使用。
+              </div>
+            ) : (
+              <div className="space-y-2 border-t border-border/60 pt-2">
+                <p className="text-[11px] leading-relaxed text-muted">{hint}</p>
+                <button
+                  type="button"
+                  onClick={() => repair.mutate()}
+                  disabled={repair.isPending}
+                  className="flex h-7 w-full items-center justify-center gap-1.5 rounded-md bg-accent px-3 text-[11px] font-medium text-accent-foreground transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  {repair.isPending ? <Loader2 className="h-3 w-3 animate-spin" /> : <Wrench className="h-3 w-3" />}
+                  {repair.isPending ? '修复中…' : '检查并修复'}
+                </button>
+                {repair.data && !repair.data.ok && (
+                  <p className="text-[10px] leading-relaxed text-danger">{repair.data.detail}</p>
+                )}
+              </div>
+            )}
+
+            <div className="mt-2 border-t border-border/60 pt-1.5 text-[10px] text-muted">
+              数据同步前会自动校验网段连通
             </div>
           </motion.div>
         </div>
@@ -1020,6 +1152,7 @@ export function Layout() {
               className="toc-rowline"
             />
             <span>沪深京<b>{universeCount != null ? universeCount.toLocaleString('zh-CN') : '—'}</b></span>
+            <MeshBadge className="toc-rowline" />
             {/* 版本行: 有新版本时把版本号换成「→ 新版本号」并挂下载图标。
                 只放图标不写版本号, 用户看不出「新版本是哪个」, 还得点进去猜。
                 点击开应用内弹窗看更新内容并直接下载 —— 不跳 GitHub (国内访问不了)。 */}

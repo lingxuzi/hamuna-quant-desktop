@@ -178,3 +178,27 @@ def test_install_async_dedup(monkeypatch):
 
         time.sleep(0.02)
     assert cd.status()["downloading"] is False
+
+
+def test_verify_flags_truncated_and_missing(monkeypatch, tmp_path):
+    """verify 是「一键修复」的判据: 文件在但为空 / 缺执行位都要能判出来。"""
+    monkeypatch.setattr(cd.sys, "platform", "linux")
+    monkeypatch.setattr(cd, "component_dir", lambda: tmp_path / "c")
+    d = tmp_path / "c"
+    d.mkdir()
+
+    ok, reason = cd.verify()
+    assert not ok and "缺少文件" in reason
+
+    core = d / "easytier-core"
+    core.write_bytes(b"")  # 下载中断留下的空壳
+    ok, reason = cd.verify()
+    assert not ok and "文件损坏" in reason
+
+    core.write_bytes(b"\x7fELF")
+    core.chmod(0o644)  # zip 解压常见: 丢了可执行位
+    ok, reason = cd.verify()
+    assert not ok and "执行权限" in reason
+
+    core.chmod(0o755)
+    assert cd.verify() == (True, "")

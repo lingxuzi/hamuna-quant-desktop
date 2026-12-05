@@ -70,6 +70,29 @@ def installed() -> bool:
     return all((d / name).is_file() for name in required_files())
 
 
+def verify() -> tuple[bool, str]:
+    """检查已装文件是否完整（「一键修复」的第一步）。
+
+    installed() 只看文件在不在，看不出截断/换源失败留下的空壳。这里额外要求
+    非空，且非 Windows 上 core 保留可执行位（zip 解压/手工拷贝常丢）。
+    不比对 sha256: 清单只在下载时取，离线修复场景取不到，硬要求会让
+    「文件明明能用」的情况被误判。
+    """
+    d = component_dir()
+    files = required_files()
+    missing = [n for n in files if not (d / n).is_file()]
+    if missing:
+        return False, f"缺少文件: {', '.join(missing)}"
+    empty = [n for n in files if (d / n).stat().st_size == 0]
+    if empty:
+        return False, f"文件损坏: {', '.join(empty)}"
+    if platform_key() != "windows":
+        core = d / _CORE_NAME[platform_key()]
+        if not os.access(core, os.X_OK):
+            return False, "核心文件缺少执行权限"
+    return True, ""
+
+
 def _required() -> bool:
     """是否应该提示用户下载 —— 只有「桌面版 + 走网段中心」才需要。
 

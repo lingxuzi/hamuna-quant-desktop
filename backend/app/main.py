@@ -113,6 +113,13 @@ async def _application_lifespan(app: FastAPI):
 
     node_agent.start()
 
+    # 管理员下发的默认 AI 端点: 后台拉一次, 用户自定义过则不覆盖。
+    # 未登录 (无 center_api_key) 时 sync_async 直接返回, 登录后 auth 层再补一次。
+    from app.plugins.center.provider import center_token
+    from app.services import default_llm
+
+    default_llm.sync_async(center_token())
+
     # 同步路由线程池容量: Starlette 默认 40, 本地多标签页/自动刷新与长计算
     # 路由并存时容易排队。调大只影响空闲线程上限 (按需创建), 无常驻代价。
     try:

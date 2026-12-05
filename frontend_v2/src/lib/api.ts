@@ -3036,6 +3036,14 @@ export const api = {
     request<{ ok: boolean; detail: string }>('/api/mesh/component/install', {
       method: 'POST',
     }),
+  /** 一键修复: 校验文件 → 缺/坏就重下 → 文件齐了则重连。
+   *  action 决定前端接下来轮询下载进度还是看连通状态。 */
+  meshRepair: () =>
+    // 走重连路径时要等 TUN 起来 (最长约 60s), 同 meshReconnect 放宽。
+    request<{ ok: boolean; action: 'none' | 'download' | 'reconnect' | 'login'; detail: string }>(
+      '/api/mesh/repair',
+      { method: 'POST', timeoutMs: 90_000 },
+    ),
 
   // ===== Auth (访问认证) =====
   // mode: 'center' = 账号由 team 数据中心管理; 'local' = 本地密码
