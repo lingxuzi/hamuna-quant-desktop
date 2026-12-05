@@ -31,3 +31,9 @@ services:
       # Windows PowerShell/CMD 下 HOME 常未设置, 可通过 .env 里 CODEX_HOME_HOST 覆盖。
       - ${CODEX_HOME_HOST:-${HOME}/.codex}:/root/.codex:ro
     restart: unless-stopped
+    # 容器 stdout 也是日志文件: 默认 json-file 无上限, 长期挂机会吃满磁盘。
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "3"

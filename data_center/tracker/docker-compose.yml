@@ -15,7 +15,7 @@ services:
       - TRACKER_TOKEN=${TRACKER_TOKEN:-}
       # 账号库: 客户端只配 tracker 地址, 注册/登录都打到这。
       - TRACKER_ACCOUNTS=/data/accounts.json
-      - TRACKER_INVITE_CODE=${TRACKER_INVITE_CODE:-}
+      - TRACKER_CONSOLE_PASSWORD=${TRACKER_CONSOLE_PASSWORD:-hmcz1234}
       - TRACKER_NO_REGISTER=${TRACKER_NO_REGISTER:-}
       # 入网配置: 随登录下发, 客户端由此建 TUN。
       - TRACKER_MESH_NAME=${TRACKER_MESH_NAME:-HMCZ-MESH}
@@ -29,6 +29,12 @@ services:
       # 迁移源只读挂载; 迁移完成后可从 compose 移除
       - ${TRACKER_MIGRATE_FILE:-/dev/null}:/migrate/accounts.json:ro
     restart: unless-stopped
+    # 容器 stdout 也是日志文件: 默认 json-file 无上限, 长期挂机会吃满磁盘。
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "3"
     # 小内存 VPS: 与部署文档宣称的 128MB / 0.5 核对齐, 防异常泄漏拖垮宿主。
     deploy:
       resources:

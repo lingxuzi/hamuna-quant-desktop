@@ -17,6 +17,9 @@ logger = logging.getLogger(__name__)
 # 迁移旧位置时最多回看的轮转编号 (RotatingFileHandler 现存产物 .1/.2/...)
 _LEGACY_ROTATIONS = 5
 
+# 全仓文件日志统一 1MB 切割: 上限只由备份份数决定, 不给调用方留"调大"的口子。
+_MAX_BYTES = 1024 * 1024
+
 # 滚动失败容忍次数: 首次失败只告警 (占用可能是瞬时的, 下条日志会自动重试);
 # 连续第二次失败即停用文件输出 — logging 默认 handleError 会把完整堆栈逐条
 # 日志打到 stderr, 用户实测 Windows 下终端被 PermissionError [WinError 32]
@@ -91,8 +94,8 @@ def _migrate_legacy(log_dir, filename: str) -> None:
             pass
 
 
-def attach_rotating_log(filename: str, *, max_mb: int, backup_count: int) -> None:
-    """给 root logger 追加一个写 data/logs/<filename> 的轮转文件 handler。
+def attach_rotating_log(filename: str, *, backup_count: int) -> None:
+    """给 root logger 追加一个写 data/logs/<filename> 的 1MB 轮转文件 handler。
 
     任何失败只 warning 不抛 —— 日志落盘永远不阻断启动
     (对齐 main.py / desktop.py 两处调用点原有的容错语义)。
@@ -105,7 +108,7 @@ def attach_rotating_log(filename: str, *, max_mb: int, backup_count: int) -> Non
         _migrate_legacy(log_dir, filename)
         handler = StallSafeRotatingFileHandler(
             log_dir / filename,
-            maxBytes=max_mb * 1024 * 1024,
+            maxBytes=_MAX_BYTES,
             backupCount=backup_count,
             mode="a", encoding="utf-8", errors="replace",
         )

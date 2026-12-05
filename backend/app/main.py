@@ -91,7 +91,7 @@ logger = logging.getLogger(__name__)
 if not getattr(sys, "frozen", False):
     from app.logfile import attach_rotating_log
 
-    attach_rotating_log("backend.log", max_mb=10, backup_count=3)
+    attach_rotating_log("backend.log", backup_count=3)
 
 
 @asynccontextmanager

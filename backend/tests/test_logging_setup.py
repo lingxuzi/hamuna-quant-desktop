@@ -36,7 +36,7 @@ def test_attaches_rotating_handler_and_migrates_legacy(data_dir, no_leaked_handl
     (data_dir / "backend.log").write_text("old-main", encoding="utf-8")
     (data_dir / "backend.log.1").write_text("old-rot", encoding="utf-8")
 
-    attach_rotating_log("backend.log", max_mb=10, backup_count=3)
+    attach_rotating_log("backend.log", backup_count=3)
 
     # 旧文件被搬进 logs/, 内容不丢
     assert (data_dir / "logs" / "backend.log").read_text(encoding="utf-8") == "old-main"
@@ -47,12 +47,12 @@ def test_attaches_rotating_handler_and_migrates_legacy(data_dir, no_leaked_handl
     handlers = [h for h in logging.getLogger().handlers if isinstance(h, RotatingFileHandler)]
     assert handlers
     added = handlers[-1]
-    assert added.maxBytes == 10 * 1024 * 1024
+    assert added.maxBytes == 1024 * 1024  # 全仓统一 1MB
     assert added.backupCount == 3
 
 
 def test_no_legacy_files_starts_fresh(data_dir, no_leaked_handlers):
-    attach_rotating_log("desktop.log", max_mb=10, backup_count=5)
+    attach_rotating_log("desktop.log", backup_count=5)
     # RotatingFileHandler 构造即以追加模式打开目标文件
     assert (data_dir / "logs" / "desktop.log").exists()
     assert not (data_dir / "desktop.log").exists()
@@ -64,7 +64,7 @@ def test_existing_target_not_overwritten(data_dir, no_leaked_handlers):
     (data_dir / "logs" / "backend.log").write_text("new", encoding="utf-8")
     (data_dir / "backend.log").write_text("old", encoding="utf-8")
 
-    attach_rotating_log("backend.log", max_mb=10, backup_count=3)
+    attach_rotating_log("backend.log", backup_count=3)
 
     assert (data_dir / "logs" / "backend.log").read_text(encoding="utf-8") == "new"
     assert (data_dir / "backend.log").read_text(encoding="utf-8") == "old"
@@ -78,7 +78,7 @@ def test_unwritable_data_dir_only_warns(tmp_path, monkeypatch, caplog, no_leaked
 
     before_count = len(logging.getLogger().handlers)
     with caplog.at_level(logging.WARNING):
-        attach_rotating_log("backend.log", max_mb=10, backup_count=3)
+        attach_rotating_log("backend.log", backup_count=3)
 
     assert "文件日志初始化失败" in caplog.text
     assert len(logging.getLogger().handlers) == before_count
@@ -91,7 +91,7 @@ def test_rollover_degrades_to_copy_and_truncate(data_dir, no_leaked_handlers, mo
     """rename 被占用 (WinError 32 场景) → copy-and-truncate 兜底, 滚动仍完成。"""
     import app.logfile as logfile
 
-    attach_rotating_log("backend.log", max_mb=1, backup_count=1)
+    attach_rotating_log("backend.log", backup_count=1)
     handler = [h for h in logging.getLogger().handlers
                if isinstance(h, logfile.StallSafeRotatingFileHandler)][-1]
     handler.maxBytes = 60  # 小阈值便于触发滚动
@@ -119,7 +119,7 @@ def test_persistent_rotate_failure_disables_handler(data_dir, no_leaked_handlers
     后续日志不再逐条刷堆栈。"""
     import app.logfile as logfile
 
-    attach_rotating_log("backend.log", max_mb=1, backup_count=1)
+    attach_rotating_log("backend.log", backup_count=1)
     handler = [h for h in logging.getLogger().handlers
                if isinstance(h, logfile.StallSafeRotatingFileHandler)][-1]
     handler.maxBytes = 60

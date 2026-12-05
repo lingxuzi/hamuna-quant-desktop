@@ -43,6 +43,12 @@ services:
       # 可写状态卷: 只放账号库 (0600)。与 data/ 分离, 免得只读挂载冲突。
       - ${CENTER_STATE_DIR:?CENTER_STATE_DIR 未设置}:/state
     restart: unless-stopped
+    # 容器 stdout 也是日志文件: 默认 json-file 无上限, 长期挂机会吃满磁盘。
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "3"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3020/healthz"]
       interval: 30s
@@ -65,6 +71,12 @@ services:
       # 读写: ingest 是唯一写 data/ 的组件 (取数落盘 + 实时快照)
       - ${DATA_DIR:?DATA_DIR 未设置}:/data
     restart: unless-stopped
+    # 容器 stdout 也是日志文件: 默认 json-file 无上限, 长期挂机会吃满磁盘。
+    logging:
+      driver: json-file
+      options:
+        max-size: 1m
+        max-file: "3"
     healthcheck:
       # slim 镜像无 curl/wget, 用 python 探实时服务端口
       test: ["CMD-SHELL", "uv run python -c \"import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:3019/healthz', timeout=3).status==200 else 1)\""]

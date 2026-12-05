@@ -230,7 +230,7 @@ def _guard_streams() -> None:
 
 
 def _setup_logging() -> None:
-    """配置日志落盘到 data/logs/desktop.log (10MB×5 切割)。
+    """配置日志落盘到 data/logs/desktop.log (1MB×5 切割)。
 
     背景: spec 里 console=False (桌面应用不弹黑窗), 导致 logging 默认输出的
     stderr 被吞掉 —— 启动期任何异常用户都看不到, 表现为「双击一闪退出、查无日志」。
@@ -240,7 +240,7 @@ def _setup_logging() -> None:
     """
     from app.logfile import attach_rotating_log
 
-    attach_rotating_log("desktop.log", max_mb=10, backup_count=5)
+    attach_rotating_log("desktop.log", backup_count=5)
 
 
 def _show_crash(title: str, text: str) -> None:
