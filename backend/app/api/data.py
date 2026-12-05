@@ -151,15 +151,29 @@ def repair_integrity(body: IntegrityRepairIn, request: Request) -> dict:
     ), repair=True)
 
 # 表统计仍沿用 TTL + 写入事件失效; 请求只返回快照, 重统计由单个后台线程执行。
+# 重算代价高的键: 视图是 glob (2429 分区/表), 每次 count(*) 都要重开全部
+# parquet footer, 单表数百毫秒。TTL 放宽到 5 分钟, 让同一批读尽量命中 ——
+# 新鲜度主要靠写入后的 invalidate, TTL 只兜「不走失效路径的写」(实时行情合并
+# 日K/指数分区, quote_service 不调 invalidate)。
+# 另有 _data_pipeline_busy 在同步/预热期间整批跳过重算。
+_SLOW_KEYS = frozenset({
+    "daily", "enriched", "index_daily", "index_enriched",
+    "etf_daily", "etf_enriched", "adj_factor",
+})
+# storage 单列在外: 它不在 _TABLE_TTLS 里, 固定 5 分钟 (目录遍历 ~100ms)。
+_SLOW_TTL = 300.0
+
 _TABLE_TTLS = {
-    name: 120.0 if name == "minute" else 30.0
+    name: (_SLOW_TTL if name in _SLOW_KEYS else 120.0 if name == "minute" else 30.0)
     for name in (
         "daily", "enriched", "index_daily", "index_enriched", "index_instruments",
         "etf_daily", "etf_enriched", "etf_instruments", "minute", "adj_factor",
         "instruments", "financials",
     )
 }
-_status_cache = DataStatusCache({**_TABLE_TTLS, "storage": 60.0, "last_runs": float("inf")})
+_status_cache = DataStatusCache(
+    {**_TABLE_TTLS, "storage": _SLOW_TTL, "last_runs": float("inf")}
+)
 
 
 def invalidate_data_cache(table: str | None = None, *, discard_stale: bool = False) -> None:
@@ -677,10 +691,23 @@ def _load_last_runs() -> dict[str, str | None]:
 
 
 def _data_pipeline_busy(request: Request) -> bool:
-    """同步任务运行中或指标预热未完成 — /status 的重聚合应退化为纯缓存读。"""
+    """有写入方在跑 — /status 的慢统计应退化为纯缓存读。
+
+    除管道 job 外还要看两条不占 run slot 的写入方: 财务同步 (自有线程) 与
+    分钟实时增量。它们同样在写 parquet, 期间抢一次 1.6s 的全表 count 既是
+    白读 (几秒后又过期) 又和写入方抢 DuckDB 读锁。
+    """
     if not getattr(request.app.state, "indicators_ready", True):
         return True
-    return job_store.active_status() in ("pending", "running")
+    if job_store.active_status() in ("pending", "running"):
+        return True
+    fs = getattr(request.app.state, "financial_scheduler", None)
+    if fs is not None and getattr(fs, "is_syncing", False):
+        return True
+    # 直接看守护线程, 不走 status(): 后者读偏好文件 + 探交易日, 而这个函数在
+    # 刷新线程里每个 loader 前都会调一次。
+    thread = getattr(getattr(request.app.state, "minute_refresh", None), "_thread", None)
+    return thread is not None and thread.is_alive()
 
 
 @router.get("/status")
@@ -704,7 +731,10 @@ async def status(request: Request) -> dict:
     loaders = {name: lambda fetch=fetch: fetch(repo) for name, fetch in aggregates.items()}
     loaders["storage"] = lambda: _compute_storage(repo.store.data_dir)
     loaders["last_runs"] = _load_last_runs
-    snapshot = _status_cache.snapshot(loaders, is_busy=lambda: _data_pipeline_busy(request))
+    snapshot = _status_cache.snapshot(
+        loaders,
+        is_busy=lambda: _data_pipeline_busy(request),
+    )
     last_runs = snapshot.pop("last_runs") or {
         "last_instruments_run": None, "last_pipeline_run": None,
     }

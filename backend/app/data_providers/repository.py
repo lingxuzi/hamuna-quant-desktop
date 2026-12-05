@@ -232,6 +232,12 @@ class DataStore:
                 self.db.execute(f"SET threads = {settings.duckdb_threads}")
             if settings.duckdb_memory_limit:
                 self.db.execute(f"SET memory_limit = '{settings.duckdb_memory_limit}'")
+            # 视图是 glob (2429 分区/表, 全库 1.5 万文件): 每次 count(*) 都要重开
+            # 全部 parquet footer。缓存的是「文件 → 元数据」不是数据, 内存增量 KB 级。
+            # 实测状态页 4 张慢表交替开关 6 轮: 中位 852ms -> 511ms (-40%)。
+            # 分区被原子替换后 footer 可能对不上 —— 默认的 VALIDATE_ALL 会用
+            # size+mtime 校验, 不额外设置。
+            self.db.execute("SET GLOBAL parquet_metadata_cache = true")
         except Exception as e:  # noqa: BLE001 — 资源限制失败不应阻塞启动
             logger.warning("DuckDB 资源限制设置失败 (保持默认): %s", e)
 

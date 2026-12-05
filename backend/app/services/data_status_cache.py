@@ -37,13 +37,19 @@ class DataStatusCache:
         *,
         is_busy: Callable[[], bool],
     ) -> dict[str, Any]:
+        """读快照; 过期的键交给单个后台线程重算。
+
+        有写入方在跑 (is_busy) 时整批都不刷新 —— 期间重算既是白读 (几秒后又
+        过期), 又和写入方抢 DuckDB 读锁。请求拿到旧值 + stats_pending, 前端跟到
+        pending 消失为止 (DataPage refetchInterval)。
+        """
         busy = is_busy()
         worker = None
         with self._lock:
             now = time.monotonic()
             due = {key: self._versions[key] for key in loaders if now >= self._expires[key]}
             result = {key: self._values[key] for key in loaders}
-            result["stats_pending"] = busy or bool(due)
+            result["stats_pending"] = bool(due)
             if due and not busy and self._thread is None:
                 worker = threading.Thread(
                     target=self._refresh,
