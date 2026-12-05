@@ -2,12 +2,13 @@ import React from 'react'
 import ReactDOM from 'react-dom/client'
 import { RouterProvider } from 'react-router-dom'
 import { MotionConfig } from 'framer-motion'
-import { QueryClient, QueryCache } from '@tanstack/react-query'
+import { QueryClient, QueryCache, QueryClientProvider } from '@tanstack/react-query'
 import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client'
 import { initializeFrontendExtensions } from './extensions/bootstrap'
 import { installTspExtBridge, loadRuntimePageExtensions } from './extensions/runtime'
 import { stockPreviewUi } from './lib/stockPreviewStore'
 import { api, ApiError } from './lib/api'
+import { ComponentSetupGate, preflightComponentSetup } from './components/ComponentSetupDialog'
 import { retryDelay } from './lib/refreshPolicy'
 import { QK } from './lib/queryKeys'
 import { cn } from './lib/cn'
@@ -88,6 +89,24 @@ async function bootstrap() {
   installTspExtBridge({ api, QK, cn, format, ui: stockPreviewUi })
   // 运行时页面插件: 必须在 router 模块求值(finalize + 建路由表)之前挂载
   await loadRuntimePageExtensions()
+
+  const root = ReactDOM.createRoot(document.getElementById('root')!)
+  // 运行组件预检必须早于登录硬守卫: 登录成功后立刻开始同步数据, 那时才发现
+  // 缺运行组件已经太晚 (同步会一路超时)。需要下载就先渲染阻塞页, 装齐或用户
+  // 选择稍后再进, 再走下面的登录判定。
+  if (await preflightComponentSetup()) {
+    // 门禁页也要发请求, 必须包一层 Provider —— 持久化那层不用 (下载进度不该落盘)
+    root.render(
+      <QueryClientProvider client={queryClient}>
+        <ComponentSetupGate onReady={() => void continueBoot(root)} />
+      </QueryClientProvider>,
+    )
+    return
+  }
+  await continueBoot(root)
+}
+
+async function continueBoot(root: ReactDOM.Root) {
   // 硬守卫: 首次必须登录。未认证 (且不在登录页) 直接跳 /login, 避免先渲染外壳
   // 再靠接口 401 跳转造成的首屏闪现。center 模式后端口禁下必然需要登录。
   // 状态查询失败 (中心不可达等) 也跳 /login, 由 Auth 页显示错误并兜底。
@@ -108,7 +127,7 @@ async function bootstrap() {
   }
 
   const { router } = await import('./router')
-  ReactDOM.createRoot(document.getElementById('root')!).render(
+  root.render(
     <React.StrictMode>
       <PersistQueryClientProvider
         client={queryClient}

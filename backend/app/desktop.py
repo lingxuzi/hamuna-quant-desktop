@@ -131,6 +131,16 @@ def _bootstrap_mesh() -> None:
     """
     from app.mesh_bootstrap import ensure_mesh_async
     from app.plugins.center.provider import center_token
+    from app.services import component_download
+
+    # 每次启动都记一行组件判定 —— 「覆盖安装后不提示下载」这类现场只看症状
+    # 分不清是 required=False (配了直连中心) 还是 installed=True (旧组件还在),
+    # 三个值摆进日志即可定位。
+    comp = component_download.status()
+    logger.info(
+        "网段: 组件 required=%s installed=%s core=%s",
+        comp["required"], comp["installed"], component_download.component_dir(),
+    )
 
     token = center_token()
     if not token:

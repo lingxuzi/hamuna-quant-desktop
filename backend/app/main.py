@@ -703,6 +703,11 @@ _AUTH_WHITELIST_EXACT = (
     # 一次性票据, 端点内校验 (api/events.py); POST /api/events/ticket 不在
     # 白名单, 仍走网关 Bearer 通道
     "/api/events",
+    # 运行组件状态与下载: 必须在登录之前可用 —— 桌面版组件没装就登不上网段,
+    # 而登录后立刻要同步数据, 那时才发现缺组件已经晚了。两个端点都在
+    # api/routes.py 内按来源 IP 限定本机/内网, 公网请求自行 403。
+    "/api/mesh/status",
+    "/api/mesh/component/install",
 )
 
 

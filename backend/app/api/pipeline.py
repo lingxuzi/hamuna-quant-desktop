@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 
 from app.api.data import invalidate_storage_cache
 from app.jobs import daily_pipeline
+from app.services import mesh_gate
 from app.services.pipeline_jobs import (
     JobCancelledError,
     job_store,
@@ -67,6 +68,9 @@ async def _submit_job(repo, quote_service, make_run, *, long_running: bool = Fal
 
     long_running: 是否按长任务取卡死阈值 (默认 1800s 而非 1200s)。
     """
+    # 网段门禁: 没接通就不建任务 (所有走本函数的同步端点共用这一处)。
+    mesh_gate.require_mesh()
+
     # 检测卡死的 running job (如 reload 后孤儿 task / 网络读无限阻塞)。
     # reap_stale 会在 /run 和 /jobs/{id} 轮询端点都调用,保证卡死后能自愈。
     job_store.reap_stale()

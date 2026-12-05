@@ -22,7 +22,7 @@ from app.price_limits import (
     parse_listing_date,
     price_limit_pct,
 )
-from app.services import kline_sync, minute_adjust, trading_day
+from app.services import kline_sync, mesh_gate, minute_adjust, trading_day
 
 logger = logging.getLogger(__name__)
 
@@ -1323,6 +1323,7 @@ def sync_symbol(
     days: int = Query(250, ge=10, le=2000),
 ):
     """手动触发单股同步(Free 用户在 K 线页用)。"""
+    mesh_gate.require_mesh()
     repo = request.app.state.repo
     capset = request.app.state.capabilities
     zero: list[str] = []
@@ -1339,6 +1340,7 @@ def sync_batch(
     symbols: list[str],
     days: int = Query(250, ge=10, le=2000),
 ):
+    mesh_gate.require_mesh()
     repo = request.app.state.repo
     capset = request.app.state.capabilities
     zero: list[str] = []
@@ -1410,6 +1412,8 @@ async def trigger_minute_sync(
 
     from app.api.data import invalidate_storage_cache
     from app.services import watchlist
+
+    mesh_gate.require_mesh()
     from app.services.pipeline_jobs import (
         JobCancelledError,
         job_store,
@@ -1520,6 +1524,8 @@ async def sync_minute_single(request: Request, body: dict):
     用于个股分时图"获取数据"按钮: 本地无数据时单独拉取并持久化。
     """
     from app.services.preferences import get_minute_sync_days
+
+    mesh_gate.require_mesh()
 
     symbol = body.get("symbol", "").strip()
     if not symbol:
@@ -1662,6 +1668,7 @@ async def extend_history(request: Request):
     """
     import asyncio
     import traceback as _tb
+    mesh_gate.require_mesh()
     try:
         body = await request.json()
         value = body.get("value")
@@ -1745,6 +1752,7 @@ async def repair_daily(request: Request):
     import asyncio
     import traceback as _tb
     from datetime import date as _date
+    mesh_gate.require_mesh()
     try:
         body = await request.json()
         raw = body.get("start_date")

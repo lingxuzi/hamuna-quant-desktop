@@ -1085,8 +1085,11 @@ def _run_tracked(fn, job_label: str) -> bool:
 
     单飞: 若已有活跃(pending∨running)任务(手动同步中), 本次调度直接跳过, 不并发。
     重任务执行槽: 再挡一层僵尸并发(reap 后线程仍活时不得并行写 parquet)。
+    网段门禁: 没接通直接跳过本轮 (定时任务不抛 HTTPException, 只记日志;
+    下一轮 cron 会再试)。
     返回 True 仅表示任务已成功并且执行槽已释放。
     """
+    from app.services import mesh_gate
     from app.services.pipeline_jobs import (
         JobCancelledError,
         job_store,
@@ -1094,6 +1097,11 @@ def _run_tracked(fn, job_label: str) -> bool:
         run_with_capacity,
         try_acquire_run_slot,
     )
+
+    mesh_block = mesh_gate.blocked_reason()
+    if mesh_block is not None:
+        logger.warning("scheduled %s 跳过: %s", job_label, mesh_block)
+        return False
 
     job_id, is_new = job_store.create()
     if not is_new:

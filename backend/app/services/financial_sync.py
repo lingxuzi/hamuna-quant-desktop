@@ -376,8 +376,13 @@ class FinancialScheduler:
                 if not self._running:
                     break
 
+                from app.services import mesh_gate
+
                 if not preferences.get_financial_sync_enabled():
                     logger.info("FinancialScheduler: 自动同步已关闭, 本轮跳过")
+                elif (mesh_block := mesh_gate.blocked_reason()) is not None:
+                    # 网段没接通时拉取只会超时, 等下一轮 (7 天后) 再试。
+                    logger.warning("FinancialScheduler: 网段未接通, 本轮跳过: %s", mesh_block)
                 else:
                     for name, fn in (("metrics", sync_metrics), ("shares", sync_shares)):
                         try:

@@ -128,9 +128,9 @@ def scan_integrity(body: IntegrityScanIn, request: Request) -> dict:
 @router.post("/integrity/repair")
 def repair_integrity(body: IntegrityRepairIn, request: Request) -> dict:
     from app.data_providers import custom
+    from app.data_providers.capabilities import Cap
     from app.services import preferences
     from app.services.integrity_check import latest_report, run_repair
-    from app.data_providers.capabilities import Cap
 
     state = request.app.state
     report = latest_report(state.repo.store.data_dir)
@@ -142,6 +142,10 @@ def repair_integrity(body: IntegrityRepairIn, request: Request) -> dict:
     custom_daily = custom.provider_has_dataset(provider, "daily")
     if not custom_daily and not state.capabilities.has(Cap.KLINE_DAILY_BATCH):
         raise HTTPException(status_code=403, detail="当前日K数据源不可用, 请先检查数据源配置")
+    # 修补会拉上游数据; 自检 (scan) 只读本地, 不拦。
+    from app.services import mesh_gate
+
+    mesh_gate.require_mesh()
     return _start_integrity_job(request, lambda progress: run_repair(
         state.repo, state.capabilities, body.report_id, on_progress=progress,
     ), repair=True)

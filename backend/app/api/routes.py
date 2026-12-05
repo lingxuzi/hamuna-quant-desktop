@@ -3,12 +3,25 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Request
 
 from app import __version__
 from app.data_providers.capabilities import detect_capabilities
 
 router = APIRouter()
+
+
+def _require_local(request: Request) -> None:
+    """这两个端点在认证白名单里 (登录前要能下载组件), 所以必须自己按来源限本机/内网。
+
+    桌面版后端监听 0.0.0.0 让网段邻居能连做种端点, 不限来源的话同网段任何人都能
+    触发 25MB 下载。反向代理场景下真实客户端由 auth._client_ip 还原 (仅当直连
+    peer 可信时采信 X-Forwarded-For), 与其它白名单端点同一套判据。
+    """
+    from app.api import auth as auth_api
+
+    if not auth_api._is_local_network(auth_api._client_ip(request)):
+        raise HTTPException(status_code=403, detail="仅本机或内网可访问")
 
 
 def _read_cgroup_int(path: Path) -> int | None:
@@ -84,12 +97,13 @@ def capabilities() -> dict:
 
 
 @router.get("/api/mesh/status")
-def mesh_status() -> dict:
+def mesh_status(request: Request) -> dict:
     """网段接入状态 —— 建网失败在 UI 上可见, 而不是只写日志。
 
     connected 以「本机是否真有 10.144.x 地址」为准 (实时探测), 不信上次结果:
     easytier-core 可能在两次调用之间崩掉。
     """
+    _require_local(request)
     from app import mesh_bootstrap
     from app.services import component_download
 
@@ -115,8 +129,9 @@ def mesh_status() -> dict:
 
 
 @router.post("/api/mesh/component/install")
-def mesh_component_install() -> dict:
+def mesh_component_install(request: Request) -> dict:
     """开始下载运行组件 (用户点「立即下载」)。后台下载, 用 status 轮询进度。"""
+    _require_local(request)
     from app.services import component_download
 
     if component_download.installed():

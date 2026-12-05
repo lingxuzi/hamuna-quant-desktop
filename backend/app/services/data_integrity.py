@@ -648,6 +648,13 @@ def launch_integrity_repair(
     except Exception:  # noqa: BLE001
         return None, False
 
+    from app.services import mesh_gate
+
+    mesh_block = mesh_gate.blocked_reason()
+    if mesh_block is not None:
+        logger.warning("integrity repair skipped: %s", mesh_block)
+        return None, False
+
     try:
         remaining = repair_backoff_remaining_s(repo.store.data_dir, start_date)
     except Exception:  # noqa: BLE001 — repo 形态异常时不因退避查询阻断修复

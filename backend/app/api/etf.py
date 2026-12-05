@@ -19,7 +19,7 @@ from pydantic import BaseModel, Field
 
 from app.data_providers.capabilities import Cap
 from app.market_time import cn_now
-from app.services import index_sync
+from app.services import index_sync, mesh_gate
 from app.services.pipeline_jobs import job_store
 
 logger = logging.getLogger(__name__)
@@ -35,6 +35,7 @@ class EtfSyncIn(BaseModel):
 @router.post("/sync_daily")
 async def sync_etf_daily(body: EtfSyncIn, request: Request) -> dict:
     """向前补拉 ETF 日K 历史 (后台任务), 返回 job_id 供前端轮询进度。"""
+    mesh_gate.require_mesh()
     repo = request.app.state.repo
     capset = request.app.state.capabilities
     if not capset.has(Cap.KLINE_DAILY_BATCH):

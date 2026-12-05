@@ -9,7 +9,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from app.data_providers.capabilities import Cap
-from app.services import ai_reports
+from app.services import ai_reports, mesh_gate
 from app.services.financial_analyzer import analyze_financials_stream
 from app.services.financial_sync import FINANCIAL_TABLES, get_financial_df
 from app.services.ndjson_heartbeat import with_heartbeat
@@ -148,6 +148,7 @@ def sync_table(request: Request, table: str):
     """
     capset = request.app.state.capabilities
     _require_financial(capset)
+    mesh_gate.require_mesh()
 
     valid_tables = {*FINANCIAL_TABLES, "all"}
     if table not in valid_tables:
