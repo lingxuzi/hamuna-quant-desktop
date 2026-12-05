@@ -161,7 +161,12 @@ def test_sync_adj_factor_etf_custom_empty_falls_back_to_default_source(tmp_path,
 
     from app.data_providers import custom as custom_sources
 
-    # 取数链 = 生效除权源 → 默认源(easytdx): 生效源对 ETF 空返回时走下一跳。
+    # 取数链 = 生效除权源 → 默认源: 生效源对 ETF 空返回时走下一跳。
+    # 默认源名来自注册表 default_provider_for (运行时才有 center 插件注册),
+    # 干净检出下为空串 → 链上只剩一跳 → 回退分支永远走不到。钉死默认源。
+    monkeypatch.setattr(
+        "app.data_providers.capabilities.default_provider_for", lambda _dataset: "center"
+    )
     monkeypatch.setattr(kline_sync.preferences, "get_data_provider", lambda _dataset: "fuyao")
     monkeypatch.setattr(
         custom_sources,

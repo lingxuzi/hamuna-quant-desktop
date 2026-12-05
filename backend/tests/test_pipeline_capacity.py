@@ -196,6 +196,11 @@ def test_api_jobs_wait_before_computing(
 
     monkeypatch.setattr(importlib.import_module(module_name), function_name, compute)
     monkeypatch.setattr(pipeline, "job_store", store)
+    # 分钟两个端点先过「分钟源是否可用」的 fail-closed 闸, 不可用直接 403,
+    # 根本到不了排队逻辑 —— 本用例只测「排队等槽」, 源可用性另有用例覆盖。
+    # 不钉死这里, 用例就依赖运行机已配置数据源: CI 干净检出没有 center 插件
+    # 注册 → 403 → 必挂。
+    monkeypatch.setattr(kline, "_minute_allowed", lambda _capset: True)
     monkeypatch.setattr("app.services.watchlist.symbols", lambda *args: [])
     monkeypatch.setattr(daily_pipeline, "_refresh_single_view", lambda *args: None)
     app = FastAPI()
