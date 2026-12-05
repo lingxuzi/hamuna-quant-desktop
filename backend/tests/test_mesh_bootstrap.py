@@ -40,6 +40,17 @@ def _as_platform(monkeypatch, platform: str) -> None:
     monkeypatch.setattr(mb, "sys", _SysProxy(real))
 
 
+def _fake_core(monkeypatch) -> None:
+    """假装 easytier-core 已就位且静态依赖齐全。
+
+    Windows 上 _missing_deps 看的是 core 同目录下有没有 Packet.dll /
+    wintun.dll; 用例里的假路径旁边当然没有 → ensure_mesh 直接短路成
+    「运行组件缺少文件」, 后面每条断言都歪。依赖一并挡掉。
+    """
+    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    monkeypatch.setattr(mb, "_missing_deps", lambda _core: [])
+
+
 def _cmd_parse_argv(arg_str: str) -> list[str]:
     """模拟 cmd.exe 对 `cmd /s /c <串>` 的解析, 返回它实际切出的参数。
 
@@ -217,14 +228,14 @@ def test_ensure_mesh_missing_dlls_before_spawn(monkeypatch, tmp_path):
 
 def test_ensure_mesh_no_key(monkeypatch):
     monkeypatch.setattr(mb, "_tun_present", lambda: False)
-    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    _fake_core(monkeypatch)
     r = mb.ensure_mesh("")
     assert not r.ok and "未登录" in r.detail
 
 
 def test_ensure_mesh_config_failure(monkeypatch):
     monkeypatch.setattr(mb, "_tun_present", lambda: False)
-    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    _fake_core(monkeypatch)
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: None)
     r = mb.ensure_mesh("key")
     assert not r.ok and "无法获取网段配置" in r.detail
@@ -232,7 +243,7 @@ def test_ensure_mesh_config_failure(monkeypatch):
 
 def test_ensure_mesh_elevation_cancelled(monkeypatch):
     monkeypatch.setattr(mb, "_tun_present", lambda: False)
-    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    _fake_core(monkeypatch)
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
     monkeypatch.setattr(mb, "_core_running", lambda: False)
     monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: False)
@@ -242,7 +253,7 @@ def test_ensure_mesh_elevation_cancelled(monkeypatch):
 
 def test_ensure_mesh_success(monkeypatch):
     state = {"n": 0}
-    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    _fake_core(monkeypatch)
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
     monkeypatch.setattr(mb, "_core_running", lambda: False)
     monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: True)
@@ -256,7 +267,7 @@ def test_ensure_mesh_reuses_running_core(monkeypatch):
     """已有 easytier-core 在跑时不再 spawn —— 两个进程抢同一个 dev_name 会互相踩死。"""
     spawned = []
     monkeypatch.setattr(mb, "_tun_present", lambda: False)
-    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    _fake_core(monkeypatch)
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
     monkeypatch.setattr(mb, "_core_running", lambda: True)
     monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: spawned.append(a) or True)
@@ -279,7 +290,7 @@ def test_ensure_mesh_async_does_not_block(monkeypatch):
 
 
 def test_ensure_mesh_timeout(monkeypatch):
-    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    _fake_core(monkeypatch)
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
     # 开发机上可能真有 easytier-core 常驻, 不钉死会走「复用已在跑的进程」分支。
     monkeypatch.setattr(mb, "_core_running", lambda: False)
@@ -297,7 +308,7 @@ def test_timeout_without_any_log_says_process_never_started(monkeypatch, tmp_pat
     日志有内容是「跑起来但连不上」, 一行没有是「压根没启动」(提权被拒 / 参数
     没传进提权进程)。两者处置完全不同, 混成一句超时现场无法判断。
     """
-    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    _fake_core(monkeypatch)
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
     monkeypatch.setattr(mb, "_core_running", lambda: False)
     monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: True)
@@ -320,7 +331,7 @@ def test_timeout_surfaces_probe_when_batch_ran(monkeypatch):
     这是最容易判错的一档: 进程确实启动了但参数不对 / easytier 立刻退出,
     只有 probe 能看出「参数传成了什么」。
     """
-    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    _fake_core(monkeypatch)
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
     monkeypatch.setattr(mb, "_core_running", lambda: False)
     monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: True)
@@ -350,7 +361,7 @@ def test_ensure_mesh_cleans_up_conf_file(monkeypatch, tmp_path):
 
     monkeypatch.setattr(mb, "_write_conf", spy_write)
     monkeypatch.setattr(mb, "_tun_present", lambda: False)
-    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    _fake_core(monkeypatch)
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
     monkeypatch.setattr(mb, "_core_running", lambda: False)
     monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: False)  # 失败分支
@@ -589,7 +600,7 @@ def test_timeout_detail_carries_easytier_log(monkeypatch, tmp_path):
         encoding="utf-8",
     )
     monkeypatch.setattr(mb, "_log_dir", lambda: log_dir)
-    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    _fake_core(monkeypatch)
     monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
     monkeypatch.setattr(mb, "_core_running", lambda: False)
     monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: True)
