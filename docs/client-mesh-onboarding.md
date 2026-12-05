@@ -29,10 +29,13 @@
   │       200 → {network_name, network_secret, peers, ipv4, mtu}
   │
   ├─4─ 写临时 toml（0600，落在 data/）→ 提权起 easytier-core
-  │       路径走 ET_ 环境变量（Windows 的 ArgumentList 按空格拼串会拆坏含空格路径）
-  │       Windows: Start-Process -Verb RunAs（UAC），经 run.cmd 重定向 stdout
-  │       macOS:   osascript ... with administrator privileges
-  │       Linux:   pkexec（无则 sudo -n）
+  │       Windows: 路径经 -ArgumentList 传（**不能用环境变量**：UAC 提权会在新
+  │                会话执行，环境块按提权令牌重建，调用方的 env 一个都到不了；
+  │                只传环境变量会导致进程根本没启动，日志为空、只剩 60s 超时）
+  │                经 run.cmd 重定向 stdout → console.log（easytier 立即失败时
+  │                文件日志是 0 字节，原因只在 stdout）
+  │       macOS:   osascript ... with administrator privileges（路径走 ET_ 环境变量）
+  │       Linux:   pkexec（无则 sudo -n，路径走 ET_ 环境变量）
   │
   ├─5─ 轮询等 TUN 出现 10.144.x 地址（60s 预算）
   │       已有 easytier-core 在跑时只等地址，不再起第二个进程

@@ -213,6 +213,28 @@ def test_ensure_mesh_timeout(monkeypatch):
     assert not r.ok and "超时" in r.detail
 
 
+def test_timeout_without_any_log_says_process_never_started(monkeypatch, tmp_path):
+    """一行日志都没有 = 提权进程根本没起来, 不能说成普通「超时」。
+
+    日志有内容是「跑起来但连不上」, 一行没有是「压根没启动」(提权被拒 / 参数
+    没传进提权进程)。两者处置完全不同, 混成一句超时现场无法判断。
+    """
+    monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
+    monkeypatch.setattr(mb, "_fetch_config", lambda _k: CFG)
+    monkeypatch.setattr(mb, "_core_running", lambda: False)
+    monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: True)
+    monkeypatch.setattr(mb, "_tun_present", lambda: False)
+    monkeypatch.setattr(mb, "_log_tail", lambda limit=8: "")
+    monkeypatch.setattr(mb, "_MESH_READY_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(mb, "_MESH_POLL_INTERVAL_S", 0.01)
+
+    r = mb.ensure_mesh("key")
+    assert not r.ok
+    assert "提权进程未能启动" in r.detail
+    # 不能把「日志: xxx」拼上 (那意味着有日志内容可读)
+    assert "— 日志:" not in r.detail
+
+
 def test_ensure_mesh_cleans_up_conf_file(monkeypatch, tmp_path):
     """无论成败，含密钥的临时配置都要删掉。"""
     created = []
@@ -292,8 +314,59 @@ def test_console_log_rotates_when_oversized(monkeypatch, tmp_path):
     assert small.exists()
 
 
+def test_spawn_windows_passes_paths_as_command_line(monkeypatch, tmp_path):
+    """Windows 必须把路径塞进命令行参数, 不能依赖环境变量。
+
+    Start-Process -Verb RunAs 走 ShellExecute, 提权进程由 AppInfo 在新会话里
+    重建环境块, 调用方的 env= 一个都传不过去。曾用 %HQUANT_ET_CORE% 取路径,
+    提权后取到空串 → cmd 执行 "" 立刻退出 → 没有 console.log → 现场只剩
+    「60s 超时 + (无日志)」。
+    """
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = cmd
+        seen["env"] = kw.get("env") or {}
+
+        class R:
+            returncode = 0
+            stderr = ""
+            stdout = ""
+
+        return R()
+
+    monkeypatch.setattr(mb.sys, "platform", "win32")
+    monkeypatch.setattr(mb.subprocess, "run", fake_run)
+    monkeypatch.setattr(mb, "_console_log", lambda: tmp_path / "console.log")
+
+    # 含空格的安装路径 —— 真实安装位置就是 C:\Program Files\...
+    core = tmp_path / "Program Files" / "hquant" / "easytier-core.exe"
+    ok = mb._spawn_elevated(core, tmp_path / "a b.toml", tmp_path)
+    assert ok
+
+    ps = seen["cmd"][-1]
+    # 核心: 路径出现在 PowerShell 命令里, 不靠环境变量传递
+    assert str(core) in ps
+    assert str(tmp_path / "a b.toml") in ps
+    assert str(tmp_path / "console.log") in ps
+    # 不能再出现「从环境变量取路径」的旧写法
+    assert "HQUANT_ET_CORE" not in ps
+    # 含空格路径必须被双引号包住, 否则提权进程收到的是两截路径
+    assert f'"{core}"' in ps
+    # cmd 的首尾引号剥离坑: 必须 /s /c "" ... "" 双层引号
+    assert '/s /c ""' in ps
+    # 结尾那对引号闭合 ("" 紧跟最后一个带引号参数的收尾引号 → 三个 " 相连)
+    assert f'{tmp_path / "console.log"}"""' in ps
+
+    # .cmd 正文保持纯 ASCII (中文安装路径写进批处理会按代码页变乱码),
+    # 且只通过 %~N 取参数
+    script = (tmp_path / "run.cmd").read_text(encoding="ascii")
+    assert "%~1" in script and "%~4" in script
+    assert str(core) not in script
+
+
 def test_spawn_passes_paths_via_env(monkeypatch, tmp_path):
-    """路径必须走 ET_ 环境变量: Windows 的 ArgumentList 按空格拼串会拆坏含空格路径。"""
+    """Unix 路径走 ET_ 环境变量: pkexec / osascript 都会丢环境变量, 必须显式带上。"""
     seen = {}
 
     def fake_run(cmd, **kw):

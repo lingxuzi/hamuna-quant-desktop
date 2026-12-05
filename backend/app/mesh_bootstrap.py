@@ -319,6 +319,20 @@ def _write_conf(cfg: dict) -> Path:
     return Path(path)
 
 
+def _ps_literal(value: str) -> str:
+    """PowerShell 单引号字面量（双引号在里面不需要转义）。"""
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def _win_arg_string(paths: tuple[str, ...]) -> str:
+    """把若干路径拼成传给提权进程的一条参数串, 每个都用双引号包住。
+
+    Windows 路径不能含双引号, 所以只要包起来就不会被空格拆开;
+    目标 .cmd 用 %~N 取, 自动去掉这层引号。
+    """
+    return " ".join(f'"{p}"' for p in paths)
+
+
 def _spawn_elevated(core: Path, conf: Path, log_dir: Path) -> bool:
     """以提权方式启动 easytier-core（后台常驻）。返回是否成功发起。
 
@@ -330,19 +344,20 @@ def _spawn_elevated(core: Path, conf: Path, log_dir: Path) -> bool:
     """
     console_log = _console_log()
     _rotate_console_log(console_log)
-    # easytier 的 ET_ 环境变量等价于同名命令行参数。用环境变量而不是命令行
-    # 传路径: Windows 上 Start-Process 的 ArgumentList 按空格拼串, 含空格的
-    # 安装路径 (C:\Program Files\...) 会被拆成多个参数; 环境变量没有这个问题。
-    # warn 级足够: 启动即退的致命错误都是 ERROR, info 级会把上千行握手日志
-    # 塞进重定向文件, 拼进失败原因时反而把关键那行挤掉。
+    # macOS 的 do shell script 与 Linux 的 pkexec 都会丢环境变量, 显式带上;
+    # Unix 上没有引号拼接的坑, 用 shlex.quote 拼进 env 前缀即可。
+    #
+    # 日志旋钮: warn 级够用 —— 启动即退的致命错误都是 ERROR, info 级会把上千行
+    # 握手日志塞进重定向文件, 拼进失败原因时反而把关键那行挤掉。
+    # 文件日志默认空 → easytier 不建文件层, 连上/握手成功全程不落盘, 「连上了
+    # 没有」在日志里永远看不到; info 才有 connect peer ok 这类行。
+    # 每份 1MB × 5 份 = 5MB 上限, 轮转交给 easytier 自己做 (运行中也生效;
+    # console.log 的轮转只能发生在 spawn 前, 进程活着时句柄改不了名)。
+    # Windows 的 run.cmd 把同样五个参数写成了命令行形式 (那里不能用环境变量)。
     et_env = {
         "ET_CONFIG_FILE": str(conf),
         "ET_FILE_LOG_DIR": str(log_dir),
         "ET_CONSOLE_LOG_LEVEL": "warn",
-        # 文件日志级别默认空 → easytier 不建文件层, 连上/握手成功全程不落盘,
-        # 「连上了没有」在日志里永远看不到。info 才有 connect peer ok 这类行。
-        # 每份 1MB × 5 份 = 5MB 上限, 轮转交给 easytier 自己做 (运行中也生效;
-        # console.log 的轮转只能发生在 spawn 前, 进程活着时句柄改不了名)。
         "ET_FILE_LOG_LEVEL": "info",
         "ET_FILE_LOG_SIZE": "1",
         "ET_FILE_LOG_COUNT": "5",
@@ -351,28 +366,56 @@ def _spawn_elevated(core: Path, conf: Path, log_dir: Path) -> bool:
     if sys.platform == "win32":
         # Start-Process -Verb RunAs 触发 UAC。窗口隐藏，进程独立于桌面应用。
         #
-        # 为什么绕一层 .cmd: -Verb 走 UseShellExecute 参数集, 不能同时用
-        # RedirectStandardOutput (那是 Default 参数集); 而 -WindowStyle Hidden
-        # 在 UseShellExecute 下对 cmd 子进程的继承也不可靠。写个 .cmd 由它做
-        # 重定向, 是唯一同时满足「提权 + 隐藏 + 拿到 stdout」的写法。
-        # UAC 提权保留调用方的环境变量 (同一用户), 故 ET_* 会传下去。
-        # .cmd 内容保持纯 ASCII, 路径全部从环境变量取: cmd.exe 按系统代码页
-        # 解析批处理, 含中文的安装路径直接写进去会被读成乱码。
+        # !! 环境变量传不过 UAC !!  -Verb 走 ShellExecute, 提权进程由 AppInfo
+        # 服务在新的登录会话里创建, 环境块按提权令牌重建 —— 调用方的 env= 与
+        # 继承来的进程环境变量一个都到不了对面。曾把路径放进 ET_ 环境变量、让
+        # run.cmd 用 %VAR% 去取: 提权后取到空串, cmd 执行 "" 立刻退出, 连重定向
+        # 文件都建不出来 → 现场只剩「60s 超时 + (无日志)」。
+        # 唯一能穿过 UAC 的是命令行参数, 所以路径全部经 -ArgumentList 传。
+        #
+        # 仍沿用 .cmd 而不是直接起 easytier-core: 建 TUN 失败的进程会立刻退出,
+        # 此时 easytier.log 是 0 字节, 真正的原因 ("Operation not permitted",
+        # 缺 DLL, secret 错) 只在 stdout —— 必须由 cmd 做 > file 2>&1 重定向。
+        #
+        # .cmd 正文保持纯 ASCII、路径全靠 %~N 取: cmd.exe 按系统代码页解析
+        # 批处理正文, 含中文的安装路径写死在里面会变乱码; 参数来自命令行,
+        # cmd 内部按 Unicode 处理, 不受代码页影响。
         script = log_dir / "run.cmd"
         script.write_text(
             "@echo off\r\n"
-            '"%HQUANT_ET_CORE%" > "%HQUANT_ET_CONSOLE%" 2>&1\r\n',
+            '"%~1" --config-file "%~2" --file-log-dir "%~3" '
+            "--console-log-level warn --file-log-level info "
+            "--file-log-size 1 --file-log-count 5 "
+            '>"%~4" 2>&1\r\n',
             encoding="ascii",
         )
+        args = _win_arg_string((str(core), str(conf), str(log_dir),
+                                str(console_log)))
+        # 用 cmd.exe /s /c 显式包一层, 而不是直接把 .cmd 交给 ShellExecute。
+        # ShellExecute 起 .cmd 等价于 `cmd /c "脚本" 参数...`, 而 cmd 对 /c 后面
+        # 的引号有「首尾引号剥离」规则: 引号数不等于 2 时它会砍掉第一个和最后
+        # 一个引号, 含空格的路径当场断成两截 (C:\Program Files 的经典坑)。
+        # /s 把规则钉死为「剥掉最外层一对引号」, 再配合 "" ... "" 双层引号,
+        # 剥完正好得到 `"脚本" "参数1" "参数2"...`, 空格路径完整保留。
+        # -ArgumentList 传单个字符串: 数组会被 PowerShell 用空格拼起来、把每个
+        # 元素的引号吃掉, 含空格路径就散了。
+        arg_str = f'/s /c ""{script}" {args}""'
+        # 不能加 -Wait: easytier 是常驻进程, 等它退出就把调用方挂死了。
+        # UAC 被取消时 Start-Process 报的是非终止错误, 不加 -ErrorAction Stop
+        # 就落不进 catch, 调用方会把「用户点了取消」当成启动成功, 白等 60s。
         ps = (
-            f'Start-Process -FilePath "{script}" '
-            f'-Verb RunAs -WindowStyle Hidden'
+            f"try {{ Start-Process -FilePath 'cmd.exe' "
+            f"-Verb RunAs -WindowStyle Hidden -ErrorAction Stop "
+            f"-ArgumentList {_ps_literal(arg_str)} | Out-Null }} "
+            f"catch {{ Write-Error $_; exit 1 }}"
         )
-        r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
-                           capture_output=True, text=True, timeout=60,
-                           env={**os.environ, **et_env,
-                                "HQUANT_ET_CORE": str(core),
-                                "HQUANT_ET_CONSOLE": str(console_log)})
+        try:
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                               capture_output=True, text=True, timeout=120)
+        except subprocess.TimeoutExpired:
+            # UAC 框一直没人点。进程可能已经起来了, 交给 TUN 轮询去判断。
+            logger.warning("easytier 提权启动等待超时 (UAC 未响应)")
+            return False
         if r.returncode != 0:
             logger.warning("easytier 提权启动失败: %s", (r.stderr or r.stdout or "").strip()[:500])
         return r.returncode == 0
@@ -473,10 +516,16 @@ def _wait_for_tun(cfg: dict, *, spawned: bool) -> MeshResult:
     tail = _log_tail()
     if not spawned:
         detail = "连接进程已在运行，但网段地址仍未出现"
+    elif not tail:
+        # 有日志 = 进程启动过 (哪怕立刻失败); 一行都没有 = 根本没起来。
+        # 这是「提权失败 / 参数没传进提权进程」的指纹, 和「连上了但地址没分到」
+        # 是两回事, 混成一句「超时」现场无从判断。
+        detail = (
+            f"网段连接超时（{int(_MESH_READY_TIMEOUT_S)}s 内未获得地址），"
+            "且没有产生任何运行日志 —— 提权进程未能启动"
+        )
     else:
-        detail = f"网段连接超时（{int(_MESH_READY_TIMEOUT_S)}s 内未获得地址）"
-    if tail:
-        detail += f" — 日志: {tail}"
+        detail = f"网段连接超时（{int(_MESH_READY_TIMEOUT_S)}s 内未获得地址） — 日志: {tail}"
     logger.warning("网段未就绪, easytier 日志尾部: %s", tail or "(无日志)")
     return MeshResult(False, detail)
 
