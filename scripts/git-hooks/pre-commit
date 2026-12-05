@@ -24,6 +24,10 @@ git_dir=$(git rev-parse --git-dir)
 for state in MERGE_HEAD REVERT_HEAD CHERRY_PICK_HEAD; do
     [ -f "$git_dir/$state" ] && exit 0
 done
+# rebase 会重放历史提交, 每条都 +1 会把版本号刷成天量。
+for d in rebase-merge rebase-apply; do
+    [ -d "$git_dir/$d" ] && exit 0
+done
 
 version_files="VERSION frontend_v2/package.json frontend_lite/package.json \
 backend/pyproject.toml backend/app/__init__.py .github/workflows/release.yml"
