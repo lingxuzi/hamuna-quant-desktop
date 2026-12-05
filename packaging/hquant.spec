@@ -13,6 +13,7 @@
   pyinstaller packaging/hquant.spec                # 产物在 dist/HQuant/
   HQUANT_FRONTEND=lite 时改打 frontend_lite/dist-lite (精简版: 策略+回测+QMT+模拟盘)
 """
+import json
 import os
 import sys
 from importlib.util import find_spec
@@ -47,6 +48,40 @@ RESEARCH_TEMPLATE = str(ROOT / "backend" / "app" / "strategy" / "research")
 # 两者均由 packaging/generate_icon.py 生成 (赭石白文印 -> H), 生成脚本是唯一来源;
 # 改图形改脚本后重跑, 不要手工改 png/ico/icns。
 APP_ICON = str((ROOT / "brand" / "icon.icns") if _IS_MACOS else (ROOT / "brand" / "icon.ico"))
+
+# 版本号唯一权威 = frontend_v2/package.json (与 app/__init__._load_version 同源)。
+# 早先只在 macOS 分支读它, Windows 侧 EXE 因此没有任何版本资源 —— 资源管理器
+# 里"属性→详细信息"全空, 且无签名的空元数据 PE 是杀软启发式的加分项。
+_pkg = json.loads((ROOT / "frontend_v2" / "package.json").read_text(encoding="utf-8"))
+APP_VERSION = _pkg["version"]
+# VSVersionInfo 由 PyInstaller 的 win32 工具生成; 该模块依赖 pefile, 只在
+# Windows 构建机上存在。必须按 win32 判断而不是 not _IS_MACOS —— Linux 构建
+# 也会走到这里, import 会直接崩。
+_version_file = None
+if sys.platform == "win32":
+    from PyInstaller.utils.win32.versioninfo import (
+        FixedFileInfo, StringFileInfo, StringStruct, StringTable,
+        VarFileInfo, VarStruct, VSVersionInfo,
+    )
+    _ver = tuple(int(x) for x in APP_VERSION.split(".")) + (0,) * (4 - len(APP_VERSION.split(".")))
+    _desc = "H-Quant Lite 量化交易终端" if _IS_LITE else "H-Quant 量化交易终端"
+    _version_file = VSVersionInfo(
+        ffi=FixedFileInfo(filevers=_ver, prodvers=_ver, mask=0x3F, flags=0x0,
+                          OS=0x40004, fileType=0x1, subtype=0x0, date=(0, 0)),
+        kids=[
+            StringFileInfo([StringTable("080404B0", [
+                StringStruct("CompanyName", "H-Quant"),
+                StringStruct("FileDescription", _desc),
+                StringStruct("FileVersion", APP_VERSION),
+                StringStruct("InternalName", _APP_DIR),
+                StringStruct("OriginalFilename", f"{_APP_DIR}.exe"),
+                StringStruct("ProductName", _APP_DIR),
+                StringStruct("ProductVersion", APP_VERSION),
+                StringStruct("LegalCopyright", "Copyright (C) H-Quant"),
+            ])]),
+            VarFileInfo([VarStruct("Translation", [2052, 1200])]),
+        ],
+    )
 
 # ── 收集带原生库的依赖 (.libs/ 目录必须完整, 否则启动崩) ─────────────
 # polars / pyarrow / duckdb / fastexcel 都自带共享库子目录
@@ -219,6 +254,9 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon=APP_ICON,      # 应用图标 (与 favicon/logo 一致)
+    # Windows 版本资源: 资源管理器能显示产品名/版本/版权, 也让 PE 看起来像
+    # 正规发布的软件而不是裸编译产物 (杀软启发式会参考元数据完整性)。
+    version=_version_file,
 )
 
 coll = COLLECT(
@@ -242,12 +280,6 @@ coll = COLLECT(
 #   - version:            → CFBundleShortVersionString (默认 0.0.0, 必须显式传)
 #   - info_plist (单数!):  用户自定义键, update 合并进默认 plist, 可覆盖任意字段
 if _IS_MACOS:
-    import json
-
-    # 版本号从 frontend_v2/package.json 读, 与 Release tag 对齐
-    _pkg_json = json.loads((ROOT / "frontend_v2" / "package.json").read_text(encoding="utf-8"))
-    APP_VERSION = _pkg_json["version"]
-
     app = BUNDLE(
         coll,
         name=f"{_APP_DIR}.app",

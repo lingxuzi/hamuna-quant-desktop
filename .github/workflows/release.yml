@@ -229,8 +229,16 @@ jobs:
           # 用 Python 的标准库解压, 不用 unzip:
           #   - windows runner 是 pwsh, Git Bash 里没有 unzip; 切 shell 又会让
           #     下面这段在三个平台走不同代码路径。
-          #   - 只取 easytier-core + Windows 的 TUN/抓包依赖 —— easytier-web /
+          #   - 只取 easytier-core + Windows 的 TUN 驱动 wintun.dll —— easytier-web /
           #     easytier-cli 用不到, 带上只是把安装包撑大 50MB。
+          #
+          #   ⚠️ 不要带 WinDivert64.sys / Packet.dll (即使它们在官方 zip 里)。
+          #   这两个只服务 faketcp 隧道 (easytier/src/tunnel/fake_tcp/netfilter/
+          #   windivert.rs), 我们下发的是 tcp:// peer (data_center/tracker), 用不到。
+          #   代价却很大: WinDivert64.sys 是内核驱动、Packet.dll 是 Npcap 组件,
+          #   两者被大量恶意软件滥用, 是杀软启发式模型的头号目标 —— 打进安装包
+          #   会让整个 Setup.exe 被判毒 (Defender 报 Trojan:Win32/Wacatac 这类,
+          #   360/火绒 直接拦)。TUN 模式只需要 wintun.dll。
           #   - zip 内层目录名随版本变, 按 basename 匹配, 不写死路径。
           ET_ZIP="$RUNNER_TEMP/easytier.zip" PLATFORM="$PLATFORM" \
           uv run --no-project python - <<'PY'
@@ -238,7 +246,7 @@ jobs:
           from pathlib import Path
 
           platform = os.environ["PLATFORM"]
-          want = ({"easytier-core.exe", "wintun.dll", "WinDivert64.sys", "Packet.dll"}
+          want = ({"easytier-core.exe", "wintun.dll"}
                   if platform == "windows" else {"easytier-core"})
           dest = Path("packaging/easytier")
           dest.mkdir(parents=True, exist_ok=True)

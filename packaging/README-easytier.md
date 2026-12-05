@@ -10,7 +10,12 @@
 
 | 平台 | 包 | 放到 `packaging/easytier/` |
 | --- | --- | --- |
-| Windows x64 | `easytier-windows-x86_64-vX.Y.Z.zip` | `easytier-core.exe`、`wintun.dll`、`WinDivert64.sys`、`Packet.dll` |
+| Windows x64 | `easytier-windows-x86_64-vX.Y.Z.zip` | `easytier-core.exe`、`wintun.dll` |
+
+> **不要带 `WinDivert64.sys` / `Packet.dll`**，即使官方 zip 里有。它们只服务
+> `faketcp` 隧道，我们下发的是 `tcp://` peer，用不到；而 WinDivert 是内核驱动、
+> Packet.dll 是 Npcap 组件，被大量恶意软件滥用，打进安装包会让杀软把整个
+> `Setup.exe` 判成木马（Defender / 360 / 火绒 都会报）。TUN 模式只要 `wintun.dll`。
 | macOS arm64 / x64 | `easytier-macos-{aarch64,x86_64}-vX.Y.Z.zip` | `easytier-core`（`chmod +x`） |
 | Linux x64 | `easytier-linux-x86_64-vX.Y.Z.zip` | `easytier-core`（`chmod +x`） |
 
