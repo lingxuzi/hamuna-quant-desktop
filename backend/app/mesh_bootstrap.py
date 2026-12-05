@@ -1,7 +1,8 @@
 """网段自举 —— 桌面客户端零命令接入 EasyTier 新网段。
 
 流程（Windows/macOS/Linux 同一套）：
-  1. 读安装包里随附的 easytier-core 与 TUN 驱动（Windows 还要 wintun.dll）
+  1. 读安装包里随附的 easytier-core 与配套库（Windows 需要 wintun.dll 与
+     Packet.dll —— 后者是 easytier-core.exe 的静态导入，缺了进程起不来）
   2. 从 tracker 换入网配置（凭登录拿到的 api_key），拿到 network_secret / peers / IPv4
   3. 弹窗提权（Windows UAC / macOS 授权框 / Linux pkexec）起 easytier-core
   4. 等本机 TUN 出现 10.144.x 地址，返回给 desktop.py 再去连中心
@@ -87,6 +88,20 @@ def _core_binary() -> Path | None:
     name = "easytier-core.exe" if sys.platform == "win32" else "easytier-core"
     p = _bundle_root() / name
     return p if p.exists() else None
+
+
+# Windows 上 easytier-core.exe 启动时必须同目录就位的库。
+# Packet.dll 是 exe 的静态导入 (PE 导入表实测 11 个符号, 无延迟加载表):
+# 缺了它 Windows 加载器在进 main 之前就弹系统错误框, 我们只能看到超时 ——
+# 所以要在 spawn 前自己检查, 把「缺哪个文件」直接还给用户。
+_WIN_REQUIRED_DLLS = ("Packet.dll", "wintun.dll")
+
+
+def _missing_deps(core: Path) -> list[str]:
+    """返回 easytier-core 缺失的必需库名 (仅 Windows 有额外依赖)。"""
+    if sys.platform != "win32":
+        return []
+    return [d for d in _WIN_REQUIRED_DLLS if not (core.parent / d).exists()]
 
 
 def _log_dir() -> Path:
@@ -360,6 +375,12 @@ def _join_mesh(api_key: str, cfg: dict | None = None) -> MeshResult:
     core = _core_binary()
     if core is None:
         return MeshResult(False, "安装包缺少 easytier-core 组件")
+
+    missing = _missing_deps(core)
+    if missing:
+        # 缺静态导入库时 Windows 只弹一个系统错误框然后进程消失, 重试多少次
+        # 都一样。提前报出文件名, 否则现场看到的永远只是 60s 超时。
+        return MeshResult(False, f"安装包缺少组网组件: {', '.join(missing)}")
 
     if cfg is None:
         cfg = _fetch_config(api_key)

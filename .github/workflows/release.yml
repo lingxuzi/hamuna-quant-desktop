@@ -232,13 +232,15 @@ jobs:
           #   - 只取 easytier-core + Windows 的 TUN 驱动 wintun.dll —— easytier-web /
           #     easytier-cli 用不到, 带上只是把安装包撑大 50MB。
           #
-          #   ⚠️ 不要带 WinDivert64.sys / Packet.dll (即使它们在官方 zip 里)。
-          #   这两个只服务 faketcp 隧道 (easytier/src/tunnel/fake_tcp/netfilter/
-          #   windivert.rs), 我们下发的是 tcp:// peer (data_center/tracker), 用不到。
-          #   代价却很大: WinDivert64.sys 是内核驱动、Packet.dll 是 Npcap 组件,
-          #   两者被大量恶意软件滥用, 是杀软启发式模型的头号目标 —— 打进安装包
-          #   会让整个 Setup.exe 被判毒 (Defender 报 Trojan:Win32/Wacatac 这类,
-          #   360/火绒 直接拦)。TUN 模式只需要 wintun.dll。
+          #   文件清单不能想当然, 以 PE 导入表为准:
+          #   - packet.dll 是 easytier-core.exe 的【静态导入】(PacketOpenAdapter
+          #     等 11 个符号, 无 Delay Import Directory) —— 缺了它 Windows 加载器
+          #     在进 main 之前就失败, 报「找不到 packet.dll」, 整个客户端建不了网。
+          #   - WinDivert64.sys 不在导入表里, 只服务 faketcp 隧道, 我们走 UDP +
+          #     tcp:// peer 用不到; 它是内核驱动, 被恶意软件滥用严重, 是杀软
+          #     启发式的头号目标 —— 不要带。
+          #   - wintun.dll 是 TUN 适配器驱动, 运行时动态加载, 必需。
+          #   移除 packet.dll 来降误报是错误的历史做法 (v0.3.38 建网失败根因)。
           #   - zip 内层目录名随版本变, 按 basename 匹配, 不写死路径。
           ET_ZIP="$RUNNER_TEMP/easytier.zip" PLATFORM="$PLATFORM" \
           uv run --no-project python - <<'PY'
@@ -246,7 +248,7 @@ jobs:
           from pathlib import Path
 
           platform = os.environ["PLATFORM"]
-          want = ({"easytier-core.exe", "wintun.dll"}
+          want = ({"easytier-core.exe", "wintun.dll", "Packet.dll"}
                   if platform == "windows" else {"easytier-core"})
           dest = Path("packaging/easytier")
           dest.mkdir(parents=True, exist_ok=True)

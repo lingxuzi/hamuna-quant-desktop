@@ -199,10 +199,12 @@ datas += [(str(ROOT / "backend" / "app" / "strategy" / "seeds"), "app/strategy/s
 # 目录来源见 packaging/README-easytier.md (从官方 release 解压, 不入 Git)。
 _et_dir = ROOT / "packaging" / "easytier"
 if _et_dir.exists():
-    # 显式剔除 WinDivert / Packet.dll: 它们在旧构建机目录里可能还留着,
-    # 整个目录搬进去等于把内核驱动和 Npcap 组件又塞回安装包 (杀软误报主因)。
-    # CI 已经不下载它们, 这里再挡一道, 防止本地构建污染。
-    _et_ban = {"WinDivert64.sys", "WinDivert32.sys", "Packet.dll"}
+    # 剔除 WinDivert 内核驱动: 只服务 faketcp 隧道, 我们不用, 且被恶意软件
+    # 滥用严重, 是杀软启发式的重点扫描目标。
+    # Packet.dll 绝不能剔除 —— 它是 easytier-core.exe 的静态导入依赖
+    # (PE 导入表实测: PacketOpenAdapter 等 11 个符号, 无延迟加载),
+    # 缺了它 Windows 加载器在进 main 之前就失败, 客户端报「找不到 packet.dll」。
+    _et_ban = {"WinDivert64.sys", "WinDivert32.sys", "WinDivert.dll"}
     datas += [(str(p), "easytier") for p in _et_dir.iterdir() if p.name not in _et_ban]
 else:
     print("警告: packaging/easytier 不存在, 打出的包不含组网组件", file=sys.stderr)

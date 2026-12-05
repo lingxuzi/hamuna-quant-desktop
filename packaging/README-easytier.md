@@ -10,14 +10,18 @@
 
 | 平台 | 包 | 放到 `packaging/easytier/` |
 | --- | --- | --- |
-| Windows x64 | `easytier-windows-x86_64-vX.Y.Z.zip` | `easytier-core.exe`、`wintun.dll` |
-
-> **不要带 `WinDivert64.sys` / `Packet.dll`**，即使官方 zip 里有。它们只服务
-> `faketcp` 隧道，我们下发的是 `tcp://` peer，用不到；而 WinDivert 是内核驱动、
-> Packet.dll 是 Npcap 组件，被大量恶意软件滥用，打进安装包会让杀软把整个
-> `Setup.exe` 判成木马（Defender / 360 / 火绒 都会报）。TUN 模式只要 `wintun.dll`。
+| Windows x64 | `easytier-windows-x86_64-vX.Y.Z.zip` | `easytier-core.exe`、`wintun.dll`、`Packet.dll` |
 | macOS arm64 / x64 | `easytier-macos-{aarch64,x86_64}-vX.Y.Z.zip` | `easytier-core`（`chmod +x`） |
 | Linux x64 | `easytier-linux-x86_64-vX.Y.Z.zip` | `easytier-core`（`chmod +x`） |
+
+> **`Packet.dll` 不能省**：它是 `easytier-core.exe` 的**静态导入**（PE 导入表里
+> 有 `PacketOpenAdapter` 等 11 个符号，没有延迟加载表），缺了它 Windows 加载器
+> 在进程启动时就失败，客户端提示「找不到 packet.dll」、建网全线失败。
+> v0.3.38 为了降杀软误报删掉它，直接导致建网不可用。
+
+> **`WinDivert64.sys` 不要带**：它不在导入表里，只在 `faketcp` 隧道运行时按需加载，
+> 我们走 UDP + `tcp://` peer 用不到；而它是内核驱动、被大量恶意软件滥用，
+> 是杀软启发式扫描的头号目标。移除它是唯一安全的减误报措施。
 
 ```bash
 V=v2.6.4

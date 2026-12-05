@@ -104,6 +104,38 @@ def test_ensure_mesh_missing_binary(monkeypatch):
     assert not r.ok and "easytier-core" in r.detail
 
 
+def test_missing_deps_reports_static_import_libs(monkeypatch, tmp_path):
+    """Windows 缺 Packet.dll / wintun.dll 时提前报出文件名, 不落到 60s 超时。
+
+    Packet.dll 是 easytier-core.exe 的静态导入 (PE 导入表实测), 缺了它
+    Windows 加载器直接弹框退出 —— 轮询只能看到「超时」, 现场无从判断。
+    """
+    monkeypatch.setattr(mb.sys, "platform", "win32")
+    core = tmp_path / "easytier-core.exe"
+    core.write_bytes(b"MZ")
+    assert mb._missing_deps(core) == ["Packet.dll", "wintun.dll"]
+
+    (tmp_path / "Packet.dll").write_bytes(b"MZ")
+    assert mb._missing_deps(core) == ["wintun.dll"]
+
+    (tmp_path / "wintun.dll").write_bytes(b"MZ")
+    assert mb._missing_deps(core) == []
+
+
+def test_ensure_mesh_missing_dlls_before_spawn(monkeypatch, tmp_path):
+    """缺依赖时不得 spawn 提权进程, 直接返回缺哪个文件。"""
+    monkeypatch.setattr(mb.sys, "platform", "win32")
+    core = tmp_path / "easytier-core.exe"
+    core.write_bytes(b"MZ")
+    spawned = []
+    monkeypatch.setattr(mb, "_tun_present", lambda: False)
+    monkeypatch.setattr(mb, "_core_binary", lambda: core)
+    monkeypatch.setattr(mb, "_spawn_elevated", lambda *a: spawned.append(a) or True)
+    r = mb.ensure_mesh("key", CFG)
+    assert not r.ok and "Packet.dll" in r.detail
+    assert spawned == []
+
+
 def test_ensure_mesh_no_key(monkeypatch):
     monkeypatch.setattr(mb, "_tun_present", lambda: False)
     monkeypatch.setattr(mb, "_core_binary", lambda: mb.Path("/bin/true"))
