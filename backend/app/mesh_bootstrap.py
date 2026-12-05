@@ -55,6 +55,28 @@ _CONSOLE_LOG_MAX_BYTES = 1024 * 1024
 # 成功)。拼进失败原因时滤掉, 否则真正的 TUN/握手错误会被挤出尾部。
 _LOG_NOISE = ("bind addr fail",)
 
+# Windows 提权批处理正文, 按字节写死。
+#
+# 必须用 bytes + write_bytes: Path.write_text 在 Windows 上默认 newline=None,
+# 会把字符串里每个 "\n" 再翻译成 os.linesep —— 源码里已经写了 "\r\n", 落盘
+# 就成了 "\r\r\n"。多出来的那个 CR 让 cmd.exe 解析批处理行时行为异常,
+# 整份 run.cmd 一行都没执行 (连 console.log 的重定向都没建出来), 现场只剩
+# 「60s 超时 + (无日志)」。实测: 源码 155 字节 → 落盘 157 字节。
+#
+# 行尾必须是真 CRLF: cmd.exe 按 CRLF 切批处理行, 纯 LF 会把后续行并进上一行。
+# 正文保持纯 ASCII (路径全靠 %~N 取), 中文安装路径按代码页会变乱码。
+_WIN_RUN_CMD = (
+    b"@echo off\r\n"
+    b'>"%~5" echo [1]"%~1" [2]"%~2" [3]"%~3" [4]"%~4"\r\n'
+    b'if exist "%~1" (>>"%~5" echo CORE_EXISTS=yes) '
+    b'else (>>"%~5" echo CORE_EXISTS=no)\r\n'
+    b'"%~1" --config-file "%~2" --file-log-dir "%~3" '
+    b"--console-log-level warn --file-log-level info "
+    b"--file-log-size 1 --file-log-count 5 "
+    b'>"%~4" 2>&1\r\n'
+    b'>>"%~5" echo EXIT_CODE=%ERRORLEVEL%\r\n'
+)
+
 # 最近一次建网结果, 供 /api/mesh/status 与设置页展示。
 # 进程级单例: 登录路径 (后台线程) 写, 状态端点读。
 _LAST: MeshResult | None = None
@@ -438,29 +460,27 @@ def _spawn_elevated(core: Path, conf: Path, log_dir: Path) -> bool:
         # 上一次的探测记录必须清掉, 否则会把旧结果算到这次头上。
         probe_log.unlink(missing_ok=True)
         script = log_dir / "run.cmd"
-        script.write_text(
-            "@echo off\r\n"
-            '>"%~5" echo [1]"%~1" [2]"%~2" [3]"%~3" [4]"%~4"\r\n'
-            'if exist "%~1" (>>"%~5" echo CORE_EXISTS=yes) '
-            'else (>>"%~5" echo CORE_EXISTS=no)\r\n'
-            '"%~1" --config-file "%~2" --file-log-dir "%~3" '
-            "--console-log-level warn --file-log-level info "
-            "--file-log-size 1 --file-log-count 5 "
-            '>"%~4" 2>&1\r\n'
-            '>>"%~5" echo EXIT_CODE=%ERRORLEVEL%\r\n',
-            encoding="ascii",
-        )
+        script.write_bytes(_WIN_RUN_CMD)
         args = _win_arg_string((str(core), str(conf), str(log_dir),
                                 str(console_log), str(probe_log)))
         # 用 cmd.exe /s /c 显式包一层, 而不是直接把 .cmd 交给 ShellExecute。
         # ShellExecute 起 .cmd 等价于 `cmd /c "脚本" 参数...`, 而 cmd 对 /c 后面
         # 的引号有「首尾引号剥离」规则: 引号数不等于 2 时它会砍掉第一个和最后
         # 一个引号, 含空格的路径当场断成两截 (C:\Program Files 的经典坑)。
-        # /s 把规则钉死为「剥掉最外层一对引号」, 再配合 "" ... "" 双层引号,
-        # 剥完正好得到 `"脚本" "参数1" "参数2"...`, 空格路径完整保留。
+        # /s 把规则钉死为「剥掉最外层一对引号」。
+        #
+        # !! 引号预算: 剥掉的是最外层一对, 所以原始串必须是
+        #    ""<脚本>" "<参数1>" ... "<参数N>"
+        # 前面多一个引号 (剥完脚本路径仍带引号), 结尾多一个引号 (剥完最后一个
+        # 参数仍带引号)。参数本身已被 _win_arg_string 各自包了一对引号, 所以
+        # 结尾那个引号只能是「一个」—— 写成两个就成了三连引号, 剥完剩
+        # `"<参数N>"` 多出一个尾引号: %~N 展开成 C:\...\console.log", 重定向
+        # 目标成了带引号的文件名, cmd 打不开直接报错不执行 → console.log 与
+        # easytier.log 一个都建不出来 → 现场只剩「60s 超时 + (无日志)」。
+        #
         # -ArgumentList 传单个字符串: 数组会被 PowerShell 用空格拼起来、把每个
         # 元素的引号吃掉, 含空格路径就散了。
-        arg_str = f'/s /c ""{script}" {args}""'
+        arg_str = f'/s /c ""{script}" {args}"'
         # 不能加 -Wait: easytier 是常驻进程, 等它退出就把调用方挂死了。
         # UAC 被取消时 Start-Process 报的是非终止错误, 不加 -ErrorAction Stop
         # 就落不进 catch, 调用方会把「用户点了取消」当成启动成功, 白等 60s。

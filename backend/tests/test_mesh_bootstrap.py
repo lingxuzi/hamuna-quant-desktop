@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+import re
 
 from app import mesh_bootstrap as mb
 from app.plugins.center.account_client import MeshConfig
@@ -16,6 +17,46 @@ CFG = {
     "ipv4": "10.144.1.18/16",
     "mtu": 1380,
 }
+
+
+def _cmd_parse_argv(arg_str: str) -> list[str]:
+    """模拟 cmd.exe 对 `cmd /s /c <串>` 的解析, 返回它实际切出的参数。
+
+    /s: 剥掉整串的首尾两个引号字符, 其余原样保留。
+    之后按 cmd 的引号规则切参数 —— 引号内的 "" 折成一个字面量引号,
+    没闭合的引号一路吃到行尾。
+    """
+    body = arg_str.split("/c ", 1)[1]
+    assert body.startswith('"') and body.endswith('"'), body
+    body = body[1:-1]
+    argv: list[str] = []
+    cur: list[str] = []
+    in_q = False
+    i = 0
+    while i < len(body):
+        c = body[i]
+        if c == '"':
+            if in_q and body[i + 1:i + 2] == '"':
+                cur.append('"')
+                i += 2
+                continue
+            in_q = not in_q
+        elif c == " " and not in_q:
+            argv.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+        i += 1
+    if cur:
+        argv.append("".join(cur))
+    return argv
+
+
+def _arg_str_from_ps(ps: str) -> str:
+    """从 PowerShell 命令里抠出传给 cmd.exe 的那条 /s /c 参数串。"""
+    m = re.search(r"-ArgumentList '([^']*)'", ps)
+    assert m, ps
+    return m.group(1)
 
 
 def test_fetch_config_ok(monkeypatch):
@@ -380,8 +421,12 @@ def test_spawn_windows_passes_paths_as_command_line(monkeypatch, tmp_path):
     assert f'"{core}"' in ps
     # cmd 的首尾引号剥离坑: 必须 /s /c "" ... "" 双层引号
     assert '/s /c ""' in ps
-    # 结尾那对引号闭合 ("" 紧跟最后一个带引号参数的收尾引号 → 三个 " 相连)
-    assert f'{tmp_path / "probe.log"}"""' in ps
+    # 结尾恰好两个引号: 最后一个参数的收尾引号 + 包裹层的收尾引号。
+    # 写成三个 (参数自带一个 + 包裹两个) → cmd 剥掉最外层一对后剩一个尾引号,
+    # %~N 展开成 D:\...\console.log", 重定向目标成了带引号的文件名, cmd
+    # 打不开直接报错不执行 → console.log / easytier.log 一个都没有。
+    assert f'{tmp_path / "probe.log"}""' in ps
+    assert f'{tmp_path / "probe.log"}"""' not in ps
 
     # .cmd 正文保持纯 ASCII (中文安装路径写进批处理会按代码页变乱码),
     # 且参数只通过 %~N 取
@@ -392,6 +437,72 @@ def test_spawn_windows_passes_paths_as_command_line(monkeypatch, tmp_path):
     # 第一行就必须回显参数: 进程没起来时只有这里能留下证据
     first_action = [ln for ln in script.splitlines() if ln.strip()][1]
     assert '"%~5"' in first_action and "echo" in first_action
+
+
+def test_spawn_windows_args_survive_cmd_quote_stripping(monkeypatch, tmp_path):
+    """cmd /s /c 会剥掉整串首尾引号, 剥完每个参数必须还是干净的路径。
+
+    这就是「60s 超时 + (无日志)」的根因: 尾部多一个引号时, 剥完最后一个参数
+    带上尾引号, run.cmd 里 %~4 展开成 D:\\...\\console.log", 重定向目标成了
+    带引号的文件名 → cmd 打不开 → 那一行整行不执行 → console.log 与
+    easytier.log 都建不出来, 现场只剩一句超时。
+    """
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen["cmd"] = cmd
+
+        class R:
+            returncode = 0
+            stderr = ""
+            stdout = ""
+
+        return R()
+
+    monkeypatch.setattr(mb.sys, "platform", "win32")
+    monkeypatch.setattr(mb.subprocess, "run", fake_run)
+    monkeypatch.setattr(mb, "_console_log", lambda: tmp_path / "console.log")
+
+    core = tmp_path / "Program Files" / "hquant" / "easytier-core.exe"
+    conf = tmp_path / "a b.toml"
+    assert mb._spawn_elevated(core, conf, tmp_path)
+
+    argv = _cmd_parse_argv(_arg_str_from_ps(seen["cmd"][-1]))
+    assert argv == [
+        str(tmp_path / "run.cmd"),
+        str(core),
+        str(conf),
+        str(tmp_path),
+        str(tmp_path / "console.log"),
+        str(tmp_path / "probe.log"),
+    ]
+
+
+def test_run_cmd_written_byte_exact(monkeypatch, tmp_path):
+    """批处理必须按字节落盘, 且行尾是单 CRLF。
+
+    write_text 在 Windows 上默认 newline=None, 会把字符串里已有的 "\\r\\n"
+    再翻成 "\\r\\r\\n" (源码 155 字节 → 落盘 157 字节)。cmd 按 CRLF 切行,
+    多出来的 CR 让每行都带尾随字符, 重定向那行的目标名也跟着变形。
+    """
+    assert isinstance(mb._WIN_RUN_CMD, bytes)
+    assert b"\r\r\n" not in mb._WIN_RUN_CMD
+    assert mb._WIN_RUN_CMD.count(b"\r\n") == mb._WIN_RUN_CMD.count(b"\n")
+
+    monkeypatch.setattr(mb.sys, "platform", "win32")
+    monkeypatch.setattr(
+        mb.subprocess, "run",
+        lambda *a, **k: type("R", (), {"returncode": 0, "stderr": "", "stdout": ""})(),
+    )
+    monkeypatch.setattr(mb, "_console_log", lambda: tmp_path / "console.log")
+
+    core = tmp_path / "easytier-core.exe"
+    mb._spawn_elevated(core, tmp_path / "c.toml", tmp_path)
+
+    raw = (tmp_path / "run.cmd").read_bytes()
+    assert raw == mb._WIN_RUN_CMD
+    assert b"\r\r\n" not in raw
+    assert raw.count(b"\r\n") == raw.count(b"\n")
 
 
 def test_spawn_passes_paths_via_env(monkeypatch, tmp_path):
