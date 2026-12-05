@@ -142,6 +142,18 @@ hiddenimports += collect_submodules("webview.platforms")
 # 发布过启动崩溃版本)。
 hiddenimports += ["proxy_tools", "bottle", "clr_loader", "pythonnet"]
 
+# ── 系统托盘 (app/desktop_tray.py) ───────────────────────────────────
+# pystray 顶层按平台动态 import 后端 (_win32/_darwin/_xorg/...), 只声明当前
+# 平台那个 —— 别用 collect_submodules: 它 import 全部后端, Linux 构建机上
+# 缺 gi 会炸。图标在运行时按路径读, 必须落 datas。
+hiddenimports += [
+    "pystray",
+    {"win32": "pystray._win32", "darwin": "pystray._darwin"}.get(
+        sys.platform, "pystray._xorg"
+    ),
+]
+datas += [(str(ROOT / "brand" / "icon.ico"), "brand")]
+
 # ── 系统通知后端 (winotify/plyer 按平台动态导入) ─────────────────────
 if sys.platform == "win32":
     hiddenimports += collect_submodules("winotify")

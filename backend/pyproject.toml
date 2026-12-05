@@ -56,9 +56,11 @@ backtest = [
     "vectorbt>=0.26",
 ]
 
-# 桌面客户端依赖: pywebview 桌面窗口。打包用 (PyInstaller), 生产/Docker 不需要。
+# 桌面客户端依赖: pywebview 桌面窗口 + pystray 系统托盘。打包用 (PyInstaller),
+# 生产/Docker 不需要。
 # 启用:`uv sync --extra desktop`
 desktop = [
+    "pystray>=0.19",
     "pywebview>=5.0",
 ]
 

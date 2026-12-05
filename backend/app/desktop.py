@@ -9,7 +9,8 @@
   2. 选可用端口 — 从 settings.port 起, 被占则递增
   3. 后台线程起 uvicorn (仅监听 127.0.0.1, 不暴露外网)
   4. 主线程起 pywebview 窗口渲染前端
-  5. 窗口关闭 → 优雅停止 uvicorn → 进程退出
+  5. 关窗收进系统托盘 (app/desktop_tray.py); 托盘菜单「退出」才真正
+     停 uvicorn 并退出进程
 
 不含: 业务逻辑、配置持久化、监控告警 (全在 app.main 里)。
 """
@@ -663,10 +664,19 @@ def _open_window(url: str, server_thread: threading.Thread | None = None) -> Non
         confirm_close=False,
     )
     # 继承隐藏启动标志时首次显示可能被抑制, GUI 就绪后再显式显示 (同失败页)。
-    webview.start(
-        lambda: window.show(), debug=False,
-        private_mode=False, storage_path=str(storage_path),
-    )
+    # 托盘: 关窗收进托盘 (应用继续跑), 托盘菜单「退出」才结束进程。
+    # 起不来 (无桌面环境/缺依赖) 返回 None, 退回「关窗即退出」。
+    from app.desktop_tray import attach
+
+    tray = attach(window, _APP_NAME)
+    try:
+        webview.start(
+            lambda: window.show(), debug=False,
+            private_mode=False, storage_path=str(storage_path),
+        )
+    finally:
+        if tray is not None:
+            tray.stop()
 
 
 def _open_static_window(html_text: str) -> None:
@@ -703,6 +713,11 @@ def main() -> int:
         _ensure_data_dir_writable()
 
         if not _acquire_single_instance():
+            # 已有实例多半收在托盘里 —— 通知它把窗口亮出来, 否则用户看到
+            # 的是「双击没反应」。
+            from app.desktop_tray import request_activate
+
+            request_activate()
             return 0
         instance_acquired = True
 
@@ -753,9 +768,10 @@ def main() -> int:
         logger.info("打开桌面窗口: %s", url)
         _open_window(url, server_thread)
 
-        # 窗口关闭 → 后端优雅收尾后进程退出。不能只靠 daemon 线程被回收:
-        # 线程池 worker 与 spawn 子进程在解释器收尾时被 join, 长任务在跑时
-        # 进程会一直挂在任务管理器里 (用户以为没退出)。
+        # 走到这里 = 托盘菜单「退出」或托盘不可用时的关窗 (普通关窗只会
+        # 收进托盘, _open_window 不返回)。后端优雅收尾后进程退出。不能只靠
+        # daemon 线程被回收: 线程池 worker 与 spawn 子进程在解释器收尾时会
+        # 被 join, 长任务在跑时进程会一直挂在任务管理器里 (用户以为没退出)。
         logger.info("窗口已关闭, 停止后端")
         _stop_backend(server_thread)
         logger.info("桌面版退出")
