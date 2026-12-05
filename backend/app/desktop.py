@@ -121,22 +121,21 @@ def _precheck_mining_lock() -> str | None:
 
 
 def _bootstrap_mesh() -> None:
-    """启动前接入数据网段。失败只记日志，不阻断后端启动。
+    """后台接入数据网段, 不阻塞启动。
 
-    后端起来后用户仍可在设置页手动填地址；组网失败不该让整个应用打不开。
+    不能同步等: 首次建 TUN 要装 wintun 驱动 + 走一次 UAC, 实测几十秒,
+    期间桌面窗口打不开, 用户会以为程序卡死。建网与起后端并行, 结果写进
+    mesh_bootstrap 的进程级状态, 设置页「数据网段」实时显示并在成功后自动
+    转成已接入; 数据页本身有轮询, TUN 起来后自然恢复。
     """
-    from app.mesh_bootstrap import ensure_mesh
+    from app.mesh_bootstrap import ensure_mesh_async
     from app.plugins.center.provider import center_token
 
-    try:
-        result = ensure_mesh(center_token())
-    except Exception:
-        logger.exception("网段自举异常")
+    token = center_token()
+    if not token:
+        logger.info("网段: 未登录, 跳过 (登录成功后会补建)")
         return
-    if result.ok:
-        logger.info("网段: %s", result.detail)
-    else:
-        logger.warning("网段未接入: %s", result.detail)
+    ensure_mesh_async(token)
 
 
 def _acquire_single_instance() -> bool:

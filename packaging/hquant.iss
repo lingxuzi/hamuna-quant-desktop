@@ -78,6 +78,16 @@ PrivilegesRequired=lowest
 ; 允许用户在向导中自由选择安装目录
 DisableDirPage=no
 
+; Setup.exe 自身的版本资源。Inno 默认会把 AppName/AppVersion/Publisher 写进去,
+; 但显式声明更完整 —— 补上 FileDescription 和版权行, 让资源管理器「详细信息」
+; 里是个正常的商业软件条目, 而不是元数据残缺的裸 PE (杀软启发式会看这些)。
+VersionInfoVersion={#MyAppVersion}
+VersionInfoProductName={#MyAppName}
+VersionInfoProductVersion={#MyAppVersion}
+VersionInfoCompany={#MyAppPublisher}
+VersionInfoDescription={#MyAppName} 安装程序
+VersionInfoCopyright=Copyright (C) {#MyAppPublisher}
+
 ; 压缩
 Compression=lzma2/ultra64
 SolidCompression=yes
