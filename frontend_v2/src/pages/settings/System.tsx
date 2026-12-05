@@ -43,7 +43,7 @@ export function SettingsSystemPanel() {
   const [extTpl, setExtTpl] = useState(() => loadStockExternalTemplate())
   const [clearing, setClearing] = useState(false)
 
-  // ===== 数据网段 (EasyTier) =====
+  // ===== 数据网段 =====
   // 建网失败原本只写 data/logs/desktop.log, 用户看到的是「应用能开但拉不到数」。
   // 这里把最近一次结果摆到界面上, 并给一个重试入口 (失败时最常见的原因是
   // UAC 被拒或授权超时, 重试一次就能过)。
@@ -61,6 +61,11 @@ export function SettingsSystemPanel() {
       toast(r.ok ? '已接入数据网段' : (r.detail || '接入失败'), r.ok ? 'success' : 'error')
     },
     onError: (e) => toast((e as Error).message || '接入失败', 'error'),
+  })
+  const meshDownload = useMutation({
+    mutationFn: () => api.meshComponentInstall(),
+    onSuccess: () => qc.invalidateQueries({ queryKey: QK.meshStatus }),
+    onError: (e) => toast((e as Error).message || '下载失败', 'error'),
   })
 
   // ===== 界面缩放 (桌面客户端无浏览器缩放快捷键, CSS zoom 作用于 <html>) =====
@@ -226,7 +231,16 @@ export function SettingsSystemPanel() {
         <SectionHead icon={Network} title="数据网段" className="mb-4" />
 
         <div className="rowset">
-          <SettingRow label="接入状态" desc={mesh?.connected ? '本机已在数据网段内' : (mesh?.detail || '尚未接入')}>
+          <SettingRow
+            label="接入状态"
+            desc={
+              mesh?.connected
+                ? '本机已在数据网段内'
+                : mesh?.component_required && !mesh?.component_installed
+                  ? (mesh.downloading ? `正在下载必要文件 ${mesh.progress}%` : '需要先下载必要文件')
+                  : (mesh?.detail || '尚未接入')
+            }
+          >
             <span className={cn(
               'inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold tracking-wider',
               mesh?.connected
@@ -235,21 +249,39 @@ export function SettingsSystemPanel() {
             )}>
               {mesh?.connected
                 ? '已接入'
-                : mesh?.core_present === false
-                  ? '缺组件'
+                : mesh?.component_required && !mesh?.component_installed
+                  ? (mesh.downloading ? '下载中' : '缺组件')
                   // 进程在跑但没拿到地址: 正在连 / 卡在建 TUN, 不是没启动
                   : mesh?.core_running
                     ? '连接中'
                     : '未接入'}
             </span>
           </SettingRow>
-          {mesh && !mesh.connected && (
+          {mesh && !mesh.connected && mesh.component_required && !mesh.component_installed && (
+            <SettingRow
+              label="下载必要文件"
+              desc={
+                mesh.downloading
+                  ? '下载在后台进行，完成后将自动接入'
+                  : (mesh.download_error || '连接数据服务所需的运行组件，仅需下载一次')
+              }
+            >
+              <button
+                className="ctl-btn ctl-sm"
+                disabled={meshDownload.isPending || mesh.downloading}
+                onClick={() => meshDownload.mutate()}
+              >
+                {mesh.downloading ? '下载中…' : meshDownload.isPending ? '正在开始…' : '下载'}
+              </button>
+            </SettingRow>
+          )}
+          {mesh && !mesh.connected && (!mesh.component_required || mesh.component_installed) && (
             <SettingRow
               label="重试接入"
               desc={mesh.core_present === false
-                ? '安装包未包含 easytier-core, 需重新安装'
+                ? '运行组件缺失，请重新安装或下载必要文件'
                 : mesh.core_running
-                  ? 'easytier 已在运行，将等待地址出现'
+                  ? '连接进程已在运行，将等待地址出现'
                   : '将重新申请配置并请求一次系统授权'}
             >
               <button

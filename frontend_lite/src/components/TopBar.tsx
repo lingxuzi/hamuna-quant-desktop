@@ -4,6 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { api } from '../lib/api'
 import { useUpdateCheck } from '../lib/updateCheck'
 import { UpdateDialog } from './UpdateDialog'
+import { ComponentSetupDialog } from './ComponentSetupDialog'
 
 /**
  * 顶栏。所有页面共用这一个组件。
@@ -66,6 +67,9 @@ export function TopBar() {
           onClose={() => setUpdateOpen(false)}
         />
       )}
+
+      {/* 首次启动: 运行组件缺失时下载必要文件 (桌面版专有, 装完自动消失) */}
+      <ComponentSetupDialog />
     </header>
   )
 }

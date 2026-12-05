@@ -678,6 +678,23 @@ export const api = {
   // 数据状态（只读）
   dataStatus: () => request<DataStatus>('/api/data/status'),
 
+  // 运行组件按需下载（桌面版首次启动缺组件时弹窗引导下载，装完自动建网）
+  meshStatus: () =>
+    request<{
+      connected: boolean
+      ok: boolean | null
+      detail: string
+      core_present: boolean
+      core_running: boolean
+      component_required: boolean
+      component_installed: boolean
+      downloading: boolean
+      progress: number
+      download_error: string
+    }>('/api/mesh/status'),
+  meshComponentInstall: () =>
+    request<{ ok: boolean; detail: string }>('/api/mesh/component/install', { method: 'POST' }),
+
   // 数据完整性：报告只读，扫描/修补复用盘后管道的 job 表（用 pipelineJob 轮询）
   dataIntegrity: () =>
     request<{

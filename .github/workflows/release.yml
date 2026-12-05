@@ -199,83 +199,6 @@ jobs:
         working-directory: backend
         run: uv pip install pyinstaller
 
-      - name: 准备 EasyTier 组网组件
-        # packaging/easytier/ 在 .gitignore 里 (每个平台 8–25MB, 随版本变),
-        # 构建机必须自己备料。以前这步靠人肉按 README-easytier.md 做, 没人做 ——
-        # 线上包一直不含 easytier-core, 客户端启动只能报「安装包缺少 easytier-core
-        # 组件」, 用户得手填 CENTER_URL。现在搁进 CI, 谁构建谁备料。
-        #
-        # 版本必须与现网一致 (README-easytier.md「版本约束」: VPS / 中心 / 客户端
-        # 三方同版本), 故钉死而非取 latest。
-        env:
-          ET_VERSION: v2.6.4
-          PLATFORM: ${{ matrix.platform }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          case "$PLATFORM" in
-            windows) PKG="easytier-windows-x86_64" ;;
-            macos)   PKG="easytier-macos-aarch64" ;;   # 只发 Apple Silicon
-            linux)   PKG="easytier-linux-x86_64" ;;
-            *) echo "::error::未知平台: $PLATFORM"; exit 1 ;;
-          esac
-          url="https://github.com/EasyTier/EasyTier/releases/download/$ET_VERSION/$PKG-$ET_VERSION.zip"
-          echo "下载 $url"
-          # --retry: 国内到 GitHub release 常半路断流 (实测 20MB 包断一次),
-          # 断点续传 + 重试能救回来。
-          curl -fsSL --retry 5 --retry-delay 3 --retry-all-errors -C - \
-            --max-time 600 -o "$RUNNER_TEMP/easytier.zip" "$url"
-
-          # 用 Python 的标准库解压, 不用 unzip:
-          #   - windows runner 是 pwsh, Git Bash 里没有 unzip; 切 shell 又会让
-          #     下面这段在三个平台走不同代码路径。
-          #   - 只取 easytier-core + Windows 的 TUN 驱动 wintun.dll —— easytier-web /
-          #     easytier-cli 用不到, 带上只是把安装包撑大 50MB。
-          #
-          #   文件清单不能想当然, 以 PE 导入表为准:
-          #   - packet.dll 是 easytier-core.exe 的【静态导入】(PacketOpenAdapter
-          #     等 11 个符号, 无 Delay Import Directory) —— 缺了它 Windows 加载器
-          #     在进 main 之前就失败, 报「找不到 packet.dll」, 整个客户端建不了网。
-          #   - WinDivert64.sys 不在导入表里, 只服务 faketcp 隧道, 我们走 UDP +
-          #     tcp:// peer 用不到; 它是内核驱动, 被恶意软件滥用严重, 是杀软
-          #     启发式的头号目标 —— 不要带。
-          #   - wintun.dll 是 TUN 适配器驱动, 运行时动态加载, 必需。
-          #   移除 packet.dll 来降误报是错误的历史做法 (v0.3.38 建网失败根因)。
-          #   - zip 内层目录名随版本变, 按 basename 匹配, 不写死路径。
-          ET_ZIP="$RUNNER_TEMP/easytier.zip" PLATFORM="$PLATFORM" \
-          uv run --no-project python - <<'PY'
-          import os, sys, zipfile
-          from pathlib import Path
-
-          platform = os.environ["PLATFORM"]
-          want = ({"easytier-core.exe", "wintun.dll", "Packet.dll"}
-                  if platform == "windows" else {"easytier-core"})
-          dest = Path("packaging/easytier")
-          dest.mkdir(parents=True, exist_ok=True)
-
-          got = set()
-          with zipfile.ZipFile(os.environ["ET_ZIP"]) as z:
-              for info in z.infolist():
-                  base = os.path.basename(info.filename)
-                  if info.is_dir() or base not in want:
-                      continue
-                  # -j 语义: 只取文件本体, 丢掉 zip 内的顶层目录
-                  with z.open(info) as src, open(dest / base, "wb") as out:
-                      out.write(src.read())
-                  if platform != "windows":
-                      os.chmod(dest / base, 0o755)   # zip 不带 x 位
-                  got.add(base)
-
-          # 缺料时 spec 只打警告继续打包, 产出启动即残废。这里显式拦住,
-          # 让构建红在 easytier 这一步, 而不是发出去才发现。
-          missing = want - got
-          if missing:
-              sys.exit(f"::error::zip 里缺少 {sorted(missing)}; 实际可取: {sorted(got)}")
-          for f in sorted(got):
-              print(f"  {f}  {(dest / f).stat().st_size:,} bytes")
-          PY
-          rm -f "$RUNNER_TEMP/easytier.zip"
-
       - name: 打包 (PyInstaller)
         # 在 backend 目录跑 (用该目录的 venv: pywebview/polars 等依赖)。
         # 产物输出到 backend/dist/<appdir>/ (PyInstaller 默认路径), appdir 由
@@ -431,6 +354,85 @@ jobs:
     if: ${{ !cancelled() && needs.build.result != 'skipped' }}
     runs-on: ubuntu-latest
     steps:
+      - name: 打包运行组件 (组网二进制) 供客户端按需下载
+        # 安装包不再内置组网组件 (约 25MB 的无签名 PE + Npcap 组件, 是杀软误报
+        # 主因), 客户端首次使用时用电脑版从 R2 的 components/ 下载。
+        # 这里把三平台组件 zip 连同清单 (sha256/size) 造出来, 下一步统一传 R2。
+        #
+        # 版本必须与现网一致 (README-easytier.md「版本约束」: VPS / 中心 / 客户端
+        # 三方同版本), 故钉死而非取 latest。
+        # 与 R2 上传步骤同样的前置条件: 没配更新基址就不必造, 反正没处传。
+        if: ${{ vars.HQUANT_UPDATE_BASE_URL != '' }}
+        env:
+          ET_VERSION: v2.6.4
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p components
+          ET_VERSION="$ET_VERSION" python3 - <<'PY'
+          import hashlib, json, os, time, urllib.request, zipfile
+          from pathlib import Path
+
+          version = os.environ["ET_VERSION"]
+          # 每个平台必需文件 (与 app/services/component_download.py 的 _REQUIRED 一致):
+          # - easytier-core.exe 的 PE 导入表里有 Packet.dll (11 个符号, 无延迟
+          #   加载表), 缺了它 Windows 加载器在进 main 之前就失败 —— 必带。
+          # - WinDivert64.sys 不在导入表, 只服务 faketcp 隧道, 且是内核驱动、
+          #   杀软启发式头号目标 —— 不带。
+          # - wintun.dll 是 TUN 适配器驱动, 运行时动态加载, 必需。
+          required = {
+              "windows": ("easytier-core.exe", "wintun.dll", "Packet.dll"),
+              "macos": ("easytier-core",),
+              "linux": ("easytier-core",),
+          }
+          pkg = {
+              "windows": "easytier-windows-x86_64",
+              "macos": "easytier-macos-aarch64",   # 只发 Apple Silicon
+              "linux": "easytier-linux-x86_64",
+          }
+          for plat, files in required.items():
+              url = (f"https://github.com/EasyTier/EasyTier/releases/download/"
+                     f"{version}/{pkg[plat]}-{version}.zip")
+              print(f"下载 {url}")
+              tmp = Path(f"/tmp/et-{plat}.zip")
+              # 断流重试: 20MB+ 的包偶发半路断开, 单次下载失败不该让整次发版红
+              for attempt in range(1, 6):
+                  try:
+                      urllib.request.urlretrieve(url, tmp)
+                      break
+                  except OSError as e:
+                      if attempt == 5:
+                          raise
+                      print(f"  第 {attempt} 次失败: {e}, 重试…")
+                      time.sleep(3 * attempt)
+
+              out = Path(f"components/mesh-{plat}-{version}.zip")
+              got = set()
+              with zipfile.ZipFile(tmp) as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+                  for info in zin.infolist():
+                      base = os.path.basename(info.filename)
+                      if info.is_dir() or base not in files:
+                          continue
+                      # zip 内的顶层目录随版本变, 按 basename 取, 丢掉目录层级
+                      zout.writestr(base, zin.read(info))
+                      got.add(base)
+              missing = set(files) - got
+              if missing:
+                  raise SystemExit(f"{plat}: zip 里缺少 {sorted(missing)}; 实际可取: {sorted(got)}")
+              tmp.unlink()
+
+              data = out.read_bytes()
+              manifest = {
+                  "version": version,
+                  "path": f"components/{out.name}",
+                  "size": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              }
+              Path(f"components/mesh-{plat}.json").write_text(
+                  json.dumps(manifest, indent=2), encoding="utf-8")
+              print(f"  {out.name}  {len(data):,} bytes")
+          PY
+
       - name: 生成并上传 latest.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -659,6 +661,29 @@ jobs:
           export AWS_CONFIG_FILE
           printf '[default]\ns3 =\n  addressing_style = path\n' > "$AWS_CONFIG_FILE"
 
+          # 运行组件先传 (客户端取组件清单前, zip 必须已在 R2 上)。
+          # zip 名带组件版本, 可以长缓存; 清单固定名, 短缓存。
+          if [ -d components ]; then
+            shopt -s nullglob
+            for f in components/mesh-*-*.zip; do
+              echo "上传 $(basename "$f") → s3://$R2_BUCKET/components/$(basename "$f")"
+              aws s3 cp "$f" "s3://$R2_BUCKET/components/$(basename "$f")" \
+                --endpoint-url "$EP_HOST" \
+                --content-type "application/zip" \
+                --cache-control "public, max-age=31536000, immutable"
+            done
+            for m in components/mesh-*.json; do
+              echo "上传 $(basename "$m") → s3://$R2_BUCKET/components/$(basename "$m")"
+              aws s3 cp "$m" "s3://$R2_BUCKET/components/$(basename "$m")" \
+                --endpoint-url "$EP_HOST" \
+                --content-type "application/json" \
+                --cache-control "public, max-age=300"
+            done
+            shopt -u nullglob
+          else
+            echo "::warning::components/ 不存在, 本次未发布运行组件 (客户端按需下载会失败)"
+          fi
+
           # 安装包也进 R2 —— 清单里的下载地址指向这里。国内直连 GitHub 下 130MB
           # 又慢又容易断, R2 是我们自己的对外通道, 客户端只认这一个域名。
           # 先传安装包再传清单: 顺序反了会出现「清单已更新、安装包还没到」的空窗,
@@ -722,3 +747,22 @@ jobs:
             done
             echo "::notice::更新清单已发布: $UB/$m"
           done
+
+          # 运行组件的公网自检 —— 客户端 (后端进程, 非浏览器) 直接 GET 这两个地址,
+          # 读不到就永远弹「下载失败」。zip 名从清单里取, 不在这里重复拼。
+          if [ -d components ]; then
+            for plat in windows macos linux; do
+              murl="$UB/components/mesh-$plat.json"
+              curl -fsS -o /dev/null --max-time 60 "$murl" || {
+                echo "::error::组件清单读不到: $murl"
+                exit 1
+              }
+              zurl=$(curl -fsS --max-time 60 "$murl" | UB="$UB" python3 -c \
+                "import json,sys,os; print(os.environ['UB'] + '/' + json.load(sys.stdin)['path'])")
+              code=$(curl -s -o /dev/null -w '%{http_code}' -I --max-time 60 "$zurl" || echo 000)
+              case "$code" in
+                200|206) echo "组件可下载: $zurl" ;;
+                *) echo "::error::组件包地址不可用 (http $code): $zurl"; exit 1 ;;
+              esac
+            done
+          fi

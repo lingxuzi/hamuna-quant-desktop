@@ -48,6 +48,12 @@ _MESH_READY_TIMEOUT_S = 60.0
 _MESH_POLL_INTERVAL_S = 0.5
 # easytier 自写日志的尾部最多带多少行到失败原因里 (够看出握手/TUN 哪步断的)
 _LOG_TAIL_LINES = 8
+# console.log 单份上限, 超了 spawn 前挪成 .1 (只留上一份)。
+_CONSOLE_LOG_MAX_BYTES = 1024 * 1024
+# 多网卡机器 (WSL/Docker/VMware/APIPA) 上 easytier 会为每个本地地址试连每个
+# peer, 绑不上的都记一条 ERROR —— 上游设计噪音, 不代表会话失败 (握手往往已经
+# 成功)。拼进失败原因时滤掉, 否则真正的 TUN/握手错误会被挤出尾部。
+_LOG_NOISE = ("bind addr fail",)
 
 # 最近一次建网结果, 供 /api/mesh/status 与设置页展示。
 # 进程级单例: 登录路径 (后台线程) 写, 状态端点读。
@@ -74,20 +80,35 @@ def _set_last(result: MeshResult) -> MeshResult:
 
 
 def _bundle_root() -> Path:
-    """安装包里 easytier 资源所在目录。
+    """easytier 组件所在目录，按优先级找。
 
-    PyInstaller onedir: 资源在 _internal/easytier/ 下（见 packaging/hquant.spec）。
-    开发模式: 仓库根 packaging/easytier/。
+    1. ``data/components/easytier/`` —— 首次使用按需下载到这里（主路径）。
+       安装包不再内置约 25MB 的组网二进制：它是杀软误报的主因（Packet.dll
+       是 Npcap 组件、easytier-core 无签名），而且多数用户环境用不到组网。
+    2. PyInstaller 内置目录 —— 老版本安装包的兼容路径（_MEIPASS/easytier）。
+    3. 开发模式: 仓库根 packaging/easytier/。
+
+    ``_core_binary`` 按顺序取第一个真实存在 core 的目录。
     """
     if getattr(sys, "frozen", False):
         return Path(sys._MEIPASS) / "easytier"  # type: ignore[attr-defined]
     return Path(__file__).resolve().parents[2] / "packaging" / "easytier"
 
 
+def _component_root() -> Path:
+    """按需下载的组件目录（用户数据目录下，覆盖安装不丢）。"""
+    from app.config import settings
+
+    return settings.data_dir / "components" / "easytier"
+
+
 def _core_binary() -> Path | None:
     name = "easytier-core.exe" if sys.platform == "win32" else "easytier-core"
-    p = _bundle_root() / name
-    return p if p.exists() else None
+    for root in (_component_root(), _bundle_root()):
+        p = root / name
+        if p.exists():
+            return p
+    return None
 
 
 # Windows 上 easytier-core.exe 启动时必须同目录就位的库。
@@ -127,13 +148,35 @@ def _console_log() -> Path:
 
 
 def _read_tail(path: Path, limit: int) -> str:
-    """读文件最后 limit 个非空行, 拼成一行; 读不到返回空串。"""
+    """读文件最后 limit 个非空、非噪音行, 拼成一行; 读不到返回空串。
+
+    先过滤再截断: console.log 在多网卡机器上可能整段都是 bind fail, 先截断
+    会把仅剩的一条真错误挤掉。
+    """
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return ""
-    tail = [ln.strip() for ln in lines[-limit:] if ln.strip()]
-    return " | ".join(tail)
+    tail = [
+        ln.strip()
+        for ln in lines
+        if ln.strip() and not any(n in ln for n in _LOG_NOISE)
+    ]
+    return " | ".join(tail[-limit:])
+
+def _rotate_console_log(path: Path) -> None:
+    """console.log 超过 1MB 就挪成 .1（只留上一份）。
+
+    必须 spawn 前做: 提权进程活着时持有句柄, Windows 上改名/截断都不行。
+    spawn 时的 `>` 本来会把旧文件直接截断清空 —— 先挪走, 上一次运行涨大的
+    现场至少留了一份。跨进程不会累积; 单次运行内的上限由 console 级别
+    (warn) 和 easytier 自身的文件轮转控制。
+    """
+    try:
+        if path.exists() and path.stat().st_size > _CONSOLE_LOG_MAX_BYTES:
+            os.replace(path, path.with_name(path.name + ".1"))
+    except OSError:
+        pass
 
 
 def _log_tail(limit: int = _LOG_TAIL_LINES) -> str:
@@ -147,7 +190,12 @@ def _log_tail(limit: int = _LOG_TAIL_LINES) -> str:
     if tail:
         return tail
     try:
-        logs = sorted(_log_dir().glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        # *.log* 兼容 easytier 自己轮转出的历史文件; 排除 console.log.1 ——
+        # 那是上一次运行的输出, 读进来会把旧错误算到这次失败头上。
+        logs = sorted(
+            (p for p in _log_dir().glob("*.log*") if not p.name.startswith("console.log")),
+            key=lambda p: p.stat().st_mtime, reverse=True,
+        )
     except OSError:
         return ""
     return _read_tail(logs[0], limit) if logs else ""
@@ -281,6 +329,7 @@ def _spawn_elevated(core: Path, conf: Path, log_dir: Path) -> bool:
         stdout。两者缺一个, 现场就只剩一句「超时」。
     """
     console_log = _console_log()
+    _rotate_console_log(console_log)
     # easytier 的 ET_ 环境变量等价于同名命令行参数。用环境变量而不是命令行
     # 传路径: Windows 上 Start-Process 的 ArgumentList 按空格拼串, 含空格的
     # 安装路径 (C:\Program Files\...) 会被拆成多个参数; 环境变量没有这个问题。
@@ -290,6 +339,13 @@ def _spawn_elevated(core: Path, conf: Path, log_dir: Path) -> bool:
         "ET_CONFIG_FILE": str(conf),
         "ET_FILE_LOG_DIR": str(log_dir),
         "ET_CONSOLE_LOG_LEVEL": "warn",
+        # 文件日志级别默认空 → easytier 不建文件层, 连上/握手成功全程不落盘,
+        # 「连上了没有」在日志里永远看不到。info 才有 connect peer ok 这类行。
+        # 每份 1MB × 5 份 = 5MB 上限, 轮转交给 easytier 自己做 (运行中也生效;
+        # console.log 的轮转只能发生在 spawn 前, 进程活着时句柄改不了名)。
+        "ET_FILE_LOG_LEVEL": "info",
+        "ET_FILE_LOG_SIZE": "1",
+        "ET_FILE_LOG_COUNT": "5",
     }
 
     if sys.platform == "win32":
@@ -374,13 +430,13 @@ def _join_mesh(api_key: str, cfg: dict | None = None) -> MeshResult:
     """
     core = _core_binary()
     if core is None:
-        return MeshResult(False, "安装包缺少 easytier-core 组件")
+        return MeshResult(False, "缺少运行组件（首次启动会自动下载）")
 
     missing = _missing_deps(core)
     if missing:
         # 缺静态导入库时 Windows 只弹一个系统错误框然后进程消失, 重试多少次
         # 都一样。提前报出文件名, 否则现场看到的永远只是 60s 超时。
-        return MeshResult(False, f"安装包缺少组网组件: {', '.join(missing)}")
+        return MeshResult(False, f"运行组件缺少文件: {', '.join(missing)}，请在设置页重新下载")
 
     if cfg is None:
         cfg = _fetch_config(api_key)
@@ -416,11 +472,11 @@ def _wait_for_tun(cfg: dict, *, spawned: bool) -> MeshResult:
 
     tail = _log_tail()
     if not spawned:
-        detail = "easytier 已在运行，但网段地址仍未出现"
+        detail = "连接进程已在运行，但网段地址仍未出现"
     else:
         detail = f"网段连接超时（{int(_MESH_READY_TIMEOUT_S)}s 内未获得地址）"
     if tail:
-        detail += f" — easytier: {tail}"
+        detail += f" — 日志: {tail}"
     logger.warning("网段未就绪, easytier 日志尾部: %s", tail or "(无日志)")
     return MeshResult(False, detail)
 

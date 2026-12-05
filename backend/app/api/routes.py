@@ -91,9 +91,11 @@ def mesh_status() -> dict:
     easytier-core 可能在两次调用之间崩掉。
     """
     from app import mesh_bootstrap
+    from app.services import component_download
 
     connected = mesh_bootstrap._tun_present()
     last = mesh_bootstrap.last_result()
+    comp = component_download.status()
     return {
         "connected": connected,
         "ok": last.ok if last else None,
@@ -102,7 +104,26 @@ def mesh_status() -> dict:
         # 进程在跑但没拿到地址 ≠ 进程根本没起来, 两种故障的下一步完全不同,
         # 所以状态里要能分开看。
         "core_running": mesh_bootstrap._core_running(),
+        # 运行组件按需下载 (安装包不再内置组网二进制)。
+        # required=False (源码/Docker) 时前端不弹窗也不显示这一块。
+        "component_required": comp["required"],
+        "component_installed": comp["installed"],
+        "downloading": comp["downloading"],
+        "progress": comp["progress"],
+        "download_error": comp["error"],
     }
+
+
+@router.post("/api/mesh/component/install")
+def mesh_component_install() -> dict:
+    """开始下载运行组件 (用户点「立即下载」)。后台下载, 用 status 轮询进度。"""
+    from app.services import component_download
+
+    if component_download.installed():
+        return {"ok": True, "detail": "已安装"}
+    if not component_download.install_async():
+        return {"ok": True, "detail": "正在下载"}
+    return {"ok": True, "detail": "已开始下载"}
 
 
 @router.post("/api/mesh/reconnect")

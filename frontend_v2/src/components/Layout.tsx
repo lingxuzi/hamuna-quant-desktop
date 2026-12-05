@@ -12,6 +12,7 @@ import { DailyDataHealthNotice } from '@/components/data/DailyDataHealthNotice'
 import { StockAnalysisHost } from '@/components/stock-analysis/StockAnalysisHost'
 import { StockPreviewHost } from '@/components/StockPreviewHost'
 import { UpdateDialog } from '@/components/UpdateDialog'
+import { ComponentSetupDialog } from '@/components/ComponentSetupDialog'
 import { StockAnalysisBubble } from '@/components/stock-analysis/StockAnalysisBubble'
 import { MarketAwareHost } from '@/components/screener/MarketAwareHost'
 import {
@@ -1156,6 +1157,8 @@ export function Layout() {
           onClose={() => setUpdateOpen(false)}
         />
       )}
+      {/* 首次启动: 运行组件缺失时下载必要文件 (桌面版专有, 装完自动消失) */}
+      <ComponentSetupDialog />
       {/* 入口闸门: 本地日K有未完成的修补/重算时, 阻塞到修完为止 */}
       <BootGate />
 

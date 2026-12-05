@@ -69,10 +69,17 @@ for a in "$@"; do
   prev="$a"
 done
 echo "CURL_URL $url" >&2
-# FAKE_ASSET_CODE: 只作用于安装包 (非 latest.json), 用来模拟安装包没传上去
+# 组件清单没有 -o 时正文直接打到 stdout (上传后自检就是这么读 path 的)
+case "$url" in
+  */components/mesh-*.json)
+    f="components/${url##*/}"
+    [ -f "$f" ] && cat "$f"
+    ;;
+esac
+# FAKE_ASSET_CODE: 只作用于安装包, 用来模拟安装包没传上去
 code="${FAKE_HTTP_CODE:-200}"
 case "$url" in
-  */latest.json) ;;
+  */latest.json|*/components/*) ;;
   *) [ -n "${FAKE_ASSET_CODE:-}" ] && code="$FAKE_ASSET_CODE" ;;
 esac
 [ -n "$hdrout" ] && {
@@ -104,7 +111,7 @@ def _step_script() -> str:
 
 
 def _fixture(work: Path, *, version: str = "0.3.31", base: str, url_override: str = "") -> None:
-    """造出上一步的产物: assets/ 下的安装包 + 同目录的 latest.json。"""
+    """造出上一步的产物: assets/ 下的安装包 + latest.json + components/ 组件包。"""
     (work / "assets").mkdir(parents=True, exist_ok=True)
     exe = f"HQuant-Setup-x64-{version}.exe"
     (work / "assets" / exe).write_bytes(b"stub-installer")
@@ -121,6 +128,18 @@ def _fixture(work: Path, *, version: str = "0.3.31", base: str, url_override: st
         },
     }
     (work / "latest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    # 运行组件包 (上一步「打包运行组件」的产物)
+    comp = work / "components"
+    comp.mkdir()
+    for plat in ("windows", "macos", "linux"):
+        zip_name = f"mesh-{plat}-v2.6.4.zip"
+        (comp / zip_name).write_bytes(b"PK-stub")
+        (comp / f"mesh-{plat}.json").write_text(
+            json.dumps({"version": "v2.6.4", "path": f"components/{zip_name}",
+                        "size": 7, "sha256": "0" * 64}),
+            encoding="utf-8",
+        )
 
 
 def _run(script: str, env: dict, stub_dir: Path, work: Path) -> tuple[int, str]:
@@ -255,6 +274,16 @@ def main() -> int:
     assert "endpoint 非法" in out, out
     assert "UPLOAD_OK" not in out, out
 
+    # 10a. 组件包先于清单上传, 且上传后公网自检通过
+    rc, out = run({**base, "R2_BUCKET": "my-bucket"})
+    assert rc == 0, out
+    assert "components/mesh-windows-v2.6.4.zip s3://my-bucket/components/mesh-windows-v2.6.4.zip" in out, out
+    assert "components/mesh-windows.json s3://my-bucket/components/mesh-windows.json" in out, out
+    # 组件包必须先于 latest.json (组件清单里引用的 zip 得已在 R2 上)
+    assert out.index("UPLOAD_OK s3 cp components/mesh-windows-v2.6.4.zip") < \
+           out.index("UPLOAD_OK s3 cp latest.json"), out
+    assert "组件可下载: https://pub-mybucket.r2.dev/components/mesh-windows-v2.6.4.zip" in out, out
+
     # 10. 上传成功但桶没开 CORS → 报错并给出修复用的 JSON
     rc, out = run({**base, "R2_BUCKET": "my-bucket", "FAKE_CORS": "0"})
     assert rc == 1, out
@@ -280,7 +309,7 @@ def main() -> int:
     assert rc == 1, out
     assert "安装包地址不可用" in out, out
 
-    print("release.yml R2 步骤自检通过: 13 种配置组合行为符合预期")
+    print("release.yml R2 步骤自检通过: 14 种配置组合行为符合预期")
     return 0
 
 

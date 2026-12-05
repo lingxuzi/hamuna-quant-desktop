@@ -3014,6 +3014,12 @@ export const api = {
       detail: string
       core_present: boolean
       core_running: boolean
+      /** 运行组件按需下载 (安装包不再内置组网二进制) */
+      component_required: boolean
+      component_installed: boolean
+      downloading: boolean
+      progress: number
+      download_error: string
     }>('/api/mesh/status'),
   /** 重新申请配置并请求一次系统授权建网 (用户点「重试」)。 */
   meshReconnect: () =>
@@ -3022,6 +3028,11 @@ export const api = {
     request<{ ok: boolean; detail: string }>('/api/mesh/reconnect', {
       method: 'POST',
       timeoutMs: 90_000,
+    }),
+  /** 开始下载运行组件 (后台下载, 轮询 meshStatus 看进度)。 */
+  meshComponentInstall: () =>
+    request<{ ok: boolean; detail: string }>('/api/mesh/component/install', {
+      method: 'POST',
     }),
 
   // ===== Auth (访问认证) =====

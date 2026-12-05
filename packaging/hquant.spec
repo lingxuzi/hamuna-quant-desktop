@@ -194,20 +194,10 @@ datas += [(RESEARCH_TEMPLATE, "app/strategy/research")]
 # 策略种子 → app/strategy/seeds/ (启动时按路径读取种入 custom, 不进 PYZ)
 datas += [(str(ROOT / "backend" / "app" / "strategy" / "seeds"), "app/strategy/seeds")]
 
-# EasyTier 组网组件 → easytier/ (app/mesh_bootstrap.py 按 _MEIPASS/easytier 读)。
-# 按当前构建平台选二进制; CI 的 matrix.os 天然对应, 不需要显式传参。
-# 目录来源见 packaging/README-easytier.md (从官方 release 解压, 不入 Git)。
-_et_dir = ROOT / "packaging" / "easytier"
-if _et_dir.exists():
-    # 剔除 WinDivert 内核驱动: 只服务 faketcp 隧道, 我们不用, 且被恶意软件
-    # 滥用严重, 是杀软启发式的重点扫描目标。
-    # Packet.dll 绝不能剔除 —— 它是 easytier-core.exe 的静态导入依赖
-    # (PE 导入表实测: PacketOpenAdapter 等 11 个符号, 无延迟加载),
-    # 缺了它 Windows 加载器在进 main 之前就失败, 客户端报「找不到 packet.dll」。
-    _et_ban = {"WinDivert64.sys", "WinDivert32.sys", "WinDivert.dll"}
-    datas += [(str(p), "easytier") for p in _et_dir.iterdir() if p.name not in _et_ban]
-else:
-    print("警告: packaging/easytier 不存在, 打出的包不含组网组件", file=sys.stderr)
+# 组网组件不再打进安装包: 约 25MB 的无签名 PE + Npcap 组件 (Packet.dll) 会让
+# 整个 Setup.exe 被杀软重点扫描/误报, 且多数用户用不到组网。改为首次使用时
+# 由 app/services/component_download.py 从 R2 下载到 data/components/easytier/。
+# mesh_bootstrap 先找该目录, 再退回 _MEIPASS/easytier (老版本安装包的兼容路径)。
 
 # ── 排除不需要的重型依赖 (主包不含 vectorbt 回测链) ──────────────────
 excludes = [

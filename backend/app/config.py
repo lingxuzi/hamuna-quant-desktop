@@ -184,6 +184,14 @@ class Settings(BaseSettings):
     # 打包版有默认值 (公网 VPS); 源码运行默认空 → 不报心跳、不做种, 只从中心取数,
     # 这样开发机不会在别人的候选列表里冒出来。要联调对等时显式设 TRACKER_URL。
     tracker_url: str = "http://116.62.181.59:42100" if _IS_FROZEN else ""
+
+    # 运行组件下载基址 (R2 公开桶, 与更新清单同域)。
+    # 安装包不再内置组网二进制 (约 25MB, 且是杀软误报主因), 首次使用时从
+    # 这里按平台下载。源码/Docker 部署留空 → 组件下载端点报告未配置,
+    # 前端不弹窗; 有需要的部署用 UPDATE_BASE_URL 环境变量指到自己的镜像。
+    update_base_url: str = (
+        "https://pub-ca588f64114640eba1c795d23d960d13.r2.dev" if _IS_FROZEN else ""
+    )
     # 已废弃: 客户端恒以 center 为内置源, 不再需要切流开关。保留字段仅为兼容
     # 旧 .env/env 变量不报错, 值不再影响路由。
     center_primary: bool = False

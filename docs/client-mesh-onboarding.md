@@ -18,8 +18,10 @@
   ├─1─ _tun_present()? 本机已有 10.144.x 地址?
   │       是 → 直接进入后端启动（不再提权）
   │
-  ├─2─ 读 _internal/easytier/easytier-core（安装包自带）
-  │       缺 → 记日志，继续启动（用户可在设置页手填中心地址）
+  ├─2─ 找 easytier-core：data/components/easytier/（首次使用从 R2 下载）
+  │       → _MEIPASS/easytier/（老版本安装包兼容）→ 开发模式 packaging/easytier/
+  │       缺 → 记日志，继续启动；桌面版前端弹「下载必要文件」，
+  │             装完由 component_download 自动补建一次
   │
   ├─3─ GET http://116.62.181.59:42100/v1/mesh/config
   │       Authorization: Bearer <api_key>（登录时落盘）

@@ -101,7 +101,8 @@ def test_ensure_mesh_missing_binary(monkeypatch):
     monkeypatch.setattr(mb, "_tun_present", lambda: False)
     monkeypatch.setattr(mb, "_core_binary", lambda: None)
     r = mb.ensure_mesh("key")
-    assert not r.ok and "easytier-core" in r.detail
+    # detail 会原样显示在设置页, 文案不得出现组件名
+    assert not r.ok and "运行组件" in r.detail and "easytier" not in r.detail.lower()
 
 
 def test_missing_deps_reports_static_import_libs(monkeypatch, tmp_path):
@@ -247,6 +248,50 @@ def test_log_tail_prefers_console_log(monkeypatch, tmp_path):
     assert "nothing useful" not in tail
 
 
+def test_log_tail_skips_bind_addr_noise(monkeypatch, tmp_path):
+    """多网卡 bind fail 是上游噪音, 不能把真正的握手错误挤出尾部。"""
+    (tmp_path / "console.log").write_text(
+        "\n".join(
+            f'ERROR easytier::tunnel::tcp: bind addr fail bind_addr=169.254.1.{i}:0 '
+            f'addr=172.29.0.1:12030'
+            for i in range(1, 20)
+        )
+        + "\nERROR CORE::INSTANCE: tun device error Operation not permitted\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(mb, "_log_dir", lambda: tmp_path)
+
+    tail = mb._log_tail()
+    assert "Operation not permitted" in tail
+    assert "bind addr fail" not in tail
+
+
+def test_log_tail_ignores_previous_run(monkeypatch, tmp_path):
+    """console.log.1 是上一次运行的输出, easytier 自己的日志优先于它。"""
+    (tmp_path / "console.log.1").write_text("ERROR stale from last run\n", encoding="utf-8")
+    (tmp_path / "easytier.log").write_text("ERROR fresh this run\n", encoding="utf-8")
+    monkeypatch.setattr(mb, "_log_dir", lambda: tmp_path)
+
+    tail = mb._log_tail()
+    assert "fresh this run" in tail
+    assert "stale" not in tail
+
+
+def test_console_log_rotates_when_oversized(monkeypatch, tmp_path):
+    """console.log 超 1MB 才轮转; 未超时保留 (否则每次启动都丢现场)。"""
+    log = tmp_path / "console.log"
+    log.write_text("x" * (mb._CONSOLE_LOG_MAX_BYTES + 1), encoding="utf-8")
+
+    mb._rotate_console_log(log)
+    assert not log.exists()
+    assert (tmp_path / "console.log.1").exists()
+
+    small = tmp_path / "console.log"
+    small.write_text("keep me", encoding="utf-8")
+    mb._rotate_console_log(small)
+    assert small.exists()
+
+
 def test_spawn_passes_paths_via_env(monkeypatch, tmp_path):
     """路径必须走 ET_ 环境变量: Windows 的 ArgumentList 按空格拼串会拆坏含空格路径。"""
     seen = {}
@@ -273,6 +318,8 @@ def test_spawn_passes_paths_via_env(monkeypatch, tmp_path):
     shell_cmd = seen["cmd"][-1]
     assert "ET_CONFIG_FILE=" in shell_cmd
     assert "ET_FILE_LOG_DIR=" in shell_cmd
+    # 文件日志默认 OFF, 不显式给 info 就永远没有「连上了没有」的记录
+    assert "ET_FILE_LOG_LEVEL=info" in shell_cmd
     assert "console.log" in shell_cmd
     # 含空格路径必须被引号包住, 否则 shell 拆成两个参数
     assert "'/tmp" in shell_cmd or '"' in shell_cmd
