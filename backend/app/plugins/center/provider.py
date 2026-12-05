@@ -59,6 +59,9 @@ _SYMBOLS_PER_REQ = 1000
 _BUSY_MAX_RETRY = 6
 _BUSY_BASE_DELAY_S = 0.5  # 退避基数, 实际 = base * 2^attempt, 上限 capped
 
+# 中心分区日期清单的缓存时长。清单几分钟内不会变, 短到能跟进中心的新分区。
+_DATES_TTL_S = 30.0
+
 
 def _busy_retry_delay(resp: httpx.Response, attempt: int) -> float:
     """503 退避时长: 优先用响应 Retry-After 头, 否则指数退避 (封顶 8s)。"""
@@ -120,6 +123,9 @@ class CenterProvider:
         self._clients_lock = threading.Lock()
         # 测试注入点: _http() 优先用这个 (MockTransport), 否则走线程局部。
         self._client: httpx.Client | None = None
+        # 数据集 → 中心分区日期清单的 TTL 缓存。
+        self._dates_cache: dict[str, tuple[float, set[str] | None]] = {}
+        self._dates_lock = threading.Lock()
 
     def close(self) -> None:
         if self._client is not None:
@@ -155,9 +161,26 @@ class CenterProvider:
 
         整文件回补前先问一次「你到底有哪些天」: 中心没有的日期逐日发 HEAD+GET
         全是 404, 一天的浪费是 2 次请求, 一年就是 730 次。索引一次请求就换掉。
+
+        按数据集缓存 30s: 回补按年切段, 每段都会调 `iter_daily_files` → 每段
+        重下一份同样的清单 (日K 量级 300KB), 10 年回补要下 300+ 次, 实测占
+        整轮回补 12%。清单几分钟内不会变, 缓存 30s 足够。
+
         返回 None 表示索引不可用 (旧版中心 / 网络问题), 调用方退回盲发 ——
         这个优化不能成为正确性依赖。
         """
+        now = time.monotonic()
+        with self._dates_lock:
+            hit = self._dates_cache.get(dataset)
+            if hit and now - hit[0] < _DATES_TTL_S:
+                return hit[1]
+            # 取数在锁内: 回补是 32 线程并发, 锁外取数会让冷启动打出 32 发
+            # 同样的清单请求。
+            dates = self._fetch_available_dates(dataset)
+            self._dates_cache[dataset] = (now, dates)
+        return dates
+
+    def _fetch_available_dates(self, dataset: str) -> set[str] | None:
         try:
             resp = self._request("/v1/files/index", {"dataset": dataset})
             if resp.status_code != 200:

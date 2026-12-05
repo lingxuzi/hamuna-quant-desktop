@@ -453,6 +453,22 @@ def test_iter_daily_files_missing_column_falls_back(provider, monkeypatch):
     monkeypatch.setattr(p, "_fetch_partition", lambda _ds, _d, _a: df)
     assert list(p.iter_daily_files(["2026-08-17"], ["600519.SH"])) == []
 
+def test_available_dates_cached_per_dataset(provider, monkeypatch):
+    """日期清单按数据集缓存 —— 回补按年切段, 每段重下 300KB 清单是纯浪费。"""
+    p = provider
+    calls = {"n": 0}
+
+    def _fetch(dataset):
+        calls["n"] += 1
+        return {"2026-08-17"}
+
+    monkeypatch.setattr(p, "_fetch_available_dates", _fetch)
+    assert p._available_dates("daily") == {"2026-08-17"}
+    assert p._available_dates("daily") == {"2026-08-17"}
+    assert calls["n"] == 1
+    p._available_dates("minute")
+    assert calls["n"] == 2  # 不同数据集另算一份
+
 
 def test_get_adj_factors_prefers_single_file(provider, monkeypatch):
     import datetime as _dt

@@ -17,13 +17,23 @@ NODES = [
 
 
 @pytest.fixture(autouse=True)
-def _clear_cache():
-    """模块级缓存跨用例残留会让结果依赖执行顺序。"""
+def _clear_cache(monkeypatch):
+    """模块级缓存跨用例残留会让结果依赖执行顺序。
+
+    默认把所有 HTTP 打桩成「拿不到」: 单元测试不碰网络, 清单走不通 → 落回
+    HEAD 探测分支。用例要测清单分支时自己再打桩 `_node_dates` / `_http_get`。
+    """
     ps._cand_cache = None
     ps._rank_cache.clear()
+    ps._dates_cache.clear()
+    ps._node_map.clear()
+    monkeypatch.setattr(ps, "_http_get", lambda *a, **k: _Resp(404, {}))
+    monkeypatch.setattr(ps, "_http_head", lambda *a, **k: _Resp(404, {}))
     yield
     ps._cand_cache = None
     ps._rank_cache.clear()
+    ps._dates_cache.clear()
+    ps._node_map.clear()
 
 
 class _Resp:
@@ -37,7 +47,7 @@ class _Resp:
 
 def test_candidates_returns_list(monkeypatch):
     monkeypatch.setattr(ps, "tracker_url", lambda: "http://tracker.test")
-    monkeypatch.setattr(ps.httpx, "get", lambda *a, **k: _Resp(200, {"nodes": NODES}))
+    monkeypatch.setattr(ps, "_http_get", lambda *a, **k: _Resp(200, {"nodes": NODES}))
     assert ps._fetch_candidates() == NODES
 
 
@@ -45,7 +55,7 @@ def test_candidates_empty_when_tracker_unconfigured(monkeypatch):
     """源码运行默认无 TRACKER_URL → 不做对等消费, 也不该发请求。"""
     monkeypatch.setattr(ps, "tracker_url", lambda: "")
     called = []
-    monkeypatch.setattr(ps.httpx, "get", lambda *a, **k: called.append(1) or _Resp(200, {}))
+    monkeypatch.setattr(ps, "_http_get", lambda *a, **k: called.append(1) or _Resp(200, {}))
     assert ps._fetch_candidates() == []
     assert called == []
 
@@ -54,7 +64,7 @@ def test_candidates_failure_returns_empty(monkeypatch):
     def boom(*a, **k):
         raise httpx.ConnectError("down")
 
-    monkeypatch.setattr(ps.httpx, "get", boom)
+    monkeypatch.setattr(ps, "_http_get", boom)
     assert ps._fetch_candidates() == []
 
 
@@ -196,7 +206,7 @@ def test_pick_peer_includes_center_by_latency(monkeypatch):
         seen.append((url, headers or {}))
         return type("R", (), {"status_code": 200})()
 
-    monkeypatch.setattr(ps.httpx, "head", _head)
+    monkeypatch.setattr(ps, "_http_head", _head)
     assert ps.pick_peer("daily", "2026-12-01") == "http://10.144.0.2:3020"
     paths = [u for u, _ in seen if isinstance(u, str)]
     assert any(u.endswith("/v1/files") for u in paths)
@@ -206,13 +216,14 @@ def test_pick_peer_includes_center_by_latency(monkeypatch):
 def test_slave_nodes_have_no_bearer(monkeypatch):
     """从属节点走 /api/node/files, 不加 Authorization (网段地址即门禁)。"""
     node = {"ip": "10.144.1.11", "port": 3018, "kind": "slave"}
+    monkeypatch.setattr(ps, "_candidates", lambda: [node])
     seen = {}
 
     def _head(url, headers=None, **kw):
         seen["url"], seen["headers"] = url, headers or {}
         return type("R", (), {"status_code": 200})()
 
-    monkeypatch.setattr(ps.httpx, "head", _head)
+    monkeypatch.setattr(ps, "_http_head", _head)
     assert ps._has_partition("http://10.144.1.11:3018", "daily", "2026-12-01")
     assert seen["url"].endswith("/api/node/files")
     assert "Authorization" not in seen["headers"]
@@ -343,10 +354,101 @@ def test_fetch_partition_dispatches_by_kind(monkeypatch):
         seen.append((url, headers or {}))
         return type("R", (), {"status_code": 200})()
 
-    monkeypatch.setattr(ps.httpx, "get", _get)
+    monkeypatch.setattr(ps, "_http_get", _get)
     ps.fetch_partition("http://10.144.0.2:3020", "daily", "2026-12-01")
     ps.fetch_partition("http://10.144.1.11:3018", "daily", "2026-12-01")
     assert seen[0][0].endswith("/v1/files")
     assert seen[0][1].get("Authorization") == "Bearer hqc_k"
     assert seen[1][0].endswith("/api/node/files")
     assert "Authorization" not in seen[1][1]
+
+
+# ── 日期清单代替逐分区 HEAD ──────────────────────────────────────
+def test_has_partition_uses_node_date_list(monkeypatch):
+    """清单已知时本地查表, 不发 HEAD —— 逐分区 HEAD 是回补慢的主因之一。"""
+    monkeypatch.setattr(ps, "_node_dates", lambda base, ds: {"2026-12-01"})
+    monkeypatch.setattr(
+        ps, "_http_head", lambda *a, **k: pytest.fail("清单已知时不该再发 HEAD"),
+    )
+    assert ps._has_partition("http://10.144.1.11:3018", "daily", "2026-12-01")
+    assert not ps._has_partition("http://10.144.1.11:3018", "daily", "2026-12-02")
+
+
+def test_node_dates_fetched_once_per_dataset(monkeypatch):
+    """清单拉一次缓存 30s, 之后每个分区本地查表。"""
+    node = {"ip": "10.144.1.11", "port": 3018, "kind": "slave"}
+    monkeypatch.setattr(ps, "_candidates", lambda: [node])
+    calls = {"n": 0}
+
+    def _get(url, params=None, **kw):
+        calls["n"] += 1
+        assert url.endswith("/api/node/index")
+        return _Resp(200, {"dataset": params["dataset"], "dates": ["2026-12-01"]})
+
+    monkeypatch.setattr(ps, "_http_get", _get)
+    assert ps._node_dates("http://10.144.1.11:3018", "daily") == {"2026-12-01"}
+    assert ps._node_dates("http://10.144.1.11:3018", "daily") == {"2026-12-01"}
+    assert calls["n"] == 1
+    ps._node_dates("http://10.144.1.11:3018", "minute")
+    assert calls["n"] == 2  # 不同数据集另算一份
+
+
+def test_node_dates_unavailable_falls_back_to_head(monkeypatch):
+    """清单端点挂了 → 返回 None, 调用方回退 HEAD 探测 (不能打死选源)。"""
+    node = {"ip": "10.144.1.11", "port": 3018, "kind": "slave"}
+    monkeypatch.setattr(ps, "_candidates", lambda: [node])
+    monkeypatch.setattr(ps, "_http_get", lambda *a, **k: _Resp(404, {}))
+    assert ps._node_dates("http://10.144.1.11:3018", "daily") is None
+
+
+def test_pick_peer_prefers_faster_node_by_date_list(monkeypatch):
+    """清单路径下同样按延迟取最快的那台, 且不再发任何 HEAD。"""
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.0.2")
+    monkeypatch.setattr(ps, "_candidates", lambda: NODES[:2])
+    monkeypatch.setattr(ps, "_latency", lambda b, *a: 0.05 if b.endswith(".10:3018") else 0.5)
+    monkeypatch.setattr(
+        ps, "_node_dates",
+        lambda base, ds: {"2026-12-01"} if base.endswith(".10:3018") else set(),
+    )
+    monkeypatch.setattr(
+        ps, "_http_head", lambda *a, **k: pytest.fail("清单已知时不该再发 HEAD"),
+    )
+    assert ps.pick_peer("daily", "2026-12-01") == "http://10.144.1.10:3018"
+    assert ps.pick_peer("daily", "2026-12-02") is None
+
+
+def test_fetch_partition_uses_tight_read_timeout(monkeypatch):
+    """整分区下载的 read 超时要收紧 —— 节点假死时每个分区不能白等一分钟。"""
+    node = {"ip": "10.144.1.11", "port": 3018, "kind": "slave"}
+    monkeypatch.setattr(ps, "_candidates", lambda: [node])
+    seen = {}
+
+    def _get(url, params=None, headers=None, timeout=None, **kw):
+        seen["timeout"] = timeout
+        return type("R", (), {"status_code": 200})()
+
+    monkeypatch.setattr(ps, "_http_get", _get)
+    ps.fetch_partition("http://10.144.1.11:3018", "daily", "2026-12-01")
+    assert seen["timeout"].read == 15.0
+
+
+def test_http_client_is_reused_within_thread():
+    """同线程复用同一个连接池 —— 模块级 httpx.get 每次都新建 TCP 连接。"""
+    assert ps._client() is ps._client()
+
+
+def test_http_client_shared_across_threads():
+    """跨线程共用一个连接池。
+
+    回补每按年切一段就新建一个 32 线程的 executor; 若 client 是线程局部的,
+    每个线程各建一个且随线程销毁不可回收 —— 10 年回补攒下几百个未关闭连接池。
+    """
+    import threading as _t
+
+    seen: list[object] = []
+    threads = [_t.Thread(target=lambda: seen.append(ps._client())) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len({id(c) for c in seen}) == 1

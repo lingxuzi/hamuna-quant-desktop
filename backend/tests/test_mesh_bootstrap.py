@@ -582,8 +582,10 @@ def test_spawn_passes_paths_via_env(monkeypatch, tmp_path):
     # 文件日志默认 OFF, 不显式给 info 就永远没有「连上了没有」的记录
     assert "ET_FILE_LOG_LEVEL=info" in shell_cmd
     assert "console.log" in shell_cmd
-    # 含空格路径必须被引号包住, 否则 shell 拆成两个参数
-    assert "'/tmp" in shell_cmd or '"' in shell_cmd
+    # 含空格路径必须被引号包住, 否则 shell 拆成两个参数。
+    # 断的是「路径本身带引号」, 不是「路径以 /tmp 开头」—— Windows 上 tmp_path
+    # 是 C:\Users\..., 按前缀断言会在原生 Windows 上必挂。
+    assert f"ET_CONFIG_FILE='{tmp_path / 'a b.toml'}'" in shell_cmd
 
 
 def test_timeout_detail_carries_easytier_log(monkeypatch, tmp_path):

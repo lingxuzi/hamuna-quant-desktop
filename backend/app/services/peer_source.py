@@ -3,7 +3,7 @@
 流程 (P2P 方案 §4):
   1. GET  tracker /v1/candidates  → 同网段的活节点
   2. 按链路延迟排序 (HEAD /api/node/index, 不需要有效日期)
-  3. 按顺序 HEAD 探测「谁有这一天」, 第一个命中就是选源
+  3. 按顺序查「谁有这一天」, 第一个命中就是选源
   4. 返回那台的 base URL, 调用方从它拉整分区
 
 协议分派: 中心 (kind=center) 的做种端点是 /v1/files + api_key; 从属节点
@@ -12,8 +12,15 @@
 
 设计取舍:
   - **排序与选源分开缓存**: 链路快慢几分钟内不变 → 按 dataset + 候选指纹缓存 30s;
-    「谁有这一天」每个分区都不同 → 每次现探。旧的单一缓存会返回「有别的日期
-    但没有这天」的节点, 拿 404 回落中心, 等于缓存让对等失效。
+    「谁有这一天」每个分区都不同 → 用节点自己的日期清单本地查表, 不跨分区缓存
+    结论。旧的单一缓存会返回「有别的日期但没有这天」的节点, 拿 404 回落中心,
+    等于缓存让对等失效。
+  - **用节点清单代替逐分区 HEAD**: 中心和从属节点都有「我有哪些天」的端点
+    (中心 /v1/files/index, 从属 /api/node/index), 拉一次缓存 30s, 之后本地查表。
+    逐分区 HEAD 意味着每个分区多一次往返 —— 10 年指数回补 2400 个分区就是
+    2400 次额外 RTT, 实测占整轮回补 1/3 耗时。清单拿不到才回退 HEAD (老节点)。
+  - **连接池**: 对等层是加速层, 传输不能比直连中心还差。模块级 httpx.get 每次
+    新建 client + 新建 TCP 连接, 实测 40 次请求 5.29s vs 连接池 2.58s (2x)。
   - **候选列表也缓存**: 全量回补要拉上千个分区, 每个分区都问一次 tracker 是纯浪费。
   - 排序用 HEAD 延迟而不是读首块字节: 探测阶段拿不到某个确定存在的日期,
     而 HEAD 对不存在的分区同样能反映链路。
@@ -37,6 +44,12 @@ _PROBE_CONCURRENCY = 8
 # 每次选源最多对几台 HEAD 探测。前 3 台都没有, 基本说明这天谁都没有。
 _PROBE_TOP_N = 3
 _PROBE_TIMEOUT = 3.0
+# 拉日期清单的超时。中心的清单带 sha256, 日K 量级 300KB, 给 10s。
+_INDEX_TIMEOUT = 10.0
+
+# 下载整分区的超时。最大 16MB 压缩 parquet, 局域网 5MB/s 也就 3s;
+# 之前 read 给 60s, 节点假死时每个分区白等一分钟才回落中心。
+_PEER_TIMEOUT = httpx.Timeout(connect=3.0, read=15.0, write=10.0, pool=3.0)
 
 # 缓存 TTL。全量回补一次要拉上千个分区, 每个分区都问 tracker + 全候选测延迟会
 # 把回补拖慢一个量级; 而节点集合和链路速度在几分钟内不会变。
@@ -46,9 +59,46 @@ _TTL_S = 30.0
 _cand_cache: tuple[float, list[dict]] | None = None
 _cand_lock = threading.Lock()
 
+# base URL -> 候选节点。随候选列表一起刷新, 免得每次探测都反查一遍。
+_node_map: dict[str, dict] = {}
+
 # key = f"{dataset}|{候选指纹}", value = (写入时刻, 按延迟升序的 base URL)
 _rank_cache: dict[str, tuple[float, list[str]]] = {}
 _rank_lock = threading.Lock()
+
+# key = f"{base}|{dataset}", value = (写入时刻, 日期集合; None = 清单拿不到)
+_dates_cache: dict[str, tuple[float, set[str] | None]] = {}
+_dates_lock = threading.Lock()
+
+# 进程级共享 httpx.Client。httpx 的 Client (及其连接池) 可跨线程安全共享
+# (见 httpx 文档 "Concurrency")。不用线程局部: 回补每按年切一段就新建一个
+# 32 线程的 ThreadPoolExecutor, 线程局部的 client 会随线程销毁而不可回收,
+# 10 年回补攒下几百个未关闭的连接池。
+_client_singleton: httpx.Client | None = None
+_client_lock = threading.Lock()
+
+
+def _client() -> httpx.Client:
+    """进程级连接池 client。"""
+    global _client_singleton
+    c = _client_singleton
+    if c is None:
+        with _client_lock:
+            c = _client_singleton
+            if c is None:
+                c = httpx.Client(timeout=_PEER_TIMEOUT, follow_redirects=True)
+                _client_singleton = c
+    return c
+
+
+def _http_get(url: str, **kw) -> httpx.Response:
+    """走连接池的 GET。测试打桩点。"""
+    return _client().get(url, **kw)
+
+
+def _http_head(url: str, **kw) -> httpx.Response:
+    """走连接池的 HEAD。测试打桩点。"""
+    return _client().head(url, **kw)
 
 
 def _fetch_candidates() -> list[dict]:
@@ -57,7 +107,7 @@ def _fetch_candidates() -> list[dict]:
     if not base:
         return []
     try:
-        resp = httpx.get(base + "/v1/candidates", headers=_auth_headers(), timeout=_TIMEOUT)
+        resp = _http_get(base + "/v1/candidates", headers=_auth_headers(), timeout=_TIMEOUT)
         if resp.status_code != 200:
             return []
         return list(resp.json().get("nodes") or [])
@@ -80,6 +130,8 @@ def _candidates() -> list[dict]:
             return hit[1]
         nodes = _fetch_candidates()
         _cand_cache = (now, nodes)
+        _node_map.clear()
+        _node_map.update({_base_url(n): n for n in nodes})
     return nodes
 
 
@@ -111,16 +163,74 @@ def _auth_for(node: dict) -> dict[str, str]:
 
 def _node_of(base: str) -> dict:
     """把 base URL 还原成候选节点。探测函数保持单参签名便于打桩。"""
+    hit = _node_map.get(base)
+    if hit is not None:
+        return hit
     for n in _candidates():
         if _base_url(n) == base:
             return n
     return {"ip": "", "port": 3018}
 
 
+def _fetch_node_dates(base: str, node: dict, dataset: str) -> set[str] | None:
+    """拉节点上该数据集的日期清单。拿不到返回 None (调用方回退 HEAD 探测)。"""
+    try:
+        r = _http_get(
+            f"{base}{_index_path(node)}",
+            params={"dataset": dataset},
+            headers=_auth_for(node),
+            timeout=_INDEX_TIMEOUT,
+        )
+    except httpx.HTTPError as e:
+        logger.debug("节点 %s 清单获取失败: %s", base, e)
+        return None
+    if r.status_code != 200:
+        return None
+    try:
+        body = r.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    dates = body.get("dates")
+    if not isinstance(dates, list):
+        return None
+    return {str(d) for d in dates}
+
+
+def _node_dates(base: str, dataset: str) -> set[str] | None:
+    """节点上该数据集有哪些日期 (TTL 30s); 拿不到返回 None。
+
+    中心和从属节点都有清单端点: 中心 /v1/files/index, 从属 /api/node/index。
+    拉一次缓存 30s, 之后每个分区本地查表 —— 省掉逐分区一次 HEAD 往返。
+    """
+    key = f"{base}|{dataset}"
+    now = time.monotonic()
+    with _dates_lock:
+        hit = _dates_cache.get(key)
+        if hit and now - hit[0] < _TTL_S:
+            return hit[1]
+        # 取数在锁内: 32 个回补线程同时首次命中时, 只该发一发清单请求。
+        dates = _fetch_node_dates(base, _node_of(base), dataset)
+        # 键里含 base, 节点换端口就是新键; 顺手清掉过期的免得无限增长。
+        for k in [k for k, (t, _) in _dates_cache.items() if now - t >= _TTL_S]:
+            del _dates_cache[k]
+        _dates_cache[key] = (now, dates)
+    return dates
+
+
 def _has_partition(base: str, dataset: str, date: str) -> bool:
+    """节点有没有这一天的分区。
+
+    清单已知 → 本地查表, 不发网络请求; 清单拿不到 (老节点没有清单端点) →
+    回退 HEAD 探测。
+    """
+    dates = _node_dates(base, dataset)
+    if dates is not None:
+        return date in dates
     node = _node_of(base)
     try:
-        r = httpx.head(
+        r = _http_head(
             f"{base}{_files_path(node)}",
             params={"dataset": dataset, "date": date},
             headers=_auth_for(node),
@@ -132,8 +242,8 @@ def _has_partition(base: str, dataset: str, date: str) -> bool:
 
 
 def _index_path(node: dict) -> str:
-    """索引端点的 HEAD 路径。中心是 /v1/files/index, 从属节点 /api/node/index —
-    两边都回 200 (不校验日期), 适合做纯链路测速。"""
+    """索引端点路径。中心是 /v1/files/index, 从属节点 /api/node/index —
+    两边都回 200 (HEAD 不校验日期), 适合做纯链路测速; GET 则回日期清单。"""
     return "/v1/files/index" if _is_center(node) else "/api/node/index"
 
 
@@ -146,7 +256,7 @@ def _latency(base: str, dataset: str) -> float:
     node = _node_of(base)
     start = time.monotonic()
     try:
-        r = httpx.head(
+        r = _http_head(
             f"{base}{_index_path(node)}",
             params={"dataset": dataset},
             headers=_auth_for(node),
@@ -164,8 +274,9 @@ def pick_peer(dataset: str, date: str) -> str | None:
 
     排除本机: 自己有这一天就不该从对等拉 (调用方通常也不会问, 但防御性处理)。
 
-    HEAD 并发打前 N 台而不是串行: 串行在「这天谁都没有」时每分区要付 N 个 RTT,
-    上千分区回补就是几分钟的纯等待。并发只付一个 RTT, 再按排名取第一个命中的。
+    「谁有这一天」并发查前 N 台而不是串行: 串行在「这天谁都没有」时每分区要付
+    N 个 RTT, 上千分区回补就是几分钟的纯等待。并发只付一个 RTT, 再按排名取
+    第一个命中的。查本身多数时候只是查本地缓存的日期清单, 不打网络。
     """
     nodes = _candidates()
     top = _ranked(nodes, dataset)[:_PROBE_TOP_N]
@@ -184,11 +295,11 @@ def fetch_partition(base: str, dataset: str, date: str) -> httpx.Response | None
     """
     node = _node_of(base)
     try:
-        return httpx.get(
+        return _http_get(
             f"{base}{_files_path(node)}",
             params={"dataset": dataset, "date": date},
             headers=_auth_for(node),
-            timeout=httpx.Timeout(connect=3.0, read=60.0, write=10.0, pool=3.0),
+            timeout=_PEER_TIMEOUT,
         )
     except httpx.HTTPError as e:
         logger.warning("节点 %s 下载失败: %s", base, e)
