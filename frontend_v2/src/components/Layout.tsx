@@ -602,34 +602,41 @@ export function Layout() {
   const realtimeProviderName = realtimeProvider && realtimeProvider !== BUILTIN_PROVIDER
     ? (findDataSource(dataSources, realtimeProvider)?.display_name || realtimeProvider)
     : null
+  // 实时行情默认开启, 但生效源未必支持: 不区分时会把「无权限」显示成「等待交易时段」。
+  const realtimeAllowed = prefs?.realtime_allowed !== false
   const realtimeToggleDisabled = toggleQuote.isPending || isPaused
-  const realtimeActive = realtimeEnabled && isRunning && isTrading
+  const realtimeActive = realtimeEnabled && realtimeAllowed && isRunning && isTrading
   const realtimeStatusLabel = toggleQuote.isPending
     ? '正在更新'
     : isPaused
       ? '同步期间暂停'
-      : realtimeActive
-        ? '运行中'
-        : realtimeEnabled
-          ? (isTrading ? '正在连接' : '等待交易时段')
-          : '已关闭'
+      : !realtimeAllowed
+        ? '当前源不支持'
+        : realtimeActive
+          ? '运行中'
+          : realtimeEnabled
+            ? (isTrading ? '正在连接' : '等待交易时段')
+            : '已关闭'
+  // 源不支持是「灰」而不是「黄」: 黄色表示「已开启但没在跑」, 会让用户以为等一会儿就好。
   const realtimeStatusClass = realtimeActive
     ? 'text-accent'
-    : realtimeEnabled || isPaused
+    : realtimeAllowed && (realtimeEnabled || isPaused)
       ? 'text-warning/80'
       : 'text-muted'
   const realtimeIndicatorClass = realtimeActive
     ? 'bg-accent animate-pulse'
-    : realtimeEnabled || isPaused
+    : realtimeAllowed && (realtimeEnabled || isPaused)
       ? 'bg-warning/70'
       : 'bg-muted'
-  const realtimeToggleTitle = isPaused
-    ? '数据同步运行中，实时行情已临时暂停'
-    : toggleQuote.isPending
-      ? '正在更新实时行情设置'
-      : realtimeEnabled
-        ? '关闭实时行情'
-        : '开启实时行情'
+  const realtimeToggleTitle = !realtimeAllowed
+    ? '当前数据源不支持实时行情，请先配置数据源'
+    : isPaused
+      ? '数据同步运行中，实时行情已临时暂停'
+      : toggleQuote.isPending
+        ? '正在更新实时行情设置'
+        : realtimeEnabled
+          ? '关闭实时行情'
+          : '开启实时行情'
 
   // 轮询触发记录总数 → 更新监控中心徽标 (每 15 秒; 后台标签页由 SSE 事件驱动, 不轮询)。
   // 非交易时段无新告警, 降为 2 分钟兜底

@@ -2658,6 +2658,8 @@ export interface ConfigBackupApplyResult {
 
 export interface Preferences {
   realtime_quotes_enabled: boolean
+  /** 当前生效源能否提供实时行情。默认开启时据此把「无权限」与「未开启」区分开 */
+  realtime_allowed?: boolean
   watchlist_groups_in_nav: boolean
   minute_sync_enabled: boolean
   minute_sync_days: number

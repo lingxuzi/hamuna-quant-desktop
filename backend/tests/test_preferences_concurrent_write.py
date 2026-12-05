@@ -1,10 +1,9 @@
 """并发写 preferences.json 不得互相覆盖。
 
 preferences.save 的 docstring 记着这个坑: "FastAPI 同步端点跑线程池, 并行 PUT
-各自基于旧快照写盘会互相覆盖", 所以 save 的 read-modify-write 整段在 _SAVE_LOCK
-里。set_realtime_quote_interval 是唯一一个绕开该锁、自己 load + write_text 的
-setter —— PUT /api/settings/preferences/quote-interval 与任意另一个偏好 PUT
-同时在飞时, 后者会被前者用旧快照整体覆盖掉。
+各自基于旧快照写盘会互相覆盖", 所以 read-modify-write 整段在 _SAVE_LOCK 里。
+所有 setter (含 set_realtime_quote_interval) 都必须走 save(); 自己 load +
+write_text 的 setter 会在锁外拿旧快照, 把并发写入的另一个偏好整体覆盖。
 """
 from __future__ import annotations
 
@@ -34,26 +33,28 @@ def _read(path) -> dict:
 def test_interval_setter_does_not_clobber_a_concurrent_save(prefs_path, monkeypatch):
     """轮询间隔写入与另一个偏好写入并发时, 两个键都要留下。
 
-    用一个会在第一次调用时挂起的 load 替身制造交错: 间隔 setter 拿到快照后
-    停住, 另一个 save 完整跑完, 然后间隔 setter 继续写盘。
+    用一个会在第一次调用时挂起的 _read_disk 替身制造交错: 间隔 setter 拿到
+    磁盘快照后停住, 另一个 save 进来, 然后间隔 setter 继续写盘。没有
+    _SAVE_LOCK 时后写者会用旧快照覆盖前写者; 有锁时第二个 save 一直等到
+    setter 写完, 它的 _read_disk 才看到新值。
     """
     preferences.save({_OTHER_KEY: False})
 
-    first_load_entered = threading.Event()
-    release_first_load = threading.Event()
+    first_read_entered = threading.Event()
+    release_first_read = threading.Event()
     other_save_done = threading.Event()
-    load_calls = []
-    real_load = preferences.load
+    read_calls = []
+    real_read_disk = preferences._read_disk
 
-    def _load_pausing_on_first_call() -> dict:
-        snapshot = real_load()
-        load_calls.append(1)
-        if len(load_calls) == 1:
-            first_load_entered.set()
-            release_first_load.wait(10)
+    def _read_pausing_on_first_call() -> dict:
+        snapshot = real_read_disk()
+        read_calls.append(1)
+        if len(read_calls) == 1:
+            first_read_entered.set()
+            release_first_read.wait(10)
         return snapshot
 
-    monkeypatch.setattr(preferences, "load", _load_pausing_on_first_call)
+    monkeypatch.setattr(preferences, "_read_disk", _read_pausing_on_first_call)
 
     def _set_interval() -> None:
         preferences.set_realtime_quote_interval(9.0)
@@ -64,20 +65,20 @@ def test_interval_setter_does_not_clobber_a_concurrent_save(prefs_path, monkeypa
 
     interval_thread = threading.Thread(target=_set_interval, name="set-interval")
     interval_thread.start()
-    assert first_load_entered.wait(10), "间隔 setter 没有进入 load"
+    assert first_read_entered.wait(10), "间隔 setter 没有进入 _read_disk"
 
     other_thread = threading.Thread(target=_save_other, name="save-other")
     other_thread.start()
     # 有锁时另一个 save 会一直等到间隔 setter 写完 (这里超时是预期的);
     # 无锁时它会立刻写完, 随后被间隔 setter 的旧快照覆盖。
     other_save_done.wait(0.5)
-    release_first_load.set()
+    release_first_read.set()
 
     interval_thread.join(10)
     other_thread.join(10)
     assert not interval_thread.is_alive() and not other_thread.is_alive()
 
-    monkeypatch.setattr(preferences, "load", real_load)
+    monkeypatch.setattr(preferences, "_read_disk", real_read_disk)
     preferences._invalidate_cache()
     stored = _read(prefs_path)
     assert stored["realtime_quote_interval"] == 9.0

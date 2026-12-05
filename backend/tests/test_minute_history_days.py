@@ -51,8 +51,17 @@ def test_history_days_none_when_resolver_fails(monkeypatch):
     assert settings._minute_history_days() is None
 
 
-def test_preferences_get_includes_history_days(monkeypatch):
-    """GET /preferences 响应包含 minute_history_days 字段。"""
+def test_preferences_get_includes_history_days(monkeypatch, tmp_path):
+    """GET /preferences 响应包含 minute_history_days 字段。
+
+    `settings.get_preferences()` 会经过 `_validated_provider`, 后者对「不在可用
+    列表的源」有写回默认源的副作用 —— 必须把偏好目录指到 tmp, 否则会改真实
+    `data/user_data/preferences.json` (2026-12-05 踩过)。
+    """
+    from app.config import settings as app_settings
+
+    monkeypatch.setattr(app_settings, "data_dir", tmp_path)
+    preferences._invalidate_cache()
     _mock_resolver(monkeypatch, SimpleNamespace(minute_history_days=5))
     payload = settings.get_preferences()
     assert payload["minute_history_days"] == 5

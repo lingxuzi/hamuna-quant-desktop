@@ -96,6 +96,17 @@ def load() -> dict:
     return copy.deepcopy(_cache)
 
 
+def _read_disk() -> dict:
+    """绕过进程内缓存直接读盘。合并写必须基于磁盘真值 (见 save 的 docstring)。"""
+    try:
+        return json.loads(_path().read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except Exception as e:  # noqa: BLE001 - 损坏时按空处理, 由调用方写回新内容
+        logger.warning("preferences.json malformed, 合并写按空文件处理: %s", e)
+        return {}
+
+
 _SAVE_LOCK = threading.RLock()
 
 
@@ -111,9 +122,13 @@ def save(updates: dict) -> dict:
 
     锁内 read-modify-write: FastAPI 同步端点跑线程池, 并行 PUT 各自基于旧快照
     写盘会互相覆盖 (实测: 压缩总开关并行写分时/日K两键, 后写者把先写者覆盖)。
+
+    读的是**磁盘**而不是 `load()`: `load()` 带进程内缓存, 且测试/插件可能把
+    它整个替换掉 (返回一小撮键)。拿那种快照做合并会把真实文件里其余键全部冲掉
+    —— 2026-12-05 实测: 一个 GET /preferences 的用例把用户 10 个键冲成 1 个。
     """
     with _SAVE_LOCK:
-        current = load()
+        current = _read_disk()
         current.update(updates)
         atomic_write_text(
             _path(), json.dumps(current, indent=2, ensure_ascii=False),
@@ -123,7 +138,12 @@ def save(updates: dict) -> dict:
 
 
 def get_realtime_quotes_enabled() -> bool:
-    return load().get("realtime_quotes_enabled", False)
+    """实时行情开关。未设置过 = 开 (默认打开); 只有显式 False 才是关。
+
+    默认关会让「没设置过」和「用户主动关闭」无法区分: 装机后必须手动开一次,
+    而任何一次误写 False 都会静默保持关闭直到用户发现。
+    """
+    return load().get("realtime_quotes_enabled", True)
 
 
 def get_watchlist_groups_in_nav() -> bool:
