@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from app.config import settings
 from app.db_safe import is_valid_ext_ident, quote_ident
 from app.services import screener_work, strategy_cache, strategy_run_queue
-from app.services.screener import ScreenerService
+from app.services.screener import ScreenerService, resolve_as_of
 from app.services.shared_work import WorkBusyError
 from app.strategy import config as strategy_config
 
@@ -482,7 +482,7 @@ def strategies(
 def run_custom(req: CustomRequest, request: Request):
     repo = request.app.state.repo
     svc = ScreenerService(repo, asset_type=req.asset_type)
-    as_of = req.as_of or svc.latest_date()
+    as_of = resolve_as_of(repo.store.data_dir, req.as_of) or svc.latest_date()
     if not as_of:
         raise HTTPException(status_code=400,
                             detail="无可用数据日期 — enriched 表为空,请先运行盘后管道")
@@ -513,7 +513,7 @@ def run_custom(req: CustomRequest, request: Request):
 def run_preset(req: PresetRequest, request: Request):
     repo = request.app.state.repo
     svc = ScreenerService(repo, asset_type=req.asset_type)
-    as_of = req.as_of or svc.latest_date()
+    as_of = resolve_as_of(repo.store.data_dir, req.as_of) or svc.latest_date()
     if not as_of:
         raise HTTPException(status_code=400, detail="无可用数据日期")
 
@@ -973,7 +973,8 @@ def run_all(request: Request, body: Optional[dict] = None):
         except ValueError as e:
             raise HTTPException(status_code=400, detail=f"日期格式错误: {e}") from e
     else:
-        as_of = svc.latest_date()
+        as_of = None
+    as_of = resolve_as_of(repo.store.data_dir, as_of) or svc.latest_date()
     if not as_of:
         return {"as_of": None, "results": {}}
 

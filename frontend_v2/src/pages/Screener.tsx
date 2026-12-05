@@ -772,6 +772,9 @@ export function Screener() {
       api.screenerRunPreset(id, undefined, date || undefined, extColumnsParam || undefined, assetType, tf, ensure),
     onSuccess: (data, vars) => {
       setResult(data)
+      // 后端会把非交易日吸附到最近交易日; 回写后日期控件与 as_of 对齐,
+      // 否则 result.as_of !== asOf 会让明细被判成「不属于当前日期」而不显示。
+      if (data.as_of) setAsOf(data.as_of)
       // 同步更新卡片上的命中数
       setHitCounts(prev => ({ ...prev, [vars.id]: data.total }))
       // 单策略重跑后刷新摘要和当前按需明细,避免参数保存后回退到旧缓存。

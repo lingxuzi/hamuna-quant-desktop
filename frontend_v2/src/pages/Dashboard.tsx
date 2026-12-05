@@ -220,7 +220,9 @@ export function Dashboard() {
 
   const score = data.emotion?.score ?? 50
   const latestDate = dataStatus.data?.enriched?.latest_date ?? null
-  const currentDate = selectedDate ?? data.as_of ?? ''
+  // 以服务端返回的 as_of 为准: 选中周末/节假日时后端会吸附到最近交易日,
+  // 回显请求日会让「日期控件显示 11-28、数据其实是 11-27」产生错位。
+  const currentDate = data.as_of ?? selectedDate ?? ''
   // 实时模式: none / watchlist / full_market。
   // watchlist 模式仅自选 ≤5 只实时, 看板呈现的大盘数据实为盘后快照, 需提示避免误读。
   const quoteMode = data.quote_status?.mode as ('none' | 'watchlist' | 'full_market') | undefined

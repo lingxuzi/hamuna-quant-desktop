@@ -26,6 +26,18 @@ logger = logging.getLogger(__name__)
 MIN_INDICATOR_WARMUP_DAYS = 30
 
 
+def resolve_as_of(data_dir, target: date | None) -> date | None:
+    """请求日期 → 实际读取的交易日。None 原样返回, 非交易日吸附到 ≤ 目标日的最近一天。
+
+    用户从日期控件选的是「自然日」(周末/节假日都能选), 而 enriched 分区
+    只有交易日。不吸附时请求周末会读到空分区, 上层装配出全零结果且不报错,
+    表现为「切换日期没有数据」。吸附后语义与指数 SQL 的 `date <= ?` 一致。
+    """
+    from app.market_time import resolve_trade_date
+
+    return resolve_trade_date(data_dir, target)
+
+
 def enriched_history_days(data_dir, asset_type: str = "stock", as_of: date | None = None) -> int:
     """本地 enriched 在 as_of 及之前覆盖的交易日数 (#303)。
 

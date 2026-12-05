@@ -23,7 +23,7 @@ import polars as pl
 
 from app.services.ext_data import ExtConfig, ExtConfigStore
 from app.services.index_const import CORE_INDEX_NAMES, CORE_INDEX_SYMBOLS
-from app.services.screener import ScreenerService
+from app.services.screener import ScreenerService, resolve_as_of
 
 # ================================================================
 # 常量(核心指数清单单一权威: app.services.index_const)
@@ -420,7 +420,9 @@ def build_market_overview(
     # 调用方未指定日期时视为"最新"请求: 指数行情走实时缓存 (quote_service),
     # 其余装配仍以解析出的真实日期为准。显式指定日期(历史复盘)时才回退数据库。
     explicit_as_of = as_of is not None
-    as_of = as_of or svc.latest_date()
+    # 显式日期先吸附到最近本地交易日: 日期控件可选周末/节假日, 而 enriched
+    # 只有交易日分区 —— 不吸附会读到空表、装配出全零看板且 HTTP 200。
+    as_of = resolve_as_of(repo.store.data_dir, as_of) or svc.latest_date()
     status = _quote_status(quote_service)
     indices = _index_quotes(repo, quote_service, None if not explicit_as_of else as_of)
 
