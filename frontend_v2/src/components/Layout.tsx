@@ -393,8 +393,30 @@ export function Layout() {
   // 更新检查 (单例 store): 启动静默查一次 GitHub Releases, 供左下角版本号徽标
   const update = useUpdateCheck()
   const hasUpdate = update.status === 'found'
-  // 更新弹窗: 版本徽标点击打开 (应用内展示更新内容 + 直链下载)
+  // 更新弹窗: 启动检测到新版本直接弹 (纯派生, 不用 effect 级联 setState)。
+  // 「以后再说」按版本记 sessionStorage: 同一版本本会话不再自动打扰,
+  // 换新版本重新弹; 徽标任何时候都可手动点开。
   const [updateOpen, setUpdateOpen] = useState(false)
+  const [dismissedVersion, setDismissedVersion] = useState(() => {
+    try {
+      return sessionStorage.getItem('update_dismissed_version') ?? ''
+    } catch {
+      return ''
+    }
+  })
+  const showUpdate =
+    !!update.info && (updateOpen || (hasUpdate && dismissedVersion !== update.info.latest))
+  const dismissUpdate = () => {
+    setUpdateOpen(false)
+    if (update.info) {
+      setDismissedVersion(update.info.latest)
+      try {
+        sessionStorage.setItem('update_dismissed_version', update.info.latest)
+      } catch {
+        // 存储不可用只影响「不再打扰」, 不影响功能
+      }
+    }
+  }
   const { data: prefs } = usePreferences()
   // 批量端点单请求上限 = 前端分块大小 (与后端校验同源, 见 lib/klineBatchLimits)。
   // 在渲染期写入而非 effect: 分块助手在子组件 queryFn 内调用, 而 queryFn 早于
@@ -1150,11 +1172,11 @@ export function Layout() {
       <MarketAwareHost />
       <StockPreviewHost />
       {/* 更新弹窗: 应用内显示更新内容并直链下载 (不跳 GitHub) */}
-      {updateOpen && update.info && (
+      {showUpdate && update.info && (
         <UpdateDialog
           info={update.info}
           current={version ?? ''}
-          onClose={() => setUpdateOpen(false)}
+          onClose={dismissUpdate}
         />
       )}
       {/* 首次启动: 运行组件缺失时下载必要文件 (桌面版专有, 装完自动消失) */}

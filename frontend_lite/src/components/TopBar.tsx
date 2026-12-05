@@ -28,6 +28,30 @@ export function TopBar() {
   const [updateOpen, setUpdateOpen] = useState(false)
   const hasUpdate = update.status === 'found'
 
+  // 启动检测到新版本 → 直接弹窗（纯派生，不用 effect 级联 setState）。
+  // 「以后再说」按版本记 sessionStorage：同一版本本会话不再自动打扰，
+  // 换新版本重新弹；徽标任何时候都可手动点开。
+  const [dismissedVersion, setDismissedVersion] = useState(() => {
+    try {
+      return sessionStorage.getItem('update_dismissed_version') ?? ''
+    } catch {
+      return ''
+    }
+  })
+  const showUpdate =
+    !!update.info && (updateOpen || (hasUpdate && dismissedVersion !== update.info.latest))
+  const dismissUpdate = () => {
+    setUpdateOpen(false)
+    if (update.info) {
+      setDismissedVersion(update.info.latest)
+      try {
+        sessionStorage.setItem('update_dismissed_version', update.info.latest)
+      } catch {
+        // 存储不可用只影响「不再打扰」，不影响功能
+      }
+    }
+  }
+
   return (
     <header className="topbar">
       {/* 品牌行只放产品名 —— 「模拟盘」已经在导航里，放这里会重复 */}
@@ -60,11 +84,11 @@ export function TopBar() {
       <NavBtn to="/paper" path={pathname}>模拟盘</NavBtn>
       <NavBtn to="/settings" path={pathname}>设置</NavBtn>
 
-      {updateOpen && update.info && (
+      {showUpdate && update.info && (
         <UpdateDialog
           info={update.info}
           current={update.current}
-          onClose={() => setUpdateOpen(false)}
+          onClose={dismissUpdate}
         />
       )}
 
