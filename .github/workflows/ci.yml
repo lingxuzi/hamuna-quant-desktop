@@ -136,3 +136,7 @@ jobs:
           tests/test_main_mining_lifespan.py
           tests/test_desktop_startup.py tests/test_spa_static_routes.py
           tests/test_enriched_generation.py -q
+      # 组网提权回归必须在原生 Windows 上跑: 批处理落盘是按字节写的,
+      # write_text 在 Windows 上会把 "\r\n" 再翻成 "\r\r\n", Linux 上测不出来。
+      - name: 原生 Windows 组网提权回归
+        run: uv run pytest tests/test_mesh_bootstrap.py -q

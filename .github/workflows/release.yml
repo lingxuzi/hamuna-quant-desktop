@@ -18,6 +18,12 @@ name: 桌面客户端发布
 #   gh workflow run release.yml -f version=v0.2.0 -f platforms=windows
 #   或 GitHub 网页 Actions → 桌面客户端发布 → Run workflow
 on:
+  # 推 v* tag 也能发版: 给没有 gh CLI、没有 API token 的场景留的路子 ——
+  # git push origin v0.3.43 就直接出安装包, 不用开网页点按钮。
+  # tag 触发固定只出 Windows (用户当前唯一需要的平台), full + lite 两套。
+  push:
+    tags:
+      - 'v*'
   workflow_dispatch:
     inputs:
       version:
@@ -47,23 +53,41 @@ jobs:
     outputs:
       matrix: ${{ steps.filter.outputs.matrix }}
       ver: ${{ steps.filter.outputs.ver }}
+      tag: ${{ steps.ctx.outputs.version }}
+      prerelease: ${{ steps.ctx.outputs.prerelease }}
     steps:
       - name: 检出代码
         # 仅为校验版本一致性 (读 frontend_v2/package.json), 浅检出足够
         uses: actions/checkout@v4
+
+      # 两种触发方式归一到同一组变量: 手动触发读 input, tag 触发读 ref 名。
+      # 下游一律只认 ctx.outputs, 不用到处判断触发来源。
+      - id: ctx
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+            echo "platforms=${{ github.event.inputs.platforms }}" >> "$GITHUB_OUTPUT"
+            echo "editions=${{ github.event.inputs.editions }}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=${{ github.event.inputs.prerelease }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            echo "platforms=windows" >> "$GITHUB_OUTPUT"
+            echo "editions=full,lite" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - id: filter
         run: |
           # 版本号唯一权威 = frontend_v2/package.json (安装包、页面显示、更新检查同源)。
           # 发版输入与它不一致直接失败, 防止 tag/安装包/页面三处版本漂移。
           PKG_VER=$(python3 -c "import json; print(json.load(open('frontend_v2/package.json'))['version'])")
-          REQ_VER='${{ github.event.inputs.version }}'
+          REQ_VER='${{ steps.ctx.outputs.version }}'
           if [ "v$PKG_VER" != "$REQ_VER" ]; then
             echo "::error::版本不一致: 发版输入 $REQ_VER, frontend_v2/package.json 为 v$PKG_VER。请以 frontend_v2/package.json 为准, 统一版本号后再发版。"
             exit 1
           fi
 
-          REQUESTED="${{ github.event.inputs.platforms }}"
+          REQUESTED="${{ steps.ctx.outputs.platforms }}"
           # macOS 仅构建 ARM64 (Apple Silicon), 不构建 Intel:
           #   1) GitHub 最后一个原生 Intel runner (macos-13) 已于 2025-12-04 退役;
           #   2) 项目依赖 polars, 而 polars 自 1.33 起移除了 macOS x86_64 原生 wheel
@@ -83,14 +107,14 @@ jobs:
           # 按 input 过滤平台 (macos → arm64 单项)
           python3 -c "
           import json, sys
-          requested = '${{ github.event.inputs.platforms }}'.split(',')
+          requested = '${{ steps.ctx.outputs.platforms }}'.split(',')
           requested = [r.strip() for r in requested if r.strip()]
-          editions = '${{ github.event.inputs.editions }}'.split(',')
+          editions = '${{ steps.ctx.outputs.editions }}'.split(',')
           editions = [e.strip() for e in editions if e.strip()] or ['full']
           bad = [e for e in editions if e not in ('full', 'lite')]
           if bad:
               raise SystemExit(f'未知版本: {bad} (只接受 full / lite)')
-          ver = '${{ github.event.inputs.version }}'.lstrip('v')  # v0.3.3 → 0.3.3
+          ver = '${{ steps.ctx.outputs.version }}'.lstrip('v')  # v0.3.3 → 0.3.3
           all_platforms = json.loads('''$ALL''')
           selected = [p for p in all_platforms if p['platform'] in requested]
           # 产物文件名带版本号 (HQuant-Setup-x64-0.3.3.exe): 用户下载后一眼可辨版本。
@@ -307,21 +331,21 @@ jobs:
       - name: 上传到 GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event.inputs.version }}
-          name: ${{ github.event.inputs.version }}
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.tag }}
           files: ${{ matrix.artifact }}
-          prerelease: ${{ github.event.inputs.prerelease }}
+          prerelease: ${{ needs.prepare.outputs.prerelease }}
           generate_release_notes: true   # 自动从 commit 生成 changelog
           body: |
-            ## 桌面客户端 ${{ github.event.inputs.version }}
+            ## 桌面客户端 ${{ needs.prepare.outputs.tag }}
 
             ### ⬇️ 下载
 
             | 平台 | 完整版 | 精简版 (Lite) |
             | :--- | :--- | :--- |
-            | **Windows x64** | [`HQuant-Setup-x64-${{ needs.prepare.outputs.ver }}.exe`](https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.version }}/HQuant-Setup-x64-${{ needs.prepare.outputs.ver }}.exe) | [`HQuantLite-Setup-x64-${{ needs.prepare.outputs.ver }}.exe`](https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.version }}/HQuantLite-Setup-x64-${{ needs.prepare.outputs.ver }}.exe) |
-            | **macOS (Apple Silicon)** | [`HQuant-macos-arm64-${{ needs.prepare.outputs.ver }}.dmg`](https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.version }}/HQuant-macos-arm64-${{ needs.prepare.outputs.ver }}.dmg) | [`HQuantLite-macos-arm64-${{ needs.prepare.outputs.ver }}.dmg`](https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.version }}/HQuantLite-macos-arm64-${{ needs.prepare.outputs.ver }}.dmg) |
-            | **Linux x64** | [`HQuant-linux-x64-${{ needs.prepare.outputs.ver }}.tar.gz`](https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.version }}/HQuant-linux-x64-${{ needs.prepare.outputs.ver }}.tar.gz) | [`HQuantLite-linux-x64-${{ needs.prepare.outputs.ver }}.tar.gz`](https://github.com/${{ github.repository }}/releases/download/${{ github.event.inputs.version }}/HQuantLite-linux-x64-${{ needs.prepare.outputs.ver }}.tar.gz) |
+            | **Windows x64** | [`HQuant-Setup-x64-${{ needs.prepare.outputs.ver }}.exe`](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/HQuant-Setup-x64-${{ needs.prepare.outputs.ver }}.exe) | [`HQuantLite-Setup-x64-${{ needs.prepare.outputs.ver }}.exe`](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/HQuantLite-Setup-x64-${{ needs.prepare.outputs.ver }}.exe) |
+            | **macOS (Apple Silicon)** | [`HQuant-macos-arm64-${{ needs.prepare.outputs.ver }}.dmg`](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/HQuant-macos-arm64-${{ needs.prepare.outputs.ver }}.dmg) | [`HQuantLite-macos-arm64-${{ needs.prepare.outputs.ver }}.dmg`](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/HQuantLite-macos-arm64-${{ needs.prepare.outputs.ver }}.dmg) |
+            | **Linux x64** | [`HQuant-linux-x64-${{ needs.prepare.outputs.ver }}.tar.gz`](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/HQuant-linux-x64-${{ needs.prepare.outputs.ver }}.tar.gz) | [`HQuantLite-linux-x64-${{ needs.prepare.outputs.ver }}.tar.gz`](https://github.com/${{ github.repository }}/releases/download/${{ needs.prepare.outputs.tag }}/HQuantLite-linux-x64-${{ needs.prepare.outputs.ver }}.tar.gz) |
 
             > 本次实际构建的版本见下方 Assets。发版时只勾了 `full` 就没有 Lite 包, 反之亦然。
             > 🍎 **macOS 仅提供 Apple Silicon (M 系列芯片) 版本**: 点左上角  → "关于本机", 看"芯片"一项是否为 Apple; Intel 芯片 Mac 暂不支持 (上游 polars 已停止发布 Intel wheel)。
@@ -347,7 +371,7 @@ jobs:
 
   # 第三步: 生成 latest.json 更新清单 (客户端「检查更新」的稳定契约)
   manifest:
-    needs: build
+    needs: [build, prepare]
     # fail-fast: false 时部分平台失败会让 build 整体标红, 但已成功的平台资产
     # 依然有效 — 清单照样生成 (以 Release 上实际存在的资产为准, 天然支持
     # "今天发 Windows, 明天补 mac" 的分批发布: 每次按当前 Release 全量重建)。
@@ -436,7 +460,7 @@ jobs:
       - name: 生成并上传 latest.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.event.inputs.version }}
+          TAG: ${{ needs.prepare.outputs.tag }}
           UPDATE_BASE_URL: ${{ vars.HQUANT_UPDATE_BASE_URL }}
         run: |
           set -euo pipefail
