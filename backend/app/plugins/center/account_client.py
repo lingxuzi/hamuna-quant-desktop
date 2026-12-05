@@ -61,13 +61,46 @@ def tracker_url() -> str:
     return _tracker_url()
 
 
+def device_id() -> str:
+    """本机稳定的设备标识 (随机 UUID, 首次调用时生成并落盘)。
+
+    tracker 按「api_key + 设备」分网段地址: api_key 是账号级的, 同一账号在
+    两台机器登录会拿到同一个 10.144.1.x, 两台同时进网段时路由互相打架,
+    表现为进程都在但 ping 时通时断。UUID 不绑硬件 (换网卡/克隆系统不会变),
+    也不用主机名 (Windows 默认名可能重复)。
+    """
+    import uuid
+
+    from app.config import settings
+
+    p = settings.data_dir / "device-id"
+    try:
+        d = p.read_text(encoding="utf-8").strip()
+    except OSError:
+        d = ""
+    if d:
+        return d
+    d = str(uuid.uuid4())
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(d, encoding="utf-8")
+    except OSError as e:
+        # 落盘失败只影响地址稳定性 (每次启动会换 IP), 不该阻断登录。
+        logger.warning("设备标识落盘失败: %s", e)
+    return d
+
+
+def _device_headers() -> dict[str, str]:
+    return {"X-Device-Id": device_id()}
+
+
 def _call(path: str, payload: dict) -> CenterAccount:
     base = tracker_url()
     if not base:
         raise CenterAuthError(KIND_UNAVAILABLE, "未配置节点控制器地址 (TRACKER_URL)")
     try:
         with httpx.Client(timeout=_TIMEOUT, follow_redirects=True) as client:
-            resp = client.post(base + path, json=payload)
+            resp = client.post(base + path, json=payload, headers=_device_headers())
     except httpx.HTTPError as e:
         logger.warning("tracker 账号请求失败 %s: %s", path, e)
         raise CenterAuthError(KIND_UNAVAILABLE, "节点控制器不可达, 请稍后重试") from e
@@ -129,7 +162,7 @@ def fetch_mesh(api_key: str) -> MeshConfig | None:
     try:
         resp = httpx.get(
             base + "/v1/mesh/config",
-            headers={"Authorization": f"Bearer {api_key}"},
+            headers={"Authorization": f"Bearer {api_key}", **_device_headers()},
             timeout=_TIMEOUT,
         )
     except httpx.HTTPError as e:

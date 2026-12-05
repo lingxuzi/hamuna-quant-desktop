@@ -29,6 +29,12 @@ services:
       # 迁移源只读挂载; 迁移完成后可从 compose 移除
       - ${TRACKER_MIGRATE_FILE:-/dev/null}:/migrate/accounts.json:ro
     restart: unless-stopped
+    # 小内存 VPS: 与部署文档宣称的 128MB / 0.5 核对齐, 防异常泄漏拖垮宿主。
+    deploy:
+      resources:
+        limits:
+          memory: 128m
+          cpus: "0.5"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:42100/healthz"]
       interval: 30s
@@ -38,3 +44,6 @@ services:
 
 volumes:
   tracker-data:
+    # 钉死卷名: 默认会加项目前缀 (hquant-tracker_tracker-data),
+    # 与裸 docker run 时代已有的 tracker-data 是两回事, 账号库会「消失」。
+    name: tracker-data

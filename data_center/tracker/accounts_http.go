@@ -79,17 +79,59 @@ type authOut struct {
 	Nodes     []map[string]any `json:"nodes,omitempty"`
 }
 
-// meshIP 由凭证哈希出稳定的 /16 内地址, 区间 10.144.1.2 – 10.144.1.255。
-// 与中心原来的分配规则逐字节一致, 已在网段里的客户端重登后 IP 不变。
-func meshIP(key string) string {
-	h := sha256.Sum256([]byte(key))
+// 网段地址空间: 10.144.1.2 – 10.144.1.255 给客户端 (254 个槽位)。
+// 模数保持 254 与历史分配逐字节一致: 老客户端 (不带设备头) 重登后 IP 不变。
+const (
+	meshIPFirst = 2
+	meshIPSlots = 254
+)
+
+// deviceHeader 是客户端上报的稳定设备标识 (data/device-id 的内容)。
+// 带它就按「账号 + 设备」分地址, 同一账号的多台机器各拿一个; 不带则退回
+// 纯 api_key 哈希 —— 老客户端的地址一个字节都不变。
+const deviceHeader = "X-Device-Id"
+
+// meshIP 算出客户端在 /16 内的地址。
+//
+// 为什么必须带设备: api_key 是账号级的, 同一账号在两台机器登录会哈希出同一个
+// IP。两台机器同时进网段时, 它们的 /32 在路由表里互相打架 (同一个 IP 两条
+// DIRECT), 回包只到其中一台, 表现为进程都在、ping 时通时断。设备标识来自
+// 客户端本地持久化的随机 UUID, 一台机器一个。
+//
+// ponytail: 纯哈希, 没做冲突检测。同账号两台设备撞同一槽位的概率是 1/254;
+// 真撞了再加盐重试, 现在不值得引入一张「谁占了哪个 IP」的状态表。
+func meshIP(key, device string) string {
+	seed := key
+	if device != "" {
+		// 加分隔符, 防止 ("ab","c") 与 ("a","bc") 撞到一起。
+		seed = "hquant-mesh-ip\x00" + key + "\x00" + device
+	}
+	h := sha256.Sum256([]byte(seed))
 	n := int(h[0])<<8 | int(h[1])
-	return "10.144.1." + strconv.Itoa(2+n%254)
+	return "10.144.1." + strconv.Itoa(meshIPFirst+n%meshIPSlots)
+}
+
+// deviceOf 取客户端上报的设备标识; 非法值 (过长/含控制字符) 视为未上报。
+//
+// 只允许 [A-Za-z0-9._-]: 它是客户端生成的 UUID, 收紧字符集后不会把任意
+// 用户输入原样带进哈希/日志, 也挡住超长 header 撑爆内存的廉价攻击。
+func deviceOf(r *http.Request) string {
+	d := strings.TrimSpace(r.Header.Get(deviceHeader))
+	if d == "" || len(d) > 64 {
+		return ""
+	}
+	for _, c := range d {
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return ""
+		}
+	}
+	return d
 }
 
 // authResponse 组装登录/注册返回。mesh 未配置时不带 mesh 字段 (客户端回落到
 // 「只从中心取数」), 与中心原 /v1/mesh/config 的 503 语义对齐。
-func (s *server) authResponse(a Account, ip string) authOut {
+func (s *server) authResponse(a Account, device string) authOut {
 	out := authOut{Username: a.Username, APIKey: a.APIKey, CreatedAt: a.CreatedAt}
 	if s.meshSecret != "" {
 		peers := s.meshPeers
@@ -104,7 +146,7 @@ func (s *server) authResponse(a Account, ip string) authOut {
 			NetworkName:   s.networkName,
 			NetworkSecret: s.meshSecret,
 			Peers:         peers,
-			IPv4:          meshIP(ip) + "/16",
+			IPv4:          meshIP(a.APIKey, device) + "/16",
 			MTU:           mtu,
 		}
 	}
@@ -149,7 +191,7 @@ func (s *server) register(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slog.Info("账号注册", "user", acct.Username, "ip", clientIP(r))
-	writeJSON(w, http.StatusCreated, s.authResponse(acct, acct.APIKey))
+	writeJSON(w, http.StatusCreated, s.authResponse(acct, deviceOf(r)))
 }
 
 func (s *server) login(w http.ResponseWriter, r *http.Request) {
@@ -172,7 +214,7 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slog.Info("账号登录", "user", acct.Username, "ip", clientIP(r))
-	writeJSON(w, http.StatusOK, s.authResponse(acct, acct.APIKey))
+	writeJSON(w, http.StatusOK, s.authResponse(acct, deviceOf(r)))
 }
 
 // meshConfig 凭 api_key 换网段配置。登录响应里已带一份; 这个端点给
@@ -192,7 +234,8 @@ func (s *server) meshConfig(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = key // 运维令牌没有对应账号, 用令牌本身派生地址
 	}
-	out := s.authResponse(Account{Username: name}, key)
+	// 地址必须由 key 派生: 这里只有 key 没有密码; 设备头同理, 缺了退回纯 key 哈希。
+	out := s.authResponse(Account{Username: name, APIKey: key}, deviceOf(r))
 	if out.Mesh == nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "网段未配置"})
 		return

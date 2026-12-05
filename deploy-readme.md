@@ -42,7 +42,12 @@ cd data_center && ./deploy.sh deploy  # 构建+重启 —— 本机/服务器会
 更新 tracker 镜像：本机 `docker build -t hquant-tracker:latest data_center/tracker` →
 `docker save | gzip` → SFTP `/tmp` → VPS 上
 `sudo -S bash -c 'gunzip -c /tmp/tracker.tar.gz | docker load'` →
-`sudo -S docker rm -f hquant-tracker` → 用原来的 `docker run` 参数重起。
+`cd /opt/hquant-tracker && sudo -S docker compose --env-file .env up -d --force-recreate`。
+
+tracker 自 2026-12-05 起也归 compose 管理（项目名 `hquant-tracker`，配置在
+`/opt/hquant-tracker/docker-compose.yml`），**不要再裸 `docker run` 重起**——
+裸起的容器没有 compose 标签，下次 `compose up` 会报名字冲突。
+卷名在 compose 里钉死为 `tracker-data`，与裸 run 时代同一个卷，账号库不受影响。
 
 鉴权：**账号库在 tracker**。客户端用登录拿到的 `api_key` 做 Bearer 存取候选、
 报心跳；`TRACKER_TOKEN` 是运维令牌，只给中心拉账号镜像和运维 curl 用，
@@ -74,7 +79,7 @@ CENTER_TRACKER_TOKEN=<与 TRACKER_TOKEN 同一串; 拉账号镜像用>
 | VPS relay | `116.62.181.59`，`tcp/udp 12010`、`ws/wg 12011`、`wss 12012` |
 | VPS 网段地址 | `10.144.0.1` |
 | 中心 | `10.144.0.2:3020` |
-| 客户端 | 按凭证哈希分到 `10.144.1.2–255` |
+| 客户端 | 按「凭证 + 设备标识」哈希分到 `10.144.1.2–255`（同账号多机各拿一个；无设备头退回纯凭证哈希） |
 
 VPS 上的实例是 **systemd 服务**而非容器（与旧网段并存）：
 

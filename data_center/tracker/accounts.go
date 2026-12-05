@@ -277,6 +277,46 @@ func (s *accountStore) saveLocked() error {
 	return os.Rename(tmpName, s.path)
 }
 
+// SetRevoked 吊销/恢复账号。吊销后 api_key 立即失效 (VerifyKey 拒绝),
+// 已建立的数据面连接不受影响 —— 下次心跳/取候选才会被拒。
+func (s *accountStore) SetRevoked(username string, revoked bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	a := s.byName[username]
+	if a == nil {
+		return errNoAccount
+	}
+	prev := a.Revoked
+	a.Revoked = revoked
+	if err := s.saveLocked(); err != nil {
+		a.Revoked = prev
+		return err
+	}
+	return nil
+}
+
+// AccountView 是管理面用的账号视图, 不暴露密码哈希与完整 key。
+type AccountView struct {
+	Username  string    `json:"username"`
+	APIKey    string    `json:"api_key_masked"`
+	CreatedAt time.Time `json:"created_at"`
+	Revoked   bool      `json:"revoked"`
+}
+
+func (s *accountStore) List() []AccountView {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make([]AccountView, 0, len(s.byName))
+	for _, a := range s.byName {
+		out = append(out, AccountView{
+			Username: a.Username, APIKey: maskKey(a.APIKey),
+			CreatedAt: a.CreatedAt, Revoked: a.Revoked,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
+	return out
+}
+
 // maskKey 只露头尾, 给管理面列表用。
 func maskKey(k string) string {
 	if len(k) <= 10 {

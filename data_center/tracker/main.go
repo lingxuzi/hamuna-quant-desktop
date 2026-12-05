@@ -19,6 +19,7 @@ package main
 
 import (
 	"crypto/subtle"
+	_ "embed"
 	"encoding/json"
 	"flag"
 	"log/slog"
@@ -47,30 +48,77 @@ type Node struct {
 	Version string    `json:"version"`
 }
 
+// maxOffline: 监控台展示用的离线墓碑上限。心跳淘汰的节点挪进 offline 保留
+// 最近心跳信息，超过这个数按最旧淘汰，进程内存不会被历史节点撑大。
+const maxOffline = 200
+
 type registry struct {
-	mu    sync.RWMutex
-	nodes map[string]*Node
-	now   func() time.Time
+	mu      sync.RWMutex
+	nodes   map[string]*Node
+	offline map[string]*Node // 已超时淘汰的节点, 只给监控台看, 不参与候选
+	now     func() time.Time
 }
 
 func newRegistry() *registry {
-	return &registry{nodes: map[string]*Node{}, now: func() time.Time { return time.Now() }}
+	return &registry{
+		nodes:   map[string]*Node{},
+		offline: map[string]*Node{},
+		now:     func() time.Time { return time.Now() },
+	}
 }
 
 // prune 清掉超时节点。调用方须持写锁。
+// 淘汰的节点不是直接丢掉: 挪进 offline 墓碑, 监控台要区分「在线/离线」，
+// 而候选取源只认 nodes。墓碑在下次心跳时清除。
 func (r *registry) pruneLocked() {
 	cut := r.now().Add(-NodeTTL)
 	for id, n := range r.nodes {
 		if n.LastHb.Before(cut) {
+			r.offline[id] = n
 			delete(r.nodes, id)
 		}
 	}
+	// 一次 prune 可能同时淘汰多个节点, 所以要循环, 不是只删一个。
+	for len(r.offline) > maxOffline {
+		var oldestID string
+		var oldest time.Time
+		for id, n := range r.offline {
+			if oldestID == "" || n.LastHb.Before(oldest) {
+				oldestID, oldest = id, n.LastHb
+			}
+		}
+		delete(r.offline, oldestID)
+	}
+}
+
+// all 返回在线与离线节点快照（值拷贝，出锁后编码安全），最近心跳在前。
+func (r *registry) all() (online, offline []Node) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.pruneLocked()
+	online = make([]Node, 0, len(r.nodes))
+	for _, n := range r.nodes {
+		online = append(online, *n)
+	}
+	sort.Slice(online, func(i, j int) bool {
+		if !online[i].LastHb.Equal(online[j].LastHb) {
+			return online[i].LastHb.After(online[j].LastHb)
+		}
+		return online[i].ID < online[j].ID
+	})
+	offline = make([]Node, 0, len(r.offline))
+	for _, n := range r.offline {
+		offline = append(offline, *n)
+	}
+	sort.Slice(offline, func(i, j int) bool { return offline[i].LastHb.After(offline[j].LastHb) })
+	return
 }
 
 func (r *registry) heartbeat(n *Node) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.pruneLocked()
+	delete(r.offline, n.ID)
 	old := r.nodes[n.ID]
 	if old != nil {
 		// 入网时间与版本是「首次上报即定」的元数据，后续心跳不能覆盖成空。
@@ -274,6 +322,138 @@ func (s *server) stats(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ── 运维监控台 ────────────────────────────────────────────────────
+//
+// 单文件 HTML (console.html) 内嵌进二进制, 只认运维令牌。鉴权方式:
+//   - 浏览器首次访问 ?token=xxx, 服务端校验通过后种 HttpOnly Cookie;
+//   - 之后的 /console/api/* 只读 Cookie 或 Authorization 头。
+//
+// 为何不用 Bearer 头: 浏览器手输地址时没法带自定义头, 而把 api_key 或令牌
+// 塞进前端存储比 HttpOnly Cookie 更容易泄漏。
+
+//go:embed console.html
+var consoleHTML []byte
+
+const consoleCookie = "hq_tracker_ops"
+
+func (s *server) consolePage(w http.ResponseWriter, r *http.Request) {
+	if s.token == "" {
+		writeJSON(w, http.StatusServiceUnavailable,
+			map[string]string{"error": "未配置 TRACKER_TOKEN，监控台不可用"})
+		return
+	}
+	authorized := false
+	if c, err := r.Cookie(consoleCookie); err == nil &&
+		subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.token)) == 1 {
+		authorized = true
+	} else if err == nil {
+		// 过期/错误的 Cookie 必须清掉: 否则 页面→API 401→回 /console→
+		// 又看到错 Cookie → 永远进不去, 也换不了新令牌。
+		http.SetCookie(w, &http.Cookie{
+			Name: consoleCookie, Path: "/console", MaxAge: -1, HttpOnly: true,
+		})
+	}
+
+	viaQuery := subtle.ConstantTimeCompare(
+		[]byte(r.URL.Query().Get("token")), []byte(s.token)) == 1
+	if !authorized && !viaQuery && !s.authed(r) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte("监控台需要运维令牌: /console?token=<TRACKER_TOKEN>"))
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name: consoleCookie, Value: s.token, Path: "/console",
+		HttpOnly: true, SameSite: http.SameSiteStrictMode,
+		// 公网默认走 TLS 反代; 直接 http 调试时 Secure 会让 Cookie 不生效,
+		// 所以按请求 TLS 状态决定。
+		Secure: r.TLS != nil,
+		MaxAge: 12 * 3600,
+	})
+	if viaQuery {
+		// 从地址栏抹掉令牌, 不在历史记录里留。
+		http.Redirect(w, r, "/console", http.StatusSeeOther)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(consoleHTML)
+}
+
+// consoleAuthed: 只认运维令牌 (Cookie 或 Bearer), 不认账号 api_key ——
+// 账号能看到别人的节点和其余账号, 是越权。
+func (s *server) consoleAuthed(r *http.Request) bool {
+	if s.token == "" {
+		return false
+	}
+	if c, err := r.Cookie(consoleCookie); err == nil &&
+		subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.token)) == 1 {
+		return true
+	}
+	return s.authed(r)
+}
+
+// consoleNodeJSON 在 nodeJSON 基础上补运营商/地域: 候选响应不需要它
+// (查询时已按桶过滤), 监控台要在表格里显示。
+func consoleNodeJSON(n *Node) map[string]any {
+	m := nodeJSON(n)
+	m["isp"], m["region"] = n.ISP, n.Region
+	return m
+}
+
+// consoleNodes 在线/离线全量节点, 给监控台首屏。
+func (s *server) consoleNodes(w http.ResponseWriter, r *http.Request) {
+	if !s.consoleAuthed(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未授权"})
+		return
+	}
+	online, offline := s.reg.all()
+	on := make([]map[string]any, 0, len(online))
+	for i := range online {
+		on = append(on, consoleNodeJSON(&online[i]))
+	}
+	off := make([]map[string]any, 0, len(offline))
+	for i := range offline {
+		off = append(off, consoleNodeJSON(&offline[i]))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"online": on, "offline": off,
+		"ttl_s": int(NodeTTL.Seconds()),
+		"now":   s.reg.now().UTC().Format(time.RFC3339),
+	})
+}
+
+func (s *server) consoleUsers(w http.ResponseWriter, r *http.Request) {
+	if !s.consoleAuthed(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未授权"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": s.accts.List()})
+}
+
+type revokeReq struct {
+	Username string `json:"username"`
+	Revoked  bool   `json:"revoked"`
+}
+
+func (s *server) consoleRevoke(w http.ResponseWriter, r *http.Request) {
+	if !s.consoleAuthed(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "未授权"})
+		return
+	}
+	var in revokeReq
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&in); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求体不是合法 JSON"})
+		return
+	}
+	if err := s.accts.SetRevoked(in.Username, in.Revoked); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": err.Error()})
+		return
+	}
+	slog.Info("账号状态变更", "user", in.Username, "revoked", in.Revoked)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
 func (s *server) healthz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -326,6 +506,10 @@ func main() {
 	mux.HandleFunc("POST /v1/node/heartbeat", s.heartbeat)
 	mux.HandleFunc("GET /v1/candidates", s.candidates)
 	mux.HandleFunc("GET /v1/stats", s.stats)
+	mux.HandleFunc("GET /console", s.consolePage)
+	mux.HandleFunc("GET /console/nodes", s.consoleNodes)
+	mux.HandleFunc("GET /console/users", s.consoleUsers)
+	mux.HandleFunc("POST /console/users/revoke", s.consoleRevoke)
 	mux.HandleFunc("GET /healthz", s.healthz)
 
 	slog.Info("tracker 启动", "addr", *addr,

@@ -2,11 +2,13 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -207,8 +209,45 @@ func TestRegisterReturnsKeyAndMesh(t *testing.T) {
 	if !strings.HasSuffix(out.Mesh.IPv4, "/16") {
 		t.Fatalf("应下发 /16 地址: %s", out.Mesh.IPv4)
 	}
-	if out.Mesh.IPv4 != meshIP(out.APIKey)+"/16" {
+	if out.Mesh.IPv4 != meshIP(out.APIKey, "")+"/16" {
 		t.Fatalf("IP 应由 api_key 哈希得到: %s", out.Mesh.IPv4)
+	}
+}
+
+// 同一账号的多台设备必须拿到不同地址, 否则同一个 10.144.1.x 在网段里出现两条
+// DIRECT 路由, 回包只到其中一台 —— 客户端进程都在, ping 时通时断。
+func TestMeshIPPerDevice(t *testing.T) {
+	key := "hqc_sameeverkey"
+	a := meshIP(key, "dev-aaa")
+	b := meshIP(key, "dev-bbb")
+	if a == b {
+		t.Fatalf("不同设备不该同 IP: %s", a)
+	}
+	if a != meshIP(key, "dev-aaa") {
+		t.Fatal("同设备重登 IP 必须稳定")
+	}
+	// 旧规则逐字节兼容: 老客户端不带头时地址不变。
+	h := sha256.Sum256([]byte(key))
+	want := "10.144.1." + strconv.Itoa(2+(int(h[0])<<8|int(h[1]))%254)
+	if got := meshIP(key, ""); got != want {
+		t.Fatalf("旧客户端地址漂移: got %s want %s", got, want)
+	}
+}
+
+// 设备头非法 (控制字符/超长) 一律当没上报, 退回旧哈希, 不进入地址计算。
+func TestDeviceHeaderSanitized(t *testing.T) {
+	req := httptest.NewRequest("POST", "/v1/account/login", nil)
+	req.Header.Set(deviceHeader, "bad\x01id")
+	if got := deviceOf(req); got != "" {
+		t.Fatalf("控制字符应被拒: %q", got)
+	}
+	req.Header.Set(deviceHeader, strings.Repeat("a", 65))
+	if got := deviceOf(req); got != "" {
+		t.Fatalf("超长应被拒: %q", got)
+	}
+	req.Header.Set(deviceHeader, " 8f3a-11._X ")
+	if got := deviceOf(req); got != "8f3a-11._X" {
+		t.Fatalf("合法设备号应保留: %q", got)
 	}
 }
 
@@ -368,5 +407,156 @@ func TestMigrateFromCenterFile(t *testing.T) {
 	}
 	if st2.Len() != 1 {
 		t.Fatalf("重复打开后账号数 = %d, want 1", st2.Len())
+	}
+}
+
+// ── 运维监控台 ────────────────────────────────────────────────────
+
+func TestOfflineNodesBecomeTombstones(t *testing.T) {
+	s, now := newTestServer("")
+	hb(t, s, map[string]any{"node_id": "n1", "ip": "10.144.1.5"})
+
+	*now = now.Add(NodeTTL + time.Second)
+	req := httptest.NewRequest("GET", "/console/nodes", nil)
+	req.Header.Set("Authorization", "Bearer ")
+	// 无令牌测试 server: token 为空时监控台不可用, 这里直接读 registry。
+	online, offline := s.reg.all()
+	if len(online) != 0 || len(offline) != 1 || offline[0].ID != "n1" {
+		t.Fatalf("超时节点应进离线列表: online=%d offline=%d", len(online), len(offline))
+	}
+
+	// 重新心跳应从墓碑移回在线
+	hb(t, s, map[string]any{"node_id": "n1", "ip": "10.144.1.5"})
+	online, offline = s.reg.all()
+	if len(online) != 1 || len(offline) != 0 {
+		t.Fatalf("复活节点应移出墓碑: online=%d offline=%d", len(online), len(offline))
+	}
+}
+
+func TestOfflineTombstoneCapped(t *testing.T) {
+	s, now := newTestServer("")
+	for i := 0; i < maxOffline+10; i++ {
+		id := "n" + strings.Repeat("x", i%5) + string(rune('a'+i%26)) + strconv.Itoa(i)
+		hb(t, s, map[string]any{"node_id": id, "ip": "10.144.1.5"})
+	}
+	*now = now.Add(NodeTTL + time.Second)
+	_, offline := s.reg.all()
+	if len(offline) != maxOffline {
+		t.Fatalf("离线墓碑上限应 %d, 实际 %d", maxOffline, len(offline))
+	}
+}
+
+func TestConsoleRequiresOpsToken(t *testing.T) {
+	s, _ := newTestServer("")
+	// token 为空 → 监控台不可用
+	r := httptest.NewRequest("GET", "/console", nil)
+	w := httptest.NewRecorder()
+	s.consolePage(w, r)
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("未配令牌应 503, 实际 %d", w.Code)
+	}
+
+	s2, _ := newTestServer("sekret")
+	w = httptest.NewRecorder()
+	s2.consolePage(w, httptest.NewRequest("GET", "/console", nil))
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("无令牌访问应 401, 实际 %d", w.Code)
+	}
+
+	// 账号 api_key 不能进监控台 (越权)
+	key := registerProbe(t, s2, "alice")
+	req := httptest.NewRequest("GET", "/console/nodes", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	w = httptest.NewRecorder()
+	s2.consoleNodes(w, req)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("账号 key 不应通过监控台鉴权, 实际 %d", w.Code)
+	}
+
+	req = httptest.NewRequest("GET", "/console/nodes", nil)
+	req.Header.Set("Authorization", "Bearer sekret")
+	w = httptest.NewRecorder()
+	s2.consoleNodes(w, req)
+	if w.Code != 200 {
+		t.Fatalf("运维令牌应 200, 实际 %d", w.Code)
+	}
+}
+
+func TestConsoleTokenInQuerySetsCookie(t *testing.T) {
+	s, _ := newTestServer("sekret")
+	w := httptest.NewRecorder()
+	s.consolePage(w, httptest.NewRequest("GET", "/console?token=sekret", nil))
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("带令牌应重定向种 Cookie, 实际 %d", w.Code)
+	}
+	var got *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if c.Name == consoleCookie {
+			got = c
+		}
+	}
+	if got == nil || got.Value != "sekret" || !got.HttpOnly {
+		t.Fatalf("Cookie 未正确种下: %+v", got)
+	}
+}
+
+func TestConsoleRevokeUser(t *testing.T) {
+	s, _ := newTestServer("sekret")
+	key := registerProbe(t, s, "alice")
+
+	post := func(user string, revoked bool) *httptest.ResponseRecorder {
+		b, _ := json.Marshal(map[string]any{"username": user, "revoked": revoked})
+		r := httptest.NewRequest("POST", "/console/users/revoke", bytes.NewReader(b))
+		r.Header.Set("Authorization", "Bearer sekret")
+		w := httptest.NewRecorder()
+		s.consoleRevoke(w, r)
+		return w
+	}
+	if w := post("alice", true); w.Code != 200 {
+		t.Fatalf("吊销应 200, 实际 %d (%s)", w.Code, w.Body)
+	}
+	if _, ok := s.accts.VerifyKey(key); ok {
+		t.Fatal("吊销后 api_key 必须失效")
+	}
+	// 登录也要被拒
+	b, _ := json.Marshal(map[string]any{"username": "alice", "password": "secret123"})
+	w := httptest.NewRecorder()
+	s.login(w, httptest.NewRequest("POST", "/v1/account/login", bytes.NewReader(b)))
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("吊销账号登录应 403, 实际 %d", w.Code)
+	}
+	if w := post("alice", false); w.Code != 200 {
+		t.Fatalf("恢复应 200, 实际 %d", w.Code)
+	}
+	if _, ok := s.accts.VerifyKey(key); !ok {
+		t.Fatal("恢复后 api_key 应重新可用")
+	}
+	if w := post("nobody", true); w.Code != http.StatusNotFound {
+		t.Fatalf("不存在账号应 404, 实际 %d", w.Code)
+	}
+}
+
+func TestConsoleRejectsForgedCookie(t *testing.T) {
+	s, _ := newTestServer("sekret")
+	r := httptest.NewRequest("GET", "/console", nil)
+	r.AddCookie(&http.Cookie{Name: consoleCookie, Value: "forged"})
+	w := httptest.NewRecorder()
+	s.consolePage(w, r)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("假 Cookie 不应拿到页面, 实际 %d", w.Code)
+	}
+}
+
+func TestConsoleClearsStaleCookieOnReauth(t *testing.T) {
+	s, _ := newTestServer("sekret")
+	r := httptest.NewRequest("GET", "/console?token=sekret", nil)
+	r.AddCookie(&http.Cookie{Name: consoleCookie, Value: "stale"})
+	w := httptest.NewRecorder()
+	s.consolePage(w, r)
+	if w.Code != http.StatusSeeOther {
+		t.Fatalf("带正确令牌应重定向, 实际 %d", w.Code)
+	}
+	if loc := w.Header().Get("Location"); loc != "/console" {
+		t.Fatalf("应重定向到不带令牌的 /console, 实际 %q", loc)
 	}
 }

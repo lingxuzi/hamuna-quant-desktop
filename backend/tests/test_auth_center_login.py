@@ -269,3 +269,47 @@ def test_local_mode_still_uses_password(client, monkeypatch):
     # local 模式注册被拒
     r = client.post("/api/auth/register", json={"username": "x", "password": "secret123"})
     assert r.status_code == 410
+
+def test_device_id_persisted_and_stable(tmp_path, monkeypatch):
+    """设备标识只生成一次并落盘: 每次启动换 UUID 会让网段地址跟着漂移。"""
+    from app.config import settings
+    from app.plugins.center import account_client as ac
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path / "d")
+    first = ac.device_id()
+    assert first and ac.device_id() == first
+    assert (tmp_path / "d" / "device-id").read_text(encoding="utf-8").strip() == first
+
+
+def test_login_sends_device_header(monkeypatch):
+    """登录/换配置都必须带 X-Device-Id, 否则 tracker 退回账号级哈希, 同账号多机同 IP。"""
+    import httpx
+
+    from app.config import settings
+    from app.plugins.center import account_client as ac
+
+    monkeypatch.setattr(settings, "tracker_url", "http://tracker.test:42100")
+    seen: list[dict] = []
+
+    def fake_post(self, url, **kw):
+        seen.append(kw.get("headers") or {})
+        return httpx.Response(200, json={
+            "username": "alice", "api_key": "hqc_k",
+            "mesh": {"network_name": "n", "network_secret": "s",
+                     "peers": ["tcp://1.2.3.4:12010"], "ipv4": "10.144.1.9/16"},
+        })
+
+    def fake_get(url, **kw):
+        seen.append(kw.get("headers") or {})
+        return httpx.Response(200, json={
+            "network_name": "n", "network_secret": "s",
+            "peers": ["tcp://1.2.3.4:12010"], "ipv4": "10.144.1.9/16",
+        })
+
+    monkeypatch.setattr(ac.httpx.Client, "post", fake_post)
+    monkeypatch.setattr(ac.httpx, "get", fake_get)
+    ac.login("alice", "p")
+    ac.fetch_mesh("hqc_k")
+    assert len(seen) == 2
+    for h in seen:
+        assert h.get("X-Device-Id") == ac.device_id()

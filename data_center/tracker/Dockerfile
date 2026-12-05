@@ -6,7 +6,8 @@ ENV GOPROXY=${GOPROXY}
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
-COPY *.go ./
+# console.html 是 go:embed 的资源, 少了它编译直接失败。
+COPY *.go console.html ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/tracker .
 
 FROM alpine:3.21

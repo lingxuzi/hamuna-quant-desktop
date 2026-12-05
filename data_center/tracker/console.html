@@ -1,0 +1,364 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>节点监控台</title>
+<style>
+  :root {
+    --bg: #0a0e13;
+    --panel: #121821;
+    --line: #1e2733;
+    --text: #dde5ee;
+    --dim: #94a1b2;
+    --ok: #46c266;
+    --ok-bg: #10241a;
+    --bad: #ff8177;
+    --bad-bg: #291316;
+    --accent: #6cb2ff;
+    --accent-bg: #0c2138;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 24px 20px 48px; }
+
+  header { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; margin-bottom: 20px; }
+  h1 { font-size: 18px; font-weight: 600; margin: 0; }
+  .pills { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    height: 30px; padding: 0 12px; border-radius: 6px;
+    border: 1px solid var(--line); color: var(--dim); font-size: 13px;
+    white-space: nowrap; transition: color .2s, border-color .2s;
+  }
+  /* 计数变化时闪一下: 10s 轮询下数值静默跳变, 需要来路提示 */
+  .pill.bump { color: var(--text); border-color: var(--accent); }
+  .pill b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim); }
+  .dot.ok { background: var(--ok); }
+  .dot.bad { background: var(--bad); }
+  .spacer { flex: 1; }
+  .updated { color: var(--dim); font-size: 12.5px; white-space: nowrap; }
+  .updated b { color: var(--text); font-variant-numeric: tabular-nums; font-weight: 500; }
+
+  .btn {
+    height: 30px; padding: 0 14px; border-radius: 6px; cursor: pointer;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text);
+    font-size: 13px; white-space: nowrap; font-variant-numeric: tabular-nums;
+  }
+  .btn:hover { border-color: var(--accent); }
+  /* 吊销: 默认中性, hover/focus 才显红 —— 每行一颗满饱和红按钮会把异常挤到次要位置 */
+  .btn.revoke { color: var(--dim); }
+  .btn.revoke:hover, .btn.revoke:focus-visible { color: var(--bad); border-color: var(--bad); }
+  .btn:disabled { opacity: .45; cursor: default; }
+
+  .toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 10px; }
+  input[type=search] {
+    height: 30px; min-width: 260px; padding: 0 12px; border-radius: 6px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text);
+    font-size: 13px; outline: none;
+  }
+  input[type=search]:focus { border-color: var(--accent); }
+
+  section { margin-top: 28px; }
+  h2 {
+    font-size: 13px; font-weight: 600; color: var(--dim);
+    text-transform: uppercase; letter-spacing: .04em; margin: 0 0 8px;
+  }
+  /* overflow-x: 窄屏表格横向滚动, 不压缩列也不溢出 body */
+  .panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    overflow: hidden; overflow-x: auto;
+  }
+  .panel table { min-width: 640px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    text-align: left; padding: 8px 14px; border-bottom: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  /* table-cell 上的 text-overflow 要真正生效得靠内层块级元素限制宽度 */
+  .ell { display: block; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+  th { font-size: 12px; font-weight: 500; color: var(--dim); background: #12161c; }
+  tr:last-child td { border-bottom: 0; }
+  td.mono { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; }
+  td.num { font-variant-numeric: tabular-nums; }
+
+  .tag {
+    display: inline-block; height: 22px; line-height: 20px; padding: 0 8px;
+    border-radius: 4px; font-size: 12px; border: 1px solid var(--line); color: var(--dim);
+  }
+  .tag.ok { color: var(--ok); background: var(--ok-bg); border-color: #1f4a2c; }
+  .tag.bad { color: var(--bad); background: var(--bad-bg); border-color: #5a2124; }
+  .tag.center { color: var(--accent); background: var(--accent-bg); border-color: #1c3d63; }
+
+  /* 离线行: 整行降透明会让异常比正常更不显眼, 改用左侧红条 + 淡红底标记 */
+  tr.off td { background: #1b1214; }
+  tr.off td:first-child { box-shadow: inset 3px 0 var(--bad); padding-left: 11px; }
+  /* 窄屏心跳副行 (桌面由独立列承载) */
+  .hb-sub { display: none; font-size: 12px; color: var(--dim); }
+  /* 离线横幅: 有离线节点才出现, 给异常唯一的视觉位置 */
+  #alert {
+    display: none; align-items: center; gap: 10px;
+    margin: 0 0 16px; padding: 10px 14px; border-radius: 6px;
+    background: var(--bad-bg); border: 1px solid #5a2124; color: var(--bad);
+    font-size: 13px;
+  }
+  #alert.show { display: flex; }
+
+  .empty { padding: 28px 14px; text-align: center; color: var(--dim); font-size: 13px; }
+  .err { color: var(--bad); font-size: 13px; padding: 10px 14px; }
+  .toast {
+    position: fixed; right: 20px; bottom: 20px; max-width: 420px;
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    padding: 10px 14px; font-size: 13px; opacity: 0; pointer-events: none;
+    transition: opacity .18s;
+  }
+  .toast.show { opacity: 1; }
+  .toast.bad { border-color: #5a2124; color: var(--bad); }
+
+  /* 窄屏隐藏次要列, 保留 状态/节点/地址/心跳 与 用户名/状态/操作;
+     比横向滚动更容易一眼看完, 也避免半截列被裁。 */
+  @media (max-width: 760px) {
+    .hide-sm { display: none; }
+    .hb-sub { display: block; }
+    .panel table { min-width: 0; }
+    .wrap { padding: 16px 12px 32px; }
+    input[type=search] { min-width: 0; width: 100%; }
+    .toolbar { flex-wrap: wrap; }
+    .ell { max-width: 150px; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>节点监控台</h1>
+    <div class="pills">
+      <span class="pill" id="pillOnline"><span class="dot ok"></span>在线 <b id="nOnline">–</b></span>
+      <span class="pill" id="pillOffline"><span class="dot bad"></span>离线 <b id="nOffline">–</b></span>
+      <span class="pill" id="pillUsers">账号 <b id="nUsers">–</b></span>
+    </div>
+    <div class="spacer"></div>
+    <span class="updated">更新于 <b id="lastAt">–</b></span>
+  </header>
+
+  <div id="alert"><span class="dot bad"></span><span id="alertText"></span></div>
+
+  <section>
+    <div class="toolbar">
+      <h2 style="margin:0">数据节点</h2>
+      <div class="spacer"></div>
+      <input type="search" id="q" placeholder="搜索 node_id / IP / 地域">
+    </div>
+    <div class="panel">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:72px">状态</th>
+            <th>节点</th>
+            <th style="width:76px" class="hide-sm">类型</th>
+            <th style="width:180px">地址</th>
+            <th class="hide-sm">数据集</th>
+            <th style="width:90px" class="hide-sm">版本</th>
+            <th style="width:130px" class="hide-sm">运营商 / 地域</th>
+            <th style="width:110px" class="hide-sm">最后心跳</th>
+          </tr>
+        </thead>
+        <tbody id="nodesBody"></tbody>
+      </table>
+      <div class="empty" id="nodesEmpty" hidden>没有匹配的节点</div>
+      <div class="err" id="nodesErr" hidden></div>
+    </div>
+  </section>
+
+  <section>
+    <h2>用户</h2>
+    <div class="panel">
+      <table>
+        <thead>
+          <tr>
+            <th>用户名</th>
+            <th style="width:200px" class="hide-sm">API Key</th>
+            <th style="width:170px" class="hide-sm">注册时间</th>
+            <th style="width:80px">状态</th>
+            <th style="width:100px"></th>
+          </tr>
+        </thead>
+        <tbody id="usersBody"></tbody>
+      </table>
+      <div class="empty" id="usersEmpty" hidden>还没有账号</div>
+      <div class="err" id="usersErr" hidden></div>
+    </div>
+  </section>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let nodes = { online: [], offline: [] };
+let users = [];
+let timer = null;
+
+function toast(msg, bad) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.className = "toast show" + (bad ? " bad" : "");
+  clearTimeout(t._h);
+  t._h = setTimeout(() => { t.className = "toast"; }, 2600);
+}
+
+async function api(path, opts) {
+  const r = await fetch(path, Object.assign({ headers: { "Content-Type": "application/json" } }, opts));
+  if (r.status === 401) { location.href = "/console"; throw new Error("未授权"); }
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error || ("HTTP " + r.status));
+  return body;
+}
+
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({
+  "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+})[c]);
+
+function ago(sec) {
+  if (sec < 60) return sec + " 秒前";
+  if (sec < 3600) return Math.floor(sec / 60) + " 分钟前";
+  return Math.floor(sec / 3600) + " 小时前";
+}
+
+function nodeRow(n, online) {
+  const kind = n.kind === "center"
+    ? '<span class="tag center">中心</span>'
+    : '<span class="tag">从节点</span>';
+  const ds = (n.ds_caps || []).length
+    ? (n.ds_caps || []).map(d => `<span class="tag">${esc(d)}</span>`).join(" ")
+    : '<span style="color:var(--dim)">–</span>';
+  const where = [n.isp, n.region].filter(Boolean).join(" / ") || "–";
+  const agoSec = n.ago_s ?? 0;
+  return `<tr${online ? "" : ' class="off"'}>
+    <td>${online ? '<span class="tag ok">在线</span>' : '<span class="tag bad">离线</span>'}</td>
+    <td><span class="ell mono">${esc(n.node_id)}</span><span class="hb-sub">${ago(agoSec)} · ${esc(n.ip)}</span></td>
+    <td class="hide-sm">${kind}</td>
+    <td class="mono"><span class="ell">${esc(n.ip)}:${esc(n.port)}</span></td>
+    <td class="hide-sm">${ds}</td>
+    <td class="mono hide-sm">${esc(n.version) || "–"}</td>
+    <td class="hide-sm">${esc(where)}</td>
+    <td class="num hide-sm">${ago(agoSec)}</td>
+  </tr>`;
+}
+
+function bump(id, val) {
+  const el = $(id);
+  if (!el) return;
+  if (el.textContent !== "–" && el.textContent !== String(val)) {
+    const pill = el.closest(".pill");
+    pill.classList.add("bump");
+    setTimeout(() => pill.classList.remove("bump"), 700);
+  }
+  el.textContent = val;
+}
+
+function renderNodes() {
+  const q = $("q").value.trim().toLowerCase();
+  const match = n => !q || [n.node_id, n.ip, n.isp, n.region, n.version, (n.ds_caps || []).join(" ")]
+    .join(" ").toLowerCase().includes(q);
+  const rows = [
+    ...nodes.online.filter(match).map(n => nodeRow(n, true)),
+    ...nodes.offline.filter(match).map(n => nodeRow(n, false)),
+  ];
+  $("nodesBody").innerHTML = rows.join("");
+  $("nodesEmpty").hidden = rows.length > 0;
+  bump("nOnline", nodes.online.length);
+  bump("nOffline", nodes.offline.length);
+
+  // 异常占唯一高对比位置: 有离线就横幅点名, 没有就彻底不占版面
+  const off = nodes.offline.length;
+  const alert = $("alert");
+  alert.classList.toggle("show", off > 0);
+  if (off > 0) {
+    const names = nodes.offline.slice(0, 3).map(n => n.node_id).join("、");
+    $("alertText").textContent = `${off} 个节点离线：${names}${off > 3 ? " 等" : ""}`;
+  }
+}
+
+function renderUsers() {
+  $("usersBody").innerHTML = users.map(u => `<tr${u.revoked ? ' class="off"' : ""}>
+    <td>${esc(u.username)}</td>
+    <td class="mono hide-sm">${esc(u.api_key_masked)}</td>
+    <td class="num hide-sm">${new Date(u.created_at).toLocaleString("zh-CN", { hour12: false })}</td>
+    <td>${u.revoked ? '<span class="tag bad">已吊销</span>' : '<span class="tag ok">正常</span>'}</td>
+    <td style="text-align:right">
+      <button class="btn revoke" data-user="${esc(u.username)}" data-revoked="${u.revoked}">
+        ${u.revoked ? "恢复" : "吊销"}
+      </button>
+    </td>
+  </tr>`).join("");
+  $("usersEmpty").hidden = users.length > 0;
+  bump("nUsers", users.length);
+}
+
+async function loadNodes() {
+  try {
+    const d = await api("/console/nodes");
+    nodes = { online: d.online || [], offline: d.offline || [] };
+    $("nodesErr").hidden = true;
+    renderNodes();
+    $("lastAt").textContent = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  } catch (e) {
+    $("nodesErr").hidden = false;
+    $("nodesErr").textContent = "节点数据加载失败：" + e.message;
+  }
+}
+
+async function loadUsers() {
+  try {
+    const d = await api("/console/users");
+    users = d.users || [];
+    $("usersErr").hidden = true;
+    renderUsers();
+  } catch (e) {
+    $("usersErr").hidden = false;
+    $("usersErr").textContent = "用户数据加载失败：" + e.message;
+  }
+}
+
+async function refresh() {
+  await Promise.all([loadNodes(), loadUsers()]);
+}
+
+$("q").oninput = renderNodes;
+
+$("usersBody").onclick = async ev => {
+  const btn = ev.target.closest("button[data-user]");
+  if (!btn) return;
+  const user = btn.dataset.user;
+  const revoked = btn.dataset.revoked === "true";
+  const next = !revoked;
+  if (next && !confirm(`吊销账号 ${user}？吊销后该账号的 API Key 立即失效。`)) return;
+  btn.disabled = true;
+  try {
+    await api("/console/users/revoke", {
+      method: "POST",
+      body: JSON.stringify({ username: user, revoked: next }),
+    });
+    toast(next ? `已吊销 ${user}` : `已恢复 ${user}`);
+    await loadUsers();
+  } catch (e) {
+    toast("操作失败：" + e.message, true);
+    btn.disabled = false;
+  }
+};
+
+refresh();
+timer = setInterval(refresh, 10000);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { clearInterval(timer); timer = null; }
+  else if (!timer) { refresh(); timer = setInterval(refresh, 10000); }
+});
+</script>
+</body>
+</html>

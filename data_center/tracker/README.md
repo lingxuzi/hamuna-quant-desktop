@@ -13,6 +13,10 @@ P2P 方案 §3.3 的实现：节点心跳 + 候选列表。部署在**公网 VPS
 | `POST /v1/node/heartbeat` | `{node_id, ip, port, isp, region, ds_caps, kind, version}`，60s 一次 |
 | `GET /v1/candidates?isp=&region=&limit=` | 同桶活节点，最近心跳优先，默认 20 / 上限 100 |
 | `GET /v1/stats` | 存活节点数 + 按桶分布（运维看板用） |
+| `GET /console?token=` | 运维监控台（单文件 HTML，内嵌二进制）：在线/离线节点 + 用户管理 |
+| `GET /console/nodes` | 监控台数据：全量在线/离线节点（只认运维令牌/Cookie） |
+| `GET /console/users` | 账号列表（只露掩码 key，不含哈希） |
+| `POST /console/users/revoke` | `{username, revoked}` 吊销/恢复账号，立即生效 |
 | `GET /healthz` | 探活 |
 
 - 存活判定：`NodeTTL = 3min`，60s 心跳连续 3 次未上报即淘汰。
@@ -23,6 +27,11 @@ P2P 方案 §3.3 的实现：节点心跳 + 候选列表。部署在**公网 VPS
 - 鉴权: 运维令牌 **或** 有效账号 `api_key` 二者其一。两者都空 = 不鉴权（内网自用）。
 - 账号库: `/data/accounts.json`（命名卷, 0600），bcrypt 存密码、明文存 api_key（同机多端登录需原样下发）。
 - **不记录节点持有哪个分区**，也不分发 manifest —— 见 `main.go` 顶部注释。
+- 监控台：访问 `/console?token=<TRACKER_TOKEN>` 一次，服务端种 HttpOnly Cookie
+  后重定向到 `/console`，之后 12 小时免带参。必须配 `TRACKER_TOKEN`，否则 503。
+  账号 `api_key` **不能**访问监控台（能看到他人节点与全部账号，属越权）。
+- 离线判定：超时淘汰的节点不直接丢弃，挪进墓碑列表给监控台展示，上限 200 条；
+  节点重新心跳即从墓碑移回在线。
 
 ## 部署
 
