@@ -1868,17 +1868,19 @@ async def rebuild_enriched(request: Request):
 
             try:
                 progress("rebuild_enriched", 10, "全量计算 enriched…")
-                from app.indicators.pipeline import run_pipeline
+                from app.indicators.pipeline import enriched_progress_hooks, run_pipeline
 
-                def _batch_progress(cur: int, tot: int) -> None:
-                    pct = 10 + int(85 * cur / tot)
-                    progress("rebuild_enriched", pct,
-                             f"计算指标 批次 {cur}/{tot}",
-                             stage_pct=int(100 * cur / tot), skip_log=True)
+                on_batch, on_merge = enriched_progress_hooks(
+                    progress, stage="rebuild_enriched",
+                    compute_from=10, compute_to=85, merge_from=85, merge_to=95,
+                )
 
                 written = await loop.run_in_executor(
                     _long_task_executor, run_with_capacity, job_id,
-                    lambda: run_pipeline(on_batch_done=_batch_progress),
+                    lambda: run_pipeline(
+                        on_batch_done=on_batch,
+                        on_merge_done=on_merge,
+                    ),
                 )
 
                 enriched_dir = repo.store.data_dir / "kline_daily_enriched"

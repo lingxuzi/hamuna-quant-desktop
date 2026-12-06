@@ -24,7 +24,7 @@ from apscheduler.triggers.interval import IntervalTrigger
 from app.config import settings
 from app.data_providers.capabilities import Cap, CapabilitySet
 from app.data_providers.repository import KlineRepository
-from app.indicators.pipeline import filter_halt_days, run_pipeline
+from app.indicators.pipeline import enriched_progress_hooks, filter_halt_days, run_pipeline
 from app.market_time import cn_today
 from app.services import index_sync, instrument_sync, kline_sync, watchlist
 from app.services import preferences as _prefs
@@ -508,16 +508,19 @@ def run_now(
             # 往前扩展仍由下方优先走全量分支。
             forward_incremental = True
 
-    def _enriched_batch_progress(cur: int, tot: int) -> None:
-        emit("compute_enriched", 65 + int(23 * cur / tot),
-             f"计算指标 批次 {cur}/{tot}", stage_pct=int(100 * cur / tot), skip_log=True)
+    _enriched_batch_progress, _enriched_merge_progress = enriched_progress_hooks(
+        emit, compute_from=65, compute_to=85, merge_from=85, merge_to=88,
+    )
 
     if not enriched_exists or backward_extension:
         # 首次 或 往前扩展 → 全量
         emit("compute_enriched", 65, "全量计算 enriched…")
         logger.info("compute_enriched: full rebuild (first=%s, backward=%s, daily=%d, enriched=%d)",
                     not enriched_exists, backward_extension, daily_days, prev_enriched_days)
-        written_enriched = run_pipeline(on_batch_done=_enriched_batch_progress)
+        written_enriched = run_pipeline(
+            on_batch_done=_enriched_batch_progress,
+            on_merge_done=_enriched_merge_progress,
+        )
         new_enriched_days = len(list(enriched_dir.glob("date=*")))
         emit("compute_enriched", 88, f"enriched 完成,覆盖 {new_enriched_days} 天")
         logger.info("compute_enriched: full rebuild done, %d days", new_enriched_days)

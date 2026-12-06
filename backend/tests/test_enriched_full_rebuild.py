@@ -235,3 +235,41 @@ def test_history_window_batched_equals_direct(tmp_path):
         df_hist.clone(), tmp_path, sym_batch=2
     )
     assert batched.sort(["symbol", "date"]).equals(direct.sort(["symbol", "date"]))
+
+def test_full_rebuild_reports_merge_progress(tmp_path, monkeypatch):
+    """合并落盘阶段要报进度: 全量重建 80~95s 的大头在这里, 此前只有计算批次
+    回调, 进度条停在 100% 而任务还在写分区, 看起来像卡死。"""
+    for i in range(5):
+        _write_daily(tmp_path, f"2026-07-1{i}", float(i))
+    monkeypatch.setattr(pipeline, "compute_enriched", _fake_compute_enriched)
+
+    seen: list[tuple[int, int]] = []
+    pipeline.run_pipeline(data_dir=tmp_path, on_merge_done=lambda c, t: seen.append((c, t)))
+
+    assert seen, "合并阶段必须回调"
+    assert seen[-1] == (seen[-1][1], seen[-1][1]), "最后一块应等于总块数"
+    assert [c for c, _ in seen] == list(range(1, len(seen) + 1)), "块序号单调递增"
+
+def test_enriched_progress_hooks_split_compute_and_merge():
+    """计算批次与合并落盘各占自己的进度段, 不互相覆盖。
+
+    合并阶段此前不报进度: 计算批次铺满到 100% 后任务还在写分区 80~95s。
+    """
+    seen: list[tuple[str, int]] = []
+
+    def report(stage, pct, msg, **kw):
+        seen.append((msg, pct))
+
+    on_batch, on_merge = pipeline.enriched_progress_hooks(
+        report, compute_from=10, compute_to=85, merge_from=85, merge_to=95,
+    )
+    on_batch(1, 2)
+    on_batch(2, 2)
+    on_merge(1, 2)
+    on_merge(2, 2)
+
+    assert seen[0][1] == 10 + 75 // 2, seen
+    assert seen[1][1] == 85, "计算批次结束恰好接上合并起点"
+    assert seen[2][1] == 85 + 10 // 2
+    assert seen[3][1] == 95
+    assert "写入分区" in seen[2][0]

@@ -1944,10 +1944,42 @@ def recompute_daily_symbols(
     return written
 
 
+def enriched_progress_hooks(
+    report: Callable[..., None],
+    *,
+    compute_from: int,
+    compute_to: int,
+    merge_from: int,
+    merge_to: int,
+    stage: str = "compute_enriched",
+) -> tuple[Callable[[int, int], None], Callable[[int, int], None]]:
+    """生成 run_pipeline 需要的 (计算批次, 合并落盘) 两个进度回调。
+
+    三个入口 (日常管道 / 数据集同步 / 手动重建) 都要报同一段进度, 各写一份
+    必然漂移。合并阶段占全量重建时长一大半 (实测 80~95s) 且此前不报进度,
+    进度条停在 100% 而任务还在跑 —— 两段必须分开映射, 不能把计算批次铺满。
+
+    report 形如 emit(stage, pct, msg, stage_pct=..., skip_log=...)。
+    """
+
+    def _compute(cur: int, tot: int) -> None:
+        report(stage, compute_from + int((compute_to - compute_from) * cur / tot),
+               f"计算指标 批次 {cur}/{tot}",
+               stage_pct=int(100 * cur / tot), skip_log=True)
+
+    def _merge(cur: int, tot: int) -> None:
+        report(stage, merge_from + int((merge_to - merge_from) * cur / tot),
+               f"写入分区 块 {cur}/{tot}",
+               stage_pct=int(100 * cur / tot), skip_log=True)
+
+    return _compute, _merge
+
+
 def run_pipeline(data_dir: Path | None = None,
                  symbols: list[str] | None = None,
                  new_dates_only: bool = False,
-                 on_batch_done: Callable[[int, int], None] | None = None) -> int:
+                 on_batch_done: Callable[[int, int], None] | None = None,
+                 on_merge_done: Callable[[int, int], None] | None = None) -> int:
     """运行盘后管道; 异常中断时释放尚未写入的发布认领。
 
     真正实现见 _run_pipeline_impl。包装层单独存在, 是为了保证任何异常都
@@ -1966,6 +1998,7 @@ def run_pipeline(data_dir: Path | None = None,
             symbols=symbols,
             new_dates_only=new_dates_only,
             on_batch_done=on_batch_done,
+            on_merge_done=on_merge_done,
             publication=publication,
         )
     except BaseException:
@@ -1977,6 +2010,7 @@ def _run_pipeline_impl(data_dir: Path | None = None,
                        symbols: list[str] | None = None,
                        new_dates_only: bool = False,
                        on_batch_done: Callable[[int, int], None] | None = None,
+                       on_merge_done: Callable[[int, int], None] | None = None,
                        *,
                        publication: EnrichedPublication) -> int:
     """运行盘后管道:读 kline_daily + adj_factor → 前复权 + 计算存储列 → 写 enriched。
@@ -1995,6 +2029,9 @@ def _run_pipeline_impl(data_dir: Path | None = None,
       - 除权因子增量 (symbols 指定, new_dates_only=False):
           只对指定 symbol 做局部重算并合并回已有 enriched。
           用于无新日K数据、仅除权因子变更的场景。
+
+    on_batch_done 每批计算完成后回调 (cur, total)。
+    on_merge_done 全量模式暂存合并阶段每日期块完成回调 (cur, total)。
     返回写入的行数。
     """
     import time as _t
@@ -2310,9 +2347,14 @@ def _run_pipeline_impl(data_dir: Path | None = None,
             base.mkdir(parents=True, exist_ok=True)
 
             chunk = max(1, -(-len(unique_dates) // _MERGE_DATE_CHUNKS))
+            merge_chunks = -(-len(unique_dates) // chunk)
             for ci in range(0, len(unique_dates), chunk):
                 lo = unique_dates[ci]
                 hi = unique_dates[min(ci + chunk, len(unique_dates)) - 1]
+                # 合并阶段占全量重建 80~95s 里的一大半, 却不在计算批次的进度里:
+                # 进度条停在 100% 而任务还在跑, 看起来像卡死。每块报一次。
+                if on_merge_done:
+                    on_merge_done(ci // chunk + 1, merge_chunks)
                 block = (
                     scan_enriched_parquet(staging_files)
                     .filter((pl.col("date") >= lo) & (pl.col("date") <= hi))

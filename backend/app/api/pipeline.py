@@ -333,13 +333,15 @@ async def run_dataset_sync(dataset: str, request: Request) -> dict:
     if dataset == "enriched":
         def _run(progress):
             def body():
-                from app.indicators.pipeline import run_pipeline
+                from app.indicators.pipeline import enriched_progress_hooks, run_pipeline
                 progress("compute_enriched", 10, "重算 enriched…")
+                on_batch, on_merge = enriched_progress_hooks(
+                    progress, compute_from=10, compute_to=85,
+                    merge_from=85, merge_to=95,
+                )
                 written = run_pipeline(
-                    on_batch_done=lambda cur, tot: progress(
-                        "compute_enriched", 10 + int(85 * cur / tot), f"计算指标 批次 {cur}/{tot}",
-                        stage_pct=int(100 * cur / tot), skip_log=True,
-                    ),
+                    on_batch_done=on_batch,
+                    on_merge_done=on_merge,
                 )
                 return {"rows_written": written}
             return body

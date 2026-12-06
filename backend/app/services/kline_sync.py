@@ -1983,6 +1983,76 @@ def _minute_incremental_start(
     return _latest_minute_datetime(repo, asset_type)
 
 
+def _minute_symbol_last_dts(
+    repo: KlineRepository, symbols: list[str], asset_type: AssetType = "stock",
+) -> dict[str, datetime]:
+    """请求标的中每只票的末根 K (北京时区); 本地无数据的票不出现在结果里。
+
+    一次 GROUP BY 拿全量, 供分批用 —— 逐只查会让 5584 只变成 5584 次扫描。
+    """
+    if not symbols:
+        return {}
+    table = "kline_etf_minute" if asset_type == "etf" else "kline_minute"
+    rows = repo.execute_all(
+        "SELECT symbol, max(datetime) AS mx "
+        f"FROM {table} WHERE symbol IN ({','.join('?' * len(symbols))}) "
+        "GROUP BY symbol",
+        list(symbols),
+    )
+    out: dict[str, datetime] = {}
+    for sym, d in rows or []:
+        if not sym or d is None:
+            continue
+        out[str(sym)] = _as_beijing(d) if isinstance(d, datetime) else _as_beijing(
+            datetime.fromisoformat(str(d))
+        )
+    return out
+
+
+def _split_minute_batches(
+    last_dts: dict[str, datetime], symbols: list[str], floor: datetime,
+) -> list[tuple[list[str], datetime]]:
+    """按「末根 K 是否落在 floor 内」把请求标的拆成主批与落后批。
+
+    主批 = 末根 K 落在 floor 内的绝大多数票 (或本地无数据的新票), 起点取它们
+    的**众数末根 K**; 落后批按末根 K 分组, 每组各自窄窗口。
+
+    为什么不是一个窗口: 起点取 min(末根 K) 时, 两只长期停牌/源侧缺数据的票
+    就能把全市场窗口从 1 天拖回 10 天 —— 实测 42.9s vs 5.9s, 而那两只票中心
+    本来就再没有数据, 每次重拉都是纯浪费。拆开后主批窗口回到 1 天, 落后票
+    各自只补自己那段, 语义 (缺得最多的票从哪里接着补) 不变。
+
+    返回 [(标的列表, 起点)]; 没有任何票有本地数据时返回空, 由调用方退回全表最新。
+    """
+    known = {s: last_dts[s] for s in symbols if s in last_dts}
+    if not known:
+        return []
+    recent = {s: d for s, d in known.items() if d >= floor}
+    if not recent:
+        return []
+    # 众数末根 K: 全市场同步后绝大多数票都停在同一个收盘时刻, 取它做主批起点;
+    # 平票时取较晚的 (窗口更短, 补不回来的交给落后批)。
+    counts: dict[datetime, int] = {}
+    for d in recent.values():
+        counts[d] = counts.get(d, 0) + 1
+    mode_dt = max(counts.items(), key=lambda kv: (kv[1], kv[0]))[0]
+    # 本地无数据的新票也走主批 (没有末根 K, 跟着主批窗口一起拉); 末根 K 早于
+    # floor 的长期停牌票同样走主批 —— 它们只是跟着请求, 不参与起点计算, 否则
+    # 又变成多年回溯 (旧路径用 HAVING mx >= floor 排除的正是这类)。
+    main = [
+        s for s in symbols
+        if known.get(s) is None or known[s] >= mode_dt or known[s] < floor
+    ]
+    groups: dict[datetime, list[str]] = {}
+    for s in symbols:
+        d = known.get(s)
+        if d is not None and floor <= d < mode_dt:
+            groups.setdefault(d, []).append(s)
+    return ([(main, mode_dt)] if main else []) + [
+        (syms, start) for start, syms in sorted(groups.items())
+    ]
+
+
 def _earliest_minute_datetime(repo: KlineRepository, asset_type: AssetType = "stock") -> datetime | None:
     """本地分钟 K 数据的最早时间 (北京时区, 用于向前扩展的起点)。"""
     try:
@@ -2164,24 +2234,31 @@ def sync_and_persist_minute(
             earliest_dt - timedelta(days=calendar_days) if earliest_dt
             else now - timedelta(days=calendar_days)
         )
+        batches = [(symbols, start_time)]
     else:
         # 默认增量模式: 首次拉取回溯 N 天, 已有数据则从最新时间增量补到今天
         # force_full_days=True: 强制回溯 days 自然日 (个股补齐历史, 不增量)
-        # 增量起点 = 请求标的中最落后的末根 K (见 _minute_incremental_start);
-        # 不能只看全表 max, 否则一票刷到今天其余票的缺口永远补不上。
         calendar_days = int(days * 7 / 5) + 5
         floor = now - timedelta(days=calendar_days)
-        last_dt = None if force_full_days else _minute_incremental_start(
-            repo, symbols, asset_type, floor=floor
-        )
+        end_time = now
         if force_full_days:
             # 按交易日换算自然日 (7/5 系数), 确保覆盖足够交易日
-            start_time = floor
-        elif last_dt:
-            start_time = last_dt
+            batches = [(symbols, floor)]
         else:
-            start_time = now - timedelta(days=days)
-        end_time = now
+            # 分批: 主批 (众数末根 K) + 落后批 (各自末根 K)。单个窗口取 min 会让
+            # 两只长期停牌/源侧无数据的票把全市场窗口从 1 天拖回 10 天 (实测
+            # 42.9s vs 5.9s)。逐只末根 K 一次 GROUP BY 拿到, 取不到时退回旧路径。
+            try:
+                last_dts = _minute_symbol_last_dts(repo, symbols, asset_type)
+            except Exception as e:  # noqa: BLE001 - 分批是优化, 失败退回单窗口
+                logger.warning("分钟末根K查询失败, 退回单窗口增量: %s", e)
+                last_dts = {}
+            batches = _split_minute_batches(last_dts, symbols, floor)
+            if not batches:
+                last_dt = _minute_incremental_start(
+                    repo, symbols, asset_type, floor=floor
+                )
+                batches = [(symbols, last_dt or now - timedelta(days=days))]
 
     limit = resolve_limit(
         capset,
@@ -2207,36 +2284,57 @@ def sync_and_persist_minute(
         )
 
     segment_days = preferences.get_minute_sync_segment_days()
-    # 只有「搬整段历史」才值得拉整分区文件: 拉一块 16MB 后再本地过滤, 小查询
-    # (自选几只票、几天增量) 反而亏。force_full_days / extend_backward 正是这两类。
-    # 另要求窗口跨足够多天: 单股补 5 天历史走整文件是负收益。
-    #
-    # ★ 标的覆盖率同样关键。整文件永远是「全市场 16MB」, 只取 50 只时 API 侧
-    # 只读约 2MB —— 实测 25 天 50 只: API 4.7s vs 整文件 30.9s (慢 6 倍)。
-    # 整文件只在「要的是全市场(或大半)」时才划算, 所以按覆盖率设闸。
-    bulk_files_allowed = (
-        (
-            ((force_full_days or extend_backward)
-             and end_time - start_time >= timedelta(days=_BULK_FILES_MIN_DAYS))
-            # prefer_bulk: 窗口短也走整文件 (打平点由覆盖率决定, 不看天数)
-            or prefer_bulk
+    raw_basis = minute_adjust.minute_basis_is_raw(repo.store.data_dir)
+
+    def _bulk_allowed(group: list[str], start_time: datetime) -> bool:
+        # 只有「搬整段历史」才值得拉整分区文件: 拉一块 16MB 后再本地过滤, 小查询
+        # (自选几只票、几天增量) 反而亏。force_full_days / extend_backward 正是这两类。
+        # 另要求窗口跨足够多天: 单股补 5 天历史走整文件是负收益。
+        #
+        # ★ 标的覆盖率同样关键。整文件永远是「全市场 16MB」, 只取 50 只时 API 侧
+        # 只读约 2MB —— 实测 25 天 50 只: API 4.7s vs 整文件 30.9s (慢 6 倍)。
+        # 整文件只在「要的是全市场(或大半)」时才划算, 所以按覆盖率设闸。
+        return (
+            (
+                ((force_full_days or extend_backward)
+                 and end_time - start_time >= timedelta(days=_BULK_FILES_MIN_DAYS))
+                # prefer_bulk: 窗口短也走整文件 (打平点由覆盖率决定, 不看天数)
+                or prefer_bulk
+            )
+            and _symbol_coverage(repo, group, asset_type) >= _BULK_FILES_MIN_COVERAGE
         )
-        and _symbol_coverage(repo, symbols, asset_type) >= _BULK_FILES_MIN_COVERAGE
-    )
+
+    # 进度按标的数折算: 多批时单批的 on_chunk_done 只覆盖自己那部分标的。
+    total_symbols = sum(len(g) for g, _ in batches) or 1
+    progress_box = {"done": 0, "size": 0}
+
+    def _group_chunk_done(cur: int, tot: int, seg: str = "") -> None:
+        if on_chunk_done is None:
+            return
+        on_chunk_done(
+            progress_box["done"] + int(progress_box["size"] * cur / max(tot, 1)),
+            total_symbols, seg,
+        )
+
     try:
-        sync_minute_batch(
-            symbols, start_time=start_time, end_time=end_time,
-            batch_size=limit.batch, rpm=limit.rpm,
-            on_chunk_done=on_chunk_done,
-            segment_trading_days=segment_days,
-            on_segment=_persist,
-            asset_type=asset_type,
-            raw_basis=minute_adjust.minute_basis_is_raw(repo.store.data_dir),
-            # 整分区文件路径: 逐日 GET 一块 16MB parquet 本地过滤, 不让中心按符号
-            # 遍历窗口内每张全市场分区解码。是否够格走它由上面的
-            # bulk_files_allowed 决定 (覆盖率闸 + 窗口/显式开关)。
-            prefer_bulk_files=bulk_files_allowed,
-        )
+        for cur_group, start_time in batches:
+            if not cur_group:
+                continue
+            progress_box["size"] = len(cur_group)
+            sync_minute_batch(
+                cur_group, start_time=start_time, end_time=end_time,
+                batch_size=limit.batch, rpm=limit.rpm,
+                on_chunk_done=_group_chunk_done,
+                segment_trading_days=segment_days,
+                on_segment=_persist,
+                asset_type=asset_type,
+                raw_basis=raw_basis,
+                # 整分区文件路径: 逐日 GET 一块 16MB parquet 本地过滤, 不让中心按符号
+                # 遍历窗口内每张全市场分区解码。是否够格走它由 _bulk_allowed 决定
+                # (覆盖率闸 + 窗口/显式开关)。
+                prefer_bulk_files=_bulk_allowed(cur_group, start_time),
+            )
+            progress_box["done"] += len(cur_group)
     finally:
         # 后续批次失败时，先前已落盘的股票/ETF 分区仍需可查询。
         if written_box[0]:
