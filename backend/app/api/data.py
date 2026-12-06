@@ -704,10 +704,13 @@ def _data_pipeline_busy(request: Request) -> bool:
     fs = getattr(request.app.state, "financial_scheduler", None)
     if fs is not None and getattr(fs, "is_syncing", False):
         return True
-    # 直接看守护线程, 不走 status(): 后者读偏好文件 + 探交易日, 而这个函数在
-    # 刷新线程里每个 loader 前都会调一次。
-    thread = getattr(getattr(request.app.state, "minute_refresh", None), "_thread", None)
-    return thread is not None and thread.is_alive()
+    # 分钟实时增量不占 run slot: 看它是否**在写**, 而不是看守护线程是否存活。
+    # 该线程常驻 (main.py 无条件 start, 门控关闭时只待机不写盘), 用存活判断会让
+    # /status 的统计永远退化成纯缓存读 (stats_pending 恒 true)。取正在执行的
+    # 那一轮: 轮内以 round_lock 持有, 只有真在取数/写盘的轮次才应让统计等它。
+    mr = getattr(request.app.state, "minute_refresh", None)
+    held = getattr(mr, "_round_lock", None)
+    return held is not None and held.locked()
 
 
 @router.get("/status")

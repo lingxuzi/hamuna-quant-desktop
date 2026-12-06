@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -82,30 +83,34 @@ def test_financial_syncing_counts_as_busy():
     assert data_api._data_pipeline_busy(req) is True
 
 
-def test_minute_refresh_running_counts_as_busy():
-    alive = SimpleNamespace(is_alive=lambda: True)
-    req = SimpleNamespace(
+def _minute_req(lock):
+    return SimpleNamespace(
         app=SimpleNamespace(
             state=SimpleNamespace(
                 indicators_ready=True,
-                minute_refresh=SimpleNamespace(_thread=alive),
+                minute_refresh=SimpleNamespace(_round_lock=lock),
             )
         )
     )
-    assert data_api._data_pipeline_busy(req) is True
 
 
-def test_minute_refresh_idle_thread_counts_as_idle():
-    dead = SimpleNamespace(is_alive=lambda: False)
-    req = SimpleNamespace(
-        app=SimpleNamespace(
-            state=SimpleNamespace(
-                indicators_ready=True,
-                minute_refresh=SimpleNamespace(_thread=dead),
-            )
-        )
-    )
-    assert data_api._data_pipeline_busy(req) is False
+def test_minute_round_in_progress_counts_as_busy():
+    """正在写盘的那一轮 -> 统计让路。"""
+    lock = threading.Lock()
+    lock.acquire()
+    try:
+        assert data_api._data_pipeline_busy(_minute_req(lock)) is True
+    finally:
+        lock.release()
+
+
+def test_minute_refresh_idle_counts_as_idle():
+    """守护线程常驻但门控关闭 (休市/关闭开关) 时不写盘, 不能挡住统计。
+
+    之前按线程存活判断: 线程 main.py 无条件 start, 于是 /status 永远 busy
+    → stats_pending 恒 true, 所有统计停在 null。
+    """
+    assert data_api._data_pipeline_busy(_minute_req(threading.Lock())) is False
 
 
 def test_idle_when_no_writer(monkeypatch):
@@ -115,7 +120,7 @@ def test_idle_when_no_writer(monkeypatch):
             state=SimpleNamespace(
                 indicators_ready=True,
                 financial_scheduler=SimpleNamespace(is_syncing=False),
-                minute_refresh=SimpleNamespace(_thread=None),
+                minute_refresh=SimpleNamespace(_round_lock=None),
             )
         )
     )
