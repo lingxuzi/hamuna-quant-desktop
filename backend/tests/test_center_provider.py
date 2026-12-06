@@ -24,6 +24,12 @@ from app.plugins.center.provider import CenterProvider
 def provider(monkeypatch: pytest.MonkeyPatch) -> CenterProvider:
     monkeypatch.setattr(center_mod, "center_url", lambda: "http://center.test")
     monkeypatch.setattr(center_mod, "center_token", lambda: "")
+    # 对等层必须一起关掉: `_peer_partition` 用的是 peer_source 模块级的连接池,
+    # `_bind` 只换了 provider 自己的 client, 关不掉它 —— 测试会真去连同网段节点,
+    # 慢节点能把用例拖到超时。需要测对等路径的用例自己再 monkeypatch 覆盖。
+    from app.services import peer_source
+
+    monkeypatch.setattr(peer_source, "pick_peer", lambda *a, **k: None)
     p = CenterProvider()
     yield p
     p.close()

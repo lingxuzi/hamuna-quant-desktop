@@ -27,6 +27,7 @@ def _clear_cache(monkeypatch):
     ps._rank_cache.clear()
     ps._dates_cache.clear()
     ps._node_map.clear()
+    ps._slow_until.clear()
     monkeypatch.setattr(ps, "_http_get", lambda *a, **k: _Resp(404, {}))
     monkeypatch.setattr(ps, "_http_head", lambda *a, **k: _Resp(404, {}))
     yield
@@ -34,6 +35,7 @@ def _clear_cache(monkeypatch):
     ps._rank_cache.clear()
     ps._dates_cache.clear()
     ps._node_map.clear()
+    ps._slow_until.clear()
 
 
 class _Resp:
@@ -43,6 +45,30 @@ class _Resp:
 
     def json(self):
         return self._data
+
+
+class _Stream:
+    """模拟 httpx 流式响应: 上下文管理器 + iter_bytes。"""
+
+    def __init__(self, status=200, body=b"", headers=None, tick=None, n=1 << 20):
+        self.status_code = status
+        self.headers = headers or {}
+        self._body = body
+        self._tick = tick
+        self._n = n
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def iter_bytes(self, n=1 << 20):
+        n = self._n
+        for i in range(0, len(self._body), n):
+            if self._tick:
+                self._tick()
+            yield self._body[i:i + n]
 
 
 def test_candidates_returns_list(monkeypatch):
@@ -350,11 +376,11 @@ def test_fetch_partition_dispatches_by_kind(monkeypatch):
     monkeypatch.setattr(center_provider, "center_token", lambda: "hqc_k")
     seen = []
 
-    def _get(url, headers=None, **kw):
+    def _stream(url, headers=None, **kw):
         seen.append((url, headers or {}))
-        return type("R", (), {"status_code": 200})()
+        return _Stream(200)
 
-    monkeypatch.setattr(ps, "_http_get", _get)
+    monkeypatch.setattr(ps, "_http_stream", _stream)
     ps.fetch_partition("http://10.144.0.2:3020", "daily", "2026-12-01")
     ps.fetch_partition("http://10.144.1.11:3018", "daily", "2026-12-01")
     assert seen[0][0].endswith("/v1/files")
@@ -423,13 +449,94 @@ def test_fetch_partition_uses_tight_read_timeout(monkeypatch):
     monkeypatch.setattr(ps, "_candidates", lambda: [node])
     seen = {}
 
-    def _get(url, params=None, headers=None, timeout=None, **kw):
+    def _stream(url, params=None, headers=None, timeout=None, **kw):
         seen["timeout"] = timeout
-        return type("R", (), {"status_code": 200})()
+        return _Stream(200)
 
-    monkeypatch.setattr(ps, "_http_get", _get)
+    monkeypatch.setattr(ps, "_http_stream", _stream)
     ps.fetch_partition("http://10.144.1.11:3018", "daily", "2026-12-01")
     assert seen["timeout"].read == 15.0
+
+
+# ── 吞吐量判据: 延迟低不等于能下动 ──────────────────────────────
+def test_fetch_partition_rejects_trickle_node(monkeypatch):
+    """延迟低但只有 25KB/s 的节点: 下完也要判慢 —— 否则 16MB 分区要十几分钟。"""
+    node = {"ip": "10.144.1.126", "port": 3018, "kind": "slave"}
+    monkeypatch.setattr(ps, "_candidates", lambda: [node])
+    clock = {"t": 0.0}
+    monkeypatch.setattr(ps.time, "monotonic", lambda: clock["t"])
+    body = b"x" * (512 * 1024)
+
+    def _tick():
+        clock["t"] += 1.0  # 每 64KB 花 1s → 64KB/s
+
+    monkeypatch.setattr(
+        ps, "_http_stream",
+        lambda *a, **k: _Stream(200, body, tick=_tick, n=64 * 1024),
+    )
+    assert ps.fetch_partition("http://10.144.1.126:3018", "minute", "2026-12-04") is None
+    assert ps._is_slow("http://10.144.1.126:3018")
+
+
+def test_fetch_partition_accepts_fast_node(monkeypatch):
+    """同体积、几十毫秒下完的节点正常返回, 不能被速率判据误杀。"""
+    node = {"ip": "10.144.1.130", "port": 3018, "kind": "slave"}
+    monkeypatch.setattr(ps, "_candidates", lambda: [node])
+    clock = {"t": 0.0}
+    monkeypatch.setattr(ps.time, "monotonic", lambda: clock["t"])
+
+    def _tick():
+        clock["t"] += 0.005
+
+    body = b"x" * (512 * 1024)
+    monkeypatch.setattr(
+        ps, "_http_stream",
+        lambda *a, **k: _Stream(200, body, tick=_tick, n=64 * 1024),
+    )
+    r = ps.fetch_partition("http://10.144.1.130:3018", "minute", "2026-12-04")
+    assert r is not None and r.content == body
+    assert not ps._is_slow("http://10.144.1.130:3018")
+
+
+def test_fetch_partition_rejects_download_past_deadline(monkeypatch):
+    """单次读都不超时, 但总时长超上限也要掐断 —— httpx 的 read 是单次读超时。
+
+    构造「速度够快 (3MB/s, 速率判据放行) 但分区太大下不完」的场景, 确认走的
+    是 deadline 分支而不是速率分支。
+    """
+    node = {"ip": "10.144.1.126", "port": 3018, "kind": "slave"}
+    monkeypatch.setattr(ps, "_candidates", lambda: [node])
+    monkeypatch.setattr(ps, "_DOWNLOAD_DEADLINE_S", 1.0)
+    clock = {"t": 0.0}
+    monkeypatch.setattr(ps.time, "monotonic", lambda: clock["t"])
+
+    def _tick():
+        clock["t"] += 0.6  # 每 2MB 花 0.6s → ~3.3MB/s, 速率永远合格
+
+    monkeypatch.setattr(
+        ps, "_http_stream",
+        lambda *a, **k: _Stream(200, b"z" * (6 << 20), tick=_tick, n=2 << 20),
+    )
+    assert ps.fetch_partition("http://10.144.1.126:3018", "minute", "2026-12-04") is None
+    assert ps._is_slow("http://10.144.1.126:3018")
+
+
+def test_pick_peer_skips_node_in_slow_cooldown(monkeypatch):
+    """冷却中的节点即使排名第一也不该再被选中。"""
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.0.2")
+    monkeypatch.setattr(ps, "_candidates", lambda: NODES[:2])
+    monkeypatch.setattr(ps, "_latency", lambda b, *a: 0.05 if b.endswith(".10:3018") else 0.5)
+    monkeypatch.setattr(ps, "_has_partition", lambda *a: True)
+    ps._mark_slow("http://10.144.1.10:3018", "test")
+    assert ps.pick_peer("daily", "2026-12-01") == "http://10.144.1.11:3018"
+
+
+def test_slow_cooldown_expires(monkeypatch):
+    monkeypatch.setattr(ps.time, "monotonic", lambda: 1000.0)
+    ps._mark_slow("http://10.144.1.10:3018", "test")
+    assert ps._is_slow("http://10.144.1.10:3018")
+    monkeypatch.setattr(ps.time, "monotonic", lambda: 1000.0 + ps._SLOW_TTL_S + 1)
+    assert not ps._is_slow("http://10.144.1.10:3018")
 
 
 def test_http_client_is_reused_within_thread():

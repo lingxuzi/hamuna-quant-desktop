@@ -24,6 +24,10 @@
   - **候选列表也缓存**: 全量回补要拉上千个分区, 每个分区都问一次 tracker 是纯浪费。
   - 排序用 HEAD 延迟而不是读首块字节: 探测阶段拿不到某个确定存在的日期,
     而 HEAD 对不存在的分区同样能反映链路。
+  - **延迟低不等于吞吐够**: HEAD 只测往返, 实测某节点 40ms 延迟却只有
+    14~25KB/s, 16MB 分区要拖十几分钟, 而中心 1s 下完。httpx 的 read 超时是
+    「单次读」超时, 慢速涓流永不触发。所以下载按整包总时长掐断, 超时的节点
+    记入慢节点表 5 分钟内不再入选 —— 选源必须同时看吞吐。
   - 失败一律返回 None, 调用方回落中心。对等网络是加速层, 不是正确性依赖。
 """
 from __future__ import annotations
@@ -51,6 +55,26 @@ _INDEX_TIMEOUT = 10.0
 # 之前 read 给 60s, 节点假死时每个分区白等一分钟才回落中心。
 _PEER_TIMEOUT = httpx.Timeout(connect=3.0, read=15.0, write=10.0, pool=3.0)
 
+# 单分区下载的总时长上限。httpx 的 read 是「单次读」超时 —— 每来一块就重置,
+# 14~25KB/s 的涓流永远不触发它, 16MB 分区能拖十几分钟。20s 够最慢的正经节点
+# (16MB @ 1MB/s) 下完, 再久就是在涓流。
+_DOWNLOAD_DEADLINE_S = 20.0
+# 下完但均速低于此值同样判慢。中心实测 ~17MB/s, 低于 512KB/s 的对等节点比
+# 回源还慢, 留着只会让整轮回补更慢。传输时间从收到响应头开始算 (不含建连)。
+# ponytail: 阈值是内网实测经验值, 换公网/慢速骨干节点时按实测调。
+_MIN_BYTES_PER_S = 512 * 1024
+# 均速从第几秒开始判。给快节点一个豁免期: 小分区几十毫秒就下完, 算出来的速率
+# 是噪声; 而涓流节点 3s 只到 75KB, 一次判慢的代价从 20s 降到 3s。
+_DOWNLOAD_GRACE_S = 3.0
+# 流式读的块大小。判据每块查一次, 块越小掐得越早: 25KB/s 的节点读 64KB 要 2.5s,
+# 读 1MB 要 40s —— 用 1MB 的话 20s 上限要等这一块读完才生效 (实测 35s 才断)。
+_DOWNLOAD_CHUNK = 64 * 1024
+# 慢节点冷却时间。整轮回补要拉上千分区, 30s 的排序缓存不够用。
+# 判慢一次要付上面那段探测的时间 (实测 4.4s), 冷却期越长, 一小时回补白试的
+# 次数越少 (120s → 30 次; 300s → 12 次)。误判代价很小 —— 回落中心本来就更快。
+# ponytail: 节点修好后最多 5 分钟才会被重新采用; 内网可接受, 公网节点需调短。
+_SLOW_TTL_S = 300.0
+
 # 缓存 TTL。全量回补一次要拉上千个分区, 每个分区都问 tracker + 全候选测延迟会
 # 把回补拖慢一个量级; 而节点集合和链路速度在几分钟内不会变。
 # 30s: 短到能跟进节点上下线, 长到能让一整轮回补复用。
@@ -69,6 +93,10 @@ _rank_lock = threading.Lock()
 # key = f"{base}|{dataset}", value = (写入时刻, 日期集合; None = 清单拿不到)
 _dates_cache: dict[str, tuple[float, set[str] | None]] = {}
 _dates_lock = threading.Lock()
+
+# base URL -> 冷却到期时刻。下载超时或均速过低的节点, 一段时间内不再入选。
+_slow_until: dict[str, float] = {}
+_slow_lock = threading.Lock()
 
 # 进程级共享 httpx.Client。httpx 的 Client (及其连接池) 可跨线程安全共享
 # (见 httpx 文档 "Concurrency")。不用线程局部: 回补每按年切一段就新建一个
@@ -99,6 +127,15 @@ def _http_get(url: str, **kw) -> httpx.Response:
 def _http_head(url: str, **kw) -> httpx.Response:
     """走连接池的 HEAD。测试打桩点。"""
     return _client().head(url, **kw)
+
+
+def _http_stream(url: str, **kw):
+    """走连接池的流式 GET (返回上下文管理器)。测试打桩点。
+
+    整分区不能用 _http_get: 它会先把 resp 建好再交给调用方 iter_bytes, 期间
+    没有任何总时长上限, 慢节点能拖十几分钟。流式读才能在每块之后掐表。
+    """
+    return _client().stream("GET", url, **kw)
 
 
 def _fetch_candidates() -> list[dict]:
@@ -269,6 +306,25 @@ def _latency(base: str, dataset: str) -> float:
     return time.monotonic() - start
 
 
+def _mark_slow(base: str, why: str) -> None:
+    """把节点记入冷却表, 一段时间内不再入选。"""
+    with _slow_lock:
+        _slow_until[base] = time.monotonic() + _SLOW_TTL_S
+    logger.warning("对等节点 %s 过慢 (%s), %ds 内不再选用", base, why, int(_SLOW_TTL_S))
+
+
+def _is_slow(base: str) -> bool:
+    now = time.monotonic()
+    with _slow_lock:
+        until = _slow_until.get(base)
+        if until is None:
+            return False
+        if until <= now:
+            del _slow_until[base]
+            return False
+        return True
+
+
 def pick_peer(dataset: str, date: str) -> str | None:
     """挑一台最快且有该分区的对等节点, 返回 base URL; 没有可用节点返回 None。
 
@@ -277,9 +333,12 @@ def pick_peer(dataset: str, date: str) -> str | None:
     「谁有这一天」并发查前 N 台而不是串行: 串行在「这天谁都没有」时每分区要付
     N 个 RTT, 上千分区回补就是几分钟的纯等待。并发只付一个 RTT, 再按排名取
     第一个命中的。查本身多数时候只是查本地缓存的日期清单, 不打网络。
+
+    这里还要再筛一次慢节点: 排序缓存 30s, 而冷却 300s —— 某节点刚被测出涓流时,
+    缓存里的排名仍可能把它排在前 N。
     """
     nodes = _candidates()
-    top = _ranked(nodes, dataset)[:_PROBE_TOP_N]
+    top = [b for b in _ranked(nodes, dataset) if not _is_slow(b)][:_PROBE_TOP_N]
     if not top:
         return None
     with ThreadPoolExecutor(max_workers=len(top)) as pool:
@@ -292,15 +351,43 @@ def fetch_partition(base: str, dataset: str, date: str) -> httpx.Response | None
     """按节点协议拉整分区。调用方校验 sha256 并解析 parquet。
 
     协议差异集中在这里: 中心 /v1/files + Bearer, 从属节点 /api/node/files。
+
+    用流式读并自己掐总时长: 延迟低但吞吐差的节点 (实测 40ms / 25KB/s) 下 16MB
+    分区要十几分钟, 而 httpx 的 read 超时按单次读算, 涓流永远不触发。超时或
+    均速过低的节点记入冷却表并返回 None, 由调用方回落中心。返回的 Response
+    带完整 body, 调用方接口不变。
     """
     node = _node_of(base)
     try:
-        return _http_get(
+        with _http_stream(
             f"{base}{_files_path(node)}",
             params={"dataset": dataset, "date": date},
             headers=_auth_for(node),
             timeout=_PEER_TIMEOUT,
-        )
+        ) as r:
+            if r.status_code != 200:
+                return httpx.Response(r.status_code, headers=dict(r.headers))
+            # 计时从拿到响应头开始: 链路延迟已经由 _latency 测过, 这里只判吞吐。
+            start = time.monotonic()
+            chunks: list[bytes] = []
+            total = 0
+            for chunk in r.iter_bytes(_DOWNLOAD_CHUNK):
+                chunks.append(chunk)
+                total += len(chunk)
+                elapsed = time.monotonic() - start
+                if elapsed > _DOWNLOAD_DEADLINE_S:
+                    _mark_slow(
+                        base,
+                        f"{total / 1024:.0f}KB / {_DOWNLOAD_DEADLINE_S:.0f}s 未下完",
+                    )
+                    return None
+                # 过豁免期就按当前均速判, 不等整包下完 —— 涓流节点 3s 内就能认出来,
+                # 而不是陪它耗到 20s 上限才回落中心。中途判慢的包都很小, 误杀风险
+                # 只在「前 3s 慢、之后变快」, 这种节点本来也不该留着。
+                if elapsed > _DOWNLOAD_GRACE_S and total / elapsed < _MIN_BYTES_PER_S:
+                    _mark_slow(base, f"均速 {total / elapsed / 1024:.0f}KB/s")
+                    return None
+            return httpx.Response(200, headers=dict(r.headers), content=b"".join(chunks))
     except httpx.HTTPError as e:
         logger.warning("节点 %s 下载失败: %s", base, e)
         return None
