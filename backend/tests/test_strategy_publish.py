@@ -154,3 +154,41 @@ def test_set_meta_bool_field_insert_then_replace():
     assert '"research_only": False' in replaced
     assert '"research_only": True' not in replaced
     assert AIStrategyGenerator._extract_meta(replaced)["research_only"] is False
+
+
+def test_delete_allows_observation_draft_and_blocks_research_template(tmp_path):
+    """观察级草稿 (custom_obs_*) 是用户生成物, 必须可删; 研究模板仍拦。"""
+    from app.api.strategy import delete_strategy
+
+    request = _request(tmp_path)
+    req = StrategyCodeSaveRequest(
+        strategy_id="custom_obs_market_aware_abc",
+        target_source="custom",
+        mode="create",
+        code=_code("wrong").replace(
+            '"tags": ["测试"],', '"tags": ["测试"], "research_only": True,'
+        ),
+        name="观察草稿",
+    )
+    _save_strategy_code(req, request)
+    assert request.app.state.strategy_engine.get(
+        "custom_obs_market_aware_abc"
+    ).meta["research_only"] is True
+
+    resp = delete_strategy("custom_obs_market_aware_abc", request)
+    assert resp["ok"] is True
+
+    # 非观察前缀的 research_only 策略 (研究模板) 仍拒绝删除
+    req2 = StrategyCodeSaveRequest(
+        strategy_id="custom_template",
+        target_source="custom",
+        mode="create",
+        code=_code("wrong").replace(
+            '"tags": ["测试"],', '"tags": ["测试"], "research_only": True,'
+        ),
+        name="研究模板",
+    )
+    _save_strategy_code(req2, request)
+    with pytest.raises(HTTPException) as exc:
+        delete_strategy("custom_template", request)
+    assert exc.value.status_code == 403

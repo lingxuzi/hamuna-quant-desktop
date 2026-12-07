@@ -20,9 +20,15 @@ def render_factor_rank_strategy(
     stop_loss: float | None = -0.08,
     max_hold_days: int | None = 30,
     provenance: dict | None = None,
+    research_only: bool = False,
+    regime_filter: dict | None = None,
     docstring: str = "Trusted factor-rank strategy published from a mining run.",
 ) -> str:
-    """params 覆盖 {entry_score, exit_score, top_rank} 默认值; basic_filter 为空时省略。"""
+    """params 覆盖 {entry_score, exit_score, top_rank} 默认值; basic_filter 为空时省略。
+
+    ``research_only=True`` 渲染观察级草稿: 不进公开列表、不可发布、不可挂监控。
+    这不是「未完成」, 而是「过了门槛才准上线」的显式状态。
+    """
     defaults = {"entry_score": 70.0, "exit_score": 40.0, "top_rank": 20}
     merged = {**defaults, **(params or {})}
     meta = {
@@ -32,7 +38,7 @@ def render_factor_rank_strategy(
         "tags": list(tags),
         "asset_types": [asset_type],
         "timeframes": ["1d"],
-        "research_only": False,
+        "research_only": bool(research_only),
         **(provenance or {}),
         "params": [
             {
@@ -90,6 +96,16 @@ def render_factor_rank_strategy(
         lines.append(f"STOP_LOSS = {float(stop_loss)!r}")
     if max_hold_days is not None:
         lines.append(f"MAX_HOLD_DAYS = {int(max_hold_days)}")
+    if regime_filter:
+        # 发布物自带市场状态过滤: 回测与实盘按同一份声明开仓, 门禁评的就是上线后
+        # 真正跑的那一版 —— 少了这一行, 门禁证据与实盘行为就是两回事。
+        states = [str(state) for state in regime_filter.get("states") or []]
+        rendered = {"states": states} if states else {}
+        min_score = regime_filter.get("min_score")
+        if min_score is not None:
+            rendered["min_score"] = float(min_score)
+        if rendered:
+            lines.append(f"REGIME_FILTER = {rendered!r}")
     lines.extend([
         "",
         f"SCORING = {normalized_scoring!r}",

@@ -162,3 +162,32 @@ def test_api_save_persists_reconciled_etf_asset_type(tmp_path):
     assert resp["rule"]["asset_type"] == "etf"
     saved = monitor_rules.load_one(tmp_path, "etf_px")
     assert saved["asset_type"] == "etf"
+
+
+def test_api_save_rejects_research_only_strategy(tmp_path):
+    """观察级/草稿策略不可挂监控 (fail-closed): 「不发布」必须真的不产生信号。"""
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    import pytest
+    from fastapi import HTTPException
+
+    from app.api import monitor_rules as monitor_rules_api
+
+    repo = MagicMock()
+    repo.store.data_dir = tmp_path
+    engine = MagicMock()
+    engine.get.return_value = SimpleNamespace(meta={"research_only": True})
+    req = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+        repo=repo, monitor_engine=None, capabilities=None, strategy_engine=engine,
+    )))
+    model = monitor_rules_api.RuleModel(
+        id="obs_monitor", name="观察级", type="strategy",
+        strategy_id="custom_obs_market_aware_abc",
+        notify_events=["pool_entry"],
+    )
+    with pytest.raises(HTTPException) as exc:
+        monitor_rules_api.save_rule(model, req)
+    assert exc.value.status_code == 400
+    assert "观察" in exc.value.detail
+    engine.validate_context.assert_not_called()

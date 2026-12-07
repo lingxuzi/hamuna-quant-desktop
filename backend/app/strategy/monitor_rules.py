@@ -394,7 +394,13 @@ def strategy_rule_id(strategy_id: str) -> str:
     return f"{STRATEGY_RULE_PREFIX}{strategy_id}"
 
 
-def migrate_strategy_monitors(data_dir: Path, strategy_ids: list[str], strategy_names: dict[str, str]) -> list[dict]:
+def migrate_strategy_monitors(
+    data_dir: Path,
+    strategy_ids: list[str],
+    strategy_names: dict[str, str],
+    *,
+    ineligible_ids: list[str] | None = None,
+) -> list[dict]:
     """把 preferences.strategy_monitor_ids 里的策略,同步生成/更新 type=strategy 规则。
 
     幂等: 已存在的策略规则会被更新 (方向/名称),不会重复创建。
@@ -404,10 +410,12 @@ def migrate_strategy_monitors(data_dir: Path, strategy_ids: list[str], strategy_
         data_dir: 数据目录
         strategy_ids: 当前监控池中的策略 id 列表
         strategy_names: {strategy_id: 策略名} 用于规则显示名
+        ineligible_ids: 不可监控的 id (未过晋级门槛的草稿/观察级策略)。
+            调用方传了就从池里剔除; 不传 (=None) 表示不校验, 保持旧口径。
     Returns:
         本次生成/更新的规则列表
     """
-    desired = set(strategy_ids)
+    desired = set(strategy_ids) - set(ineligible_ids or ())
     existing = load_all(data_dir)
     # 已存在的策略规则 {strategy_id: rule}
     existing_strategy_rules: dict[str, dict] = {}

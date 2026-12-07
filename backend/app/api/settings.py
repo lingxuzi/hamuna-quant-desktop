@@ -1225,7 +1225,14 @@ def update_realtime_monitor_config(req: RealtimeMonitorConfigIn, request: Reques
                 if preferences.get_strategy_monitor_enabled():
                     ids = preferences.get_strategy_monitor_ids()
                     names = {s.id: s.name for s in strategy_engine.list_strategies()}
-                    mr_store.migrate_strategy_monitors(data_dir, ids, names)
+                    # 草稿/观察级策略不进监控池 (fail-closed)。
+                    ineligible = [
+                        s["id"] for s in strategy_engine.list_strategies(include_research=True)
+                        if s.get("research_only")
+                    ]
+                    mr_store.migrate_strategy_monitors(
+                        data_dir, ids, names, ineligible_ids=ineligible
+                    )
                 else:
                     # 关闭策略监控: 停用所有策略规则
                     mr_store.migrate_strategy_monitors(data_dir, [], {})

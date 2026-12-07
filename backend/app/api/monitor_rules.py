@@ -297,6 +297,9 @@ def save_rule(req: RuleModel, request: Request):
             raise HTTPException(status_code=503, detail="策略引擎未初始化")
         try:
             strategy = strategy_engine.get(str(rule.get("strategy_id")))
+            # 草稿/观察级策略不可挂监控 (fail-closed): 「不发布」必须真的不产生信号。
+            if strategy.meta.get("research_only"):
+                raise ValueError("该策略未通过晋级门槛, 仅供观察, 不能挂监控")
             strategy_engine.validate_context(
                 strategy,
                 StrategyDataContext(

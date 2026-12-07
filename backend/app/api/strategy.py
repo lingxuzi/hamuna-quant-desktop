@@ -524,6 +524,12 @@ def _overlay_changed(old, new) -> bool:
 _OVERLAY_UNSUPPORTED_BACKENDS = frozenset({"composite", "minute_filter"})
 
 
+# 观察级草稿 (未过晋级门槛) 的 ID 前缀。它落 custom 目录 (custom_ 前缀是硬性
+# 校验), 但同样带 research_only, 删除端点必须按前缀放行, 否则用户删不掉。
+# 中间带 obs_ 段而非裸 obs_ 前缀, 是为了同时满足 custom_ 前缀校验。
+OBSERVATION_PREFIX = "custom_obs_"
+
+
 def _validate_overlay_filter(strategy, overrides: dict) -> None:
     """叠加条件 (overlay_filter) 保存校验: 条件合法性 + 策略类型支持。
 
@@ -1508,7 +1514,8 @@ def delete_strategy(strategy_id: str, request: Request):
         raise HTTPException(status_code=404, detail=f"策略 {strategy_id} 不存在") from e
 
     # 研究模板是挖掘功能的内部依赖, 不允许从策略接口删除。
-    if s.meta.get("research_only"):
+    # 观察级草稿 (obs_*) 同样是 research_only, 但它是用户生成物, 必须可清理。
+    if s.meta.get("research_only") and not strategy_id.startswith(OBSERVATION_PREFIX):
         raise HTTPException(status_code=403, detail="研究模板不可删除")
 
     # 删除被引用的子策略会令叠加策略加载失败; 删除前 fail-closed 阻止。

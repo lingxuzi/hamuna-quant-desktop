@@ -38,29 +38,42 @@ def champion_from_run(run_store, run_id: str) -> dict[str, Any]:
     frame = pl.read_parquet(path)
     if frame.is_empty():
         raise ValueError("该挖掘任务没有产出候选, 请换更长区间或更低的挖掘档位再试")
-    frame = frame.filter(
-        pl.col("kind") == "factor_combination", pl.col("regime_state") == "overall"
-    )
+    frame = frame.filter(pl.col("kind") == "factor_combination")
     if frame.is_empty():
         raise ValueError("该挖掘任务没有因子组合类候选, 无法合并为因子排名策略")
+    summary = run_store.read_summary(run_id) or {}
     # nulls_last 是关键: 有 OOS 证据的候选排前, 证伪不了的自然垫底。
-    row = frame.sort("score", descending=True, nulls_last=True).row(0, named=True)
+    # 优先取过门槛的: 全天候版本卡回撤时, 同一结构的「只在某类行情开仓」版本
+    # 才是真正能上线的那个 —— 它会带着 REGIME_FILTER 渲染, 与证据同口径。
+    rows = frame.sort("score", descending=True, nulls_last=True).to_dicts()
+    qualified: list[tuple[dict[str, Any], Any]] = []
+    for row in rows:
+        gate = evaluate_candidate_gate(
+            confidence=row.get("confidence"),
+            valid_folds=row.get("valid_folds"),
+            positive_fold_ratio=row.get("oos_positive_fold_ratio"),
+            sharpe=row.get("oos_sharpe"),
+            max_drawdown=row.get("oos_max_drawdown"),
+            n_trades=row.get("oos_n_trades"),
+            worst_fold_sharpe=row.get("oos_worst_sharpe"),
+        )
+        if gate.qualified:
+            qualified.append((row, gate))
+    row, gate = qualified[0] if qualified else (rows[0], evaluate_candidate_gate(
+        confidence=rows[0].get("confidence"),
+        valid_folds=rows[0].get("valid_folds"),
+        positive_fold_ratio=rows[0].get("oos_positive_fold_ratio"),
+        sharpe=rows[0].get("oos_sharpe"),
+        max_drawdown=rows[0].get("oos_max_drawdown"),
+        n_trades=rows[0].get("oos_n_trades"),
+        worst_fold_sharpe=rows[0].get("oos_worst_sharpe"),
+    ))
     definition = json.loads(row["definition_json"])
     names = list(definition["factor_names"])
-    summary = run_store.read_summary(run_id) or {}
     # 没有任何折级证据 (score/valid_folds 为空) 的结构不是冠军, 只是「唯一还能用的」:
     # 产物按观察级落盘, 不进公开列表、不可发布、不可挂监控。
     # 有证据但过不了晋级门槛的同样不能发布 (publish 端点会按同一门槛拒绝),
     # 提前标成观察级, 免得用户点发布才撞墙。
-    gate = evaluate_candidate_gate(
-        confidence=row.get("confidence"),
-        valid_folds=row.get("valid_folds"),
-        positive_fold_ratio=row.get("oos_positive_fold_ratio"),
-        sharpe=row.get("oos_sharpe"),
-        max_drawdown=row.get("oos_max_drawdown"),
-        n_trades=row.get("oos_n_trades"),
-        worst_fold_sharpe=row.get("oos_worst_sharpe"),
-    )
     observation_only = not gate.qualified
     return {
         "run_id": run_id,
@@ -71,6 +84,7 @@ def champion_from_run(run_store, run_id: str) -> dict[str, Any]:
         "gate_reasons": list(gate.reasons),
         "factors": {name: float(definition["scoring"][name]) for name in names},
         "directions": {name: definition["directions"][name] for name in names},
+        "regime_filter": definition.get("regime_filter"),
         "provenance": {
             "origin_run_id": run_id,
             "candidate_signature": row["signature"],
@@ -133,6 +147,7 @@ def render_market_aware_strategy(
         max_hold_days=decisions["risk"]["max_hold_days"],
         provenance=champion.get("provenance"),
         research_only=observation_only,
+        regime_filter=champion.get("regime_filter"),
         docstring="市场感知因子排名策略: 挖掘冠军因子池 + 近 120 天市场事实决定的参数。",
     )
 
