@@ -719,11 +719,14 @@ def _project_result(
     correlation = _project_correlation(frames["correlation"])
     fold_records = [_project_fold(row) for row in frames["folds"].to_dicts()]
     candidates = _project_candidates(frames["candidates"], fold_records)
-    selected_signature = candidates[0]["signature"] if candidates else None
+    top = candidates[0] if candidates else None
+    selected_signature = top["signature"] if top is not None else None
+    # 顶层逐折列表跟随排第一的候选: 它若是行情变体, 证据行同样是那一档。
+    selected_state = str((top or {}).get("regime_state") or "overall")
     folds = [
         _public_fold(row)
         for row in fold_records
-        if row["regime_state"] == "overall"
+        if row["regime_state"] == selected_state
         and (selected_signature is None or row["candidate_signature"] == selected_signature)
     ]
     regimes = _project_regimes(fold_records, selected_signature)
@@ -803,10 +806,13 @@ def _project_candidates(
         candidate.pop("factor_names_json", None)
         candidate["factor_names"] = _json_string_list(row.get("factor_names_json"))
         signature = str(row["signature"])
+        # 行情变体候选 (「仅 strong」等) 的证据行 regime_state 就是它自己的档位,
+        # 只按整体口径筛会把它的 folds 全丢掉 —— 指标达标却显示「无逐折证据」。
+        own_state = str(row.get("regime_state") or "overall")
         candidate["folds"] = [
             _public_fold(fold)
             for fold in folds
-            if fold["regime_state"] == "overall"
+            if fold["regime_state"] == own_state
             and fold["candidate_signature"] == signature
         ]
         gate = evaluate_candidate_gate(

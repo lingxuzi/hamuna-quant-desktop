@@ -397,6 +397,48 @@ def test_result_reconstructs_artifacts_without_exposing_definition(tmp_path):
     assert body["telemetry"]["panel_scans"] == 1
 
 
+def test_result_projects_regime_variant_own_folds(tmp_path):
+    """行情变体候选的证据行 regime_state 是它自己的档位, 不能按 overall 过滤掉。"""
+    client, store = _client(tmp_path)
+    _successful_run(store)
+    run_dir = store.artifact_path("result-run", "candidates").parent
+    variant_definition = {**_FACTOR_DEFINITION, "regime_filter": {"states": ["strong", "lean_strong"]}}
+    variant_signature = compute_candidate_signature(variant_definition)
+
+    candidates_path = run_dir / "candidates.parquet"
+    frame = pl.read_parquet(candidates_path)
+    extra = frame.with_columns(
+        pl.lit(variant_signature).alias("signature"),
+        pl.lit("因子组合 · 换手率 · 仅strong").alias("name"),
+        pl.lit(json.dumps(variant_definition, sort_keys=True)).alias("definition_json"),
+        pl.lit("strong").alias("regime_state"),
+        pl.lit(1.9).alias("oos_sharpe"),
+    )
+    pl.concat([frame, extra], how="diagonal_relaxed").write_parquet(candidates_path)
+
+    folds_path = run_dir / "folds.parquet"
+    fold_frame = pl.read_parquet(folds_path)
+    variant_fold = fold_frame.head(1).with_columns(
+        pl.lit(variant_signature).alias("candidate_signature"),
+        pl.lit("strong").alias("regime_state"),
+        pl.lit("regime").alias("evaluation_kind"),
+    )
+    pl.concat([fold_frame, variant_fold], how="diagonal_relaxed").write_parquet(folds_path)
+
+    body = client.get("/api/backtest/mining/runs/result-run/result").json()
+
+    by_signature = {row["signature"]: row for row in body["candidates"]}
+    variant = by_signature[variant_signature]
+    assert variant["regime_state"] == "strong"
+    assert variant["folds"]
+    assert all(row["evaluation_kind"] == "regime" for row in variant["folds"])
+    # 原冠军 candidate (overall) 的 folds 不能被变体行污染
+    base = by_signature[_FACTOR_SIGNATURE]
+    assert all(row["evaluation_kind"] != "regime" for row in base["folds"])
+    # 排第一的是变体 (夏普更高), 顶层逐折列表跟它走同一档
+    assert body["candidates"][0]["signature"] == variant_signature
+    assert all(row["evaluation_kind"] == "regime" for row in body["folds"])
+
 def test_result_marks_legacy_fold_rows_without_evaluation_kind(tmp_path):
     client, store = _client(tmp_path)
     _successful_run(store)
