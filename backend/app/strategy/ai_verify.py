@@ -36,14 +36,20 @@ _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]")
 
 
 @contextmanager
-def _sandbox_engine(code: str, strategy_id: str) -> Iterator[StrategyEngine]:
-    """把代码放进临时目录单独加载一个引擎 (不污染用户的策略目录)。"""
+def _sandbox_engine(
+    code: str, strategy_id: str, *, data_dir: Path | None = None
+) -> Iterator[StrategyEngine]:
+    """把代码放进临时目录单独加载一个引擎 (不污染用户的策略目录)。
+
+    data_dir 供策略声明 REGIME_FILTER 时读取市场环境; 缺省时那类策略在
+    smoke 阶段 fail-closed 报错, 不会静默按无过滤版本通过。
+    """
     with tempfile.TemporaryDirectory() as tmp:
         draft_dir = Path(tmp) / "ai"
         draft_dir.mkdir(parents=True, exist_ok=True)
         file_name = f"{_SAFE_NAME_RE.sub('_', strategy_id) or 'draft'}.py"
         (draft_dir / file_name).write_text(code, encoding="utf-8")
-        yield StrategyEngine(strategy_dirs=[draft_dir])
+        yield StrategyEngine(strategy_dirs=[draft_dir], data_dir=data_dir)
 
 
 def _loaded_strategy_id(engine: StrategyEngine, fallback: str) -> str:
@@ -57,7 +63,8 @@ def _loaded_strategy_id(engine: StrategyEngine, fallback: str) -> str:
 def smoke_generated(code: str, strategy_id: str, repo) -> dict[str, Any]:
     """按实盘口径跑一次生成结果; 引擎/数据不可用时按 fail-open 跳过。"""
     try:
-        with _sandbox_engine(code, strategy_id) as engine:
+        data_dir = getattr(getattr(repo, "store", None), "data_dir", None)
+        with _sandbox_engine(code, strategy_id, data_dir=data_dir) as engine:
             return smoke_strategy(engine, repo, _loaded_strategy_id(engine, strategy_id))
     except Exception as exc:  # noqa: BLE001 — 校验器自身的问题不该挡住生成
         logger.warning("ai_verify: 实跑校验异常 (%s): %s", strategy_id, exc)

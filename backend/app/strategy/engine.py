@@ -73,6 +73,29 @@ def strategy_runtime_error(strategy_id: str, exc: Exception) -> ValueError:
     return ValueError(f"策略 {strategy_id} 执行失败: {message}")
 
 
+def _normalize_regime_filter(raw: Any) -> dict | None:
+    """把策略模块的 REGIME_FILTER 归一化成回测引擎认得的形状。
+
+    fail-closed: 结构不对就当作「没有过滤」并在加载时忽略, 不抛错 —— 一个策略
+    文件的附加常量不该让它整体加载失败。引擎侧 ``_build_regime_mask`` 对未知
+    state 也是宽松匹配 (states 不在允许集合内则该日不放行), 这里只做形状检查。
+    """
+    if not raw:
+        return None
+    if not isinstance(raw, Mapping):
+        return None
+    states = raw.get("states")
+    normalized: dict[str, Any] = {}
+    if isinstance(states, (list, tuple)) and states:
+        normalized["states"] = [str(s) for s in states if isinstance(s, str) and s]
+        if not normalized["states"]:
+            return None
+    min_score = raw.get("min_score")
+    if isinstance(min_score, (int, float)) and not isinstance(min_score, bool):
+        normalized["min_score"] = float(min_score)
+    return normalized or None
+
+
 def _normalize_param_defs(params: Any) -> list[dict]:
     """把 META["params"] 归一化为标准 list[dict] (每项含 id/label/type/default).
 
@@ -233,6 +256,10 @@ class StrategyDef:
     minute_daily_bars: int = 0
     # 模块 SCORING 常量的因子键 (custom_factor_* 排名策略用; 策略包闭包消费)
     scoring_columns: tuple[str, ...] = ()
+    # 模块 REGIME_FILTER 常量: 策略自带的市场状态过滤 {"states": [...]}。
+    # 挖掘冠军在弱市满仓会吃满 beta, 发布物必须能声明「只在某类行情开仓」,
+    # 否则门禁评的是无过滤版本、发布出去的也只能是无过滤版本。
+    regime_filter: dict | None = None
 
 
 @dataclass
@@ -296,8 +323,11 @@ class StrategyEngine:
         strategy_dirs: list[Path] | None = None,
         *,
         override_loader: Callable[[str], dict] | None = None,
+        data_dir: Path | None = None,
     ):
         self._strategies: dict[str, StrategyDef] = {}
+        # 策略声明 REGIME_FILTER 时需要读市场环境数据; 未配置时该策略 fail-closed。
+        self._data_dir = data_dir
         self.definition_revision = 0
         self._load_errors: list[dict] = []  # 加载失败的策略 [{file, error}]
         self._strategy_dirs = strategy_dirs or []
@@ -653,6 +683,7 @@ class StrategyEngine:
             filter_minute_history_fn=filter_minute_history_fn,
             minute_daily_bars=minute_daily_bars,
             scoring_columns=scoring_columns,
+            regime_filter=_normalize_regime_filter(getattr(mod, "REGIME_FILTER", None)),
         )
 
     def reload(self) -> None:
@@ -1122,6 +1153,15 @@ class StrategyEngine:
                 exit_signal_hits=exit_signal_hits,
             )
 
+        # 策略自带 REGIME_FILTER: 当日不允许开仓就直接返回空, 但不丢卖出席位信号
+        # (与回测「regime 只挡 entry 不挡 exit」一致)。
+        if self._regime_allows(s, as_of) is False:
+            return StrategyResult(
+                as_of=as_of,
+                strategy_id=strategy_id,
+                exit_signal_hits=exit_signal_hits,
+            )
+
         # 基础过滤: 策略默认 basic_filter 兜底, 用户 override 优先覆盖。
         # 这样策略文件里写的 exclude_st/price_min 等默认值即使前端没保存也能生效。
         bf = dict(s.basic_filter) if s.basic_filter else {}
@@ -1237,6 +1277,44 @@ class StrategyEngine:
             entry_signal_hits=entry_signal_hits,
             exit_signal_hits=exit_signal_hits,
         )
+
+    def _regime_allows(self, strategy: StrategyDef, as_of: date) -> bool | None:
+        """策略声明 REGIME_FILTER 时, 判断 as_of 当日能否开仓 (T-1 环境口径)。
+
+        返回 None 表示该策略没有过滤, 调用方无需处理。与回测 ``_build_regime_mask``
+        同一口径: 取前一交易日的 state/score 判定, 数据缺失即报错而不是静默放行
+        —— 实时静默放行会让实盘行为与门禁证据不是一回事。
+        """
+        regime_filter = strategy.regime_filter
+        if not regime_filter:
+            return None
+        if self._data_dir is None:
+            raise ValueError(
+                f"策略 {strategy.meta.get('id')} 声明了 REGIME_FILTER, 但引擎未配置数据目录"
+            )
+        from app.services import regime_builder
+
+        regime_df = regime_builder.load_regime_history(self._data_dir)
+        if regime_df.is_empty() or "date" not in regime_df.columns:
+            raise ValueError(
+                "市场环境数据为空, 请先在数据页完成市场环境计算后再运行该策略"
+            )
+        target = as_of.isoformat()
+        prior = (
+            regime_df
+            .with_columns(pl.col("date").cast(pl.Utf8).str.slice(0, 10).alias("_d"))
+            .filter(pl.col("_d") < target)
+            .sort("_d")
+        )
+        if prior.is_empty():
+            raise ValueError(f"市场环境数据缺少 {target} 之前的前一交易日环境")
+        latest = prior.tail(1).row(0, named=True)
+        allowed_states = {str(state) for state in regime_filter.get("states") or []}
+        min_score = regime_filter.get("min_score")
+        state = str(latest.get("state") or "")
+        if allowed_states and state not in allowed_states:
+            return False
+        return min_score is None or float(latest.get("score") or 0.0) >= float(min_score)
 
     @staticmethod
     def _effective_signals(overrides: dict, key: str, default: list[str]) -> list[str]:
@@ -1560,6 +1638,9 @@ class StrategyEngine:
         if asset_mask is not None:
             entry_active = entry_active & asset_mask
             exit_active = exit_active & asset_mask
+        # 策略自带 REGIME_FILTER: 与回测同一 T-1 口径, 只挡当日开仓 (不挡卖出)。
+        if self._regime_allows(strategy, as_of) is False:
+            entry_active = np.zeros_like(entry_active)
         # 叠加条件 (每策略 overlay 硬过滤): 在带完整 enriched 列 (ext_*/因子) 的
         # target_frame 上评估, 按符号掩码 entry (只挡入场, exit/持仓卖出不动)。
         # 与 polars 路径 Stage 2.5 同一套条件编译与 fail-closed 语义。

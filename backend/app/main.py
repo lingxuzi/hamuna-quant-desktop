@@ -439,6 +439,7 @@ async def _application_lifespan(app: FastAPI):
     strategy_engine = StrategyEngine(
         strategy_dirs=strategy_dirs,
         override_loader=lambda sid: strategy_config.load_override(store.data_dir, sid),
+        data_dir=store.data_dir,
     )
     # 去内置化一次性迁移: ①信号目录缺种子时补入 20 个默认定义;
     # ②内置残留类加载失败 (composite 断链 / import 已删模块) 的策略文件
