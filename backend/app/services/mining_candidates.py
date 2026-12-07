@@ -33,6 +33,9 @@ _MAX_UNCOMPRESSED_BYTES = 32 * 1024 * 1024
 _MAX_DEFINITION_BYTES = 16 * 1024
 _FACTOR_IDS = frozenset(str(item["id"]) for item in FACTOR_COLUMNS)
 _FACTOR_DEFINITION_FIELDS = frozenset({"kind", "factor_names", "scoring", "directions"})
+# 候选自带的行情过滤 (发布物写成 REGIME_FILTER 常量)。可选: 缺省即全天候。
+_OPTIONAL_FACTOR_DEFINITION_FIELDS = frozenset({"regime_filter"})
+_REGIME_STATES = frozenset({"overall", "strong", "range", "weak"})
 _EXISTING_DEFINITION_FIELDS = frozenset({"kind", "strategy_id"})
 _BACKLINK_FIELDS = frozenset({"promoted_candidate_id", "published_strategy_id"})
 # 历史工件缺失时不拒读 (按产出时口径放行), 只在存在时校验类型:
@@ -361,6 +364,40 @@ class MiningCandidateService:
         except Exception as exc:
             raise RuntimeError("failed to read mining candidates artifact") from exc
 
+    @staticmethod
+    def _validate_regime_definition(
+        definition: Mapping[str, Any], row: Mapping[str, Any]
+    ) -> None:
+        """regime_filter 与候选行的 regime_state 必须一致, 且形状合法。
+
+        发布的策略源码会照 definition 渲染 REGIME_FILTER; 形状不合法就等于
+        门禁评的版本和上线的版本不是同一个, 这里直接拒。
+        """
+        raw = definition.get("regime_filter")
+        state = row.get("regime_state")
+        if raw is None:
+            if state != "overall":
+                raise ValueError("candidate regime_state requires a regime_filter")
+            return
+        if not isinstance(raw, Mapping):
+            raise ValueError("candidate regime_filter must be an object")
+        states = raw.get("states")
+        if states is not None and (
+            not isinstance(states, list)
+            or not states
+            or any(not isinstance(item, str) or not item for item in states)
+        ):
+            raise ValueError("candidate regime_filter states are invalid")
+        min_score = raw.get("min_score")
+        if min_score is not None and (
+            isinstance(min_score, bool) or not isinstance(min_score, (int, float))
+        ):
+            raise ValueError("candidate regime_filter min_score is invalid")
+        if not states and min_score is None:
+            raise ValueError("candidate regime_filter is empty")
+        if state == "overall":
+            raise ValueError("regime-filtered candidate must not be labelled overall")
+
     def _validate_definition(
         self,
         manifest: Mapping[str, Any],
@@ -381,8 +418,12 @@ class MiningCandidateService:
             raise ValueError("mining candidate definition must be an object")
         kind = definition.get("kind")
         if kind == "factor_rank":
-            if set(definition) != _FACTOR_DEFINITION_FIELDS:
+            fields = set(definition)
+            if not _FACTOR_DEFINITION_FIELDS <= fields or (
+                fields - _FACTOR_DEFINITION_FIELDS - _OPTIONAL_FACTOR_DEFINITION_FIELDS
+            ):
                 raise ValueError("factor candidate definition contains unsupported fields")
+            self._validate_regime_definition(definition, row)
             expected_kind = "factor_combination"
         elif kind == "existing_strategy":
             if set(definition) != _EXISTING_DEFINITION_FIELDS:
@@ -396,7 +437,7 @@ class MiningCandidateService:
             not isinstance(row.get("name"), str)
             or not row["name"]
             or len(row["name"]) > 80
-            or row.get("regime_state") != "overall"
+            or row.get("regime_state") not in _REGIME_STATES
         ):
             raise ValueError("mining candidate row metadata is invalid")
         if kind == "factor_rank":
@@ -662,6 +703,9 @@ class MiningCandidateService:
             scoring=scoring,
             directions=directions,
             asset_type=asset_type,
+            regime_filter=dict(definition["regime_filter"])
+            if definition.get("regime_filter")
+            else None,
             provenance={
                 "origin_run_id": manifest["run_id"],
                 "candidate_signature": row["signature"],

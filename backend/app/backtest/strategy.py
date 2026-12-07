@@ -871,6 +871,19 @@ class StrategyBacktestService:
         self.engine = engine
         self.strategy_engine = strategy_engine
 
+    def _with_strategy_regime(
+        self, config: StrategyBacktestConfig, strategy: StrategyDef
+    ) -> StrategyBacktestConfig:
+        """策略自带 REGIME_FILTER 时, 回测未显式指定过滤就用策略声明的那份。
+
+        发布物声明「只在某类行情开仓」就必须真的按它回测, 否则门禁评的版本与
+        发布的版本不是同一个东西。调用方显式传 regime_filter (优化器/挖掘的
+        分组评估) 仍然优先 —— 那是在问「换个行情会怎样」, 不是在跑发布物。
+        """
+        if config.regime_filter is not None or not strategy.regime_filter:
+            return config
+        return replace(config, regime_filter=dict(strategy.regime_filter))
+
     @staticmethod
     def _matrix_prepare_signature(config: StrategyBacktestConfig) -> tuple:
         return (
@@ -1026,12 +1039,13 @@ class StrategyBacktestService:
         if not configs:
             raise ValueError("optimizer preparation requires at least one backtest config")
 
+        strategy = self.strategy_engine.get(configs[0].strategy_id)
+        configs = [self._with_strategy_regime(config, strategy) for config in configs]
         signature = self._matrix_prepare_signature(configs[0])
         if any(self._matrix_prepare_signature(config) != signature for config in configs[1:]):
             raise ValueError("optimizer trials must share strategy, universe, range and overrides")
 
         first = configs[0]
-        strategy = self.strategy_engine.get(first.strategy_id)
         if strategy.execution_backend != "matrix_native":
             raise ValueError("shared MarketDataMatrix preparation requires matrix_native strategy")
         StrategyEngine.validate_context(
@@ -1202,12 +1216,13 @@ class StrategyBacktestService:
         if not configs:
             raise ValueError("optimizer preparation requires at least one backtest config")
 
+        strategy = self.strategy_engine.get(configs[0].strategy_id)
+        configs = [self._with_strategy_regime(config, strategy) for config in configs]
         signature = self._matrix_prepare_signature(configs[0])
         if any(self._matrix_prepare_signature(config) != signature for config in configs[1:]):
             raise ValueError("optimizer trials must share strategy, universe, range and overrides")
 
         first = configs[0]
-        strategy = self.strategy_engine.get(first.strategy_id)
         if not _panel_backend(strategy.execution_backend):
             raise ValueError("shared feature panel preparation requires a panel-path strategy")
         StrategyEngine.validate_context(
@@ -1355,6 +1370,7 @@ class StrategyBacktestService:
             )
         except ValueError as e:
             return _err(str(e))
+        config = self._with_strategy_regime(config, s)
 
         params = self._normalize_params(config.params or {}, s)
         overrides = config.overrides or {}
@@ -1738,6 +1754,9 @@ class StrategyBacktestService:
                 exit_delay_bars=1 if matcher_config.exit_fill == "open_t+1" else 0,
                 reference_price=reference_price,
                 minute_exit_trigger=matcher_config.exit_fill == "signal_next_minute",
+                # 非分钟成交时引擎从不读参考价 (engine.py 的 _refill /
+                # _minute_trigger_price 首行按 config.minute_fill 返回)。
+                reference_price_fallback=matcher_config.minute_fill,
             )
             timing_ms["matrix_build"] = round((time.perf_counter() - t_matrix) * 1000, 1)
             del sim_market_data, sim_signal_matrix
@@ -1885,6 +1904,9 @@ class StrategyBacktestService:
                 exit_delay_bars=1 if matcher_config.exit_fill == "open_t+1" else 0,
                 reference_price=reference_price,
                 minute_exit_trigger=matcher_config.exit_fill == "signal_next_minute",
+                # 非分钟成交时引擎从不读参考价 (engine.py 的 _refill /
+                # _minute_trigger_price 首行按 config.minute_fill 返回)。
+                reference_price_fallback=matcher_config.minute_fill,
             )
             timing_ms["matrix_build"] = round((time.perf_counter() - t_matrix) * 1000, 1)
             del sim_market_data, sim_signal_matrix
