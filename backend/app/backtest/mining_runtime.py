@@ -343,6 +343,14 @@ class MatcherCandidateEvaluator:
             regime_filter = _REGIME_FILTERS.get(regime_state)
             if regime_filter is None:
                 raise ValueError(f"unsupported regime state: {regime_state}")
+        else:
+            # 候选定义自带的过滤 (发布物会把它写成 REGIME_FILTER 常量): 评估的
+            # 必须是发布后真正跑的那一版, 否则门禁证据与上线行为不是一回事。
+            declared = definition.get("regime_filter")
+            if isinstance(declared, Mapping) and (
+                declared.get("states") or declared.get("min_score") is not None
+            ):
+                regime_filter = dict(declared)
         return StrategyBacktestConfig(
             strategy_id=strategy_id,
             symbols=self.request.symbols,
@@ -1261,13 +1269,6 @@ def _build_artifacts(
                 n_dates=n_dates,
                 reason=None,
             ))
-    folds = pl.DataFrame(fold_rows, schema_overrides={
-        "total_return": pl.Float64,
-        "sharpe": pl.Float64,
-        "max_drawdown": pl.Float64,
-        "n_trades": pl.Int64,
-    })
-
     candidate_rows = []
     overall_rows = [row for row in fold_rows if row["regime_state"] == "overall"]
     winner_by_id = {
@@ -1306,6 +1307,21 @@ def _build_artifacts(
     refined_after: dict[str, list[dict[str, Any]]] = {}
     if refined_rows and refinement_summary is not None:
         refined_after[refinement_summary["candidate_signature"]] = refined_rows
+
+    outer_by_index = {
+        fold.outer_index: nested_fold.outer
+        for fold, nested_fold in zip(result.folds, nested, strict=False)
+    }
+    regime_fold_rows, regime_candidate_rows = _champion_regime_variants(
+        panel,
+        request,
+        ranked_candidates,
+        overall_rows,
+        outer_by_index,
+        evaluator,
+        cancel_check,
+    )
+    fold_rows.extend(regime_fold_rows)
     for candidate in ranked_candidates:
         rows = [row for row in overall_rows if row["candidate_signature"] == candidate.candidate_id]
         successful = [row for row in rows if not row["skipped"]]
@@ -1353,6 +1369,13 @@ def _build_artifacts(
         # P2b: 原冠军行落盘后紧随其精调变体 (若产出); 冠军取自 ranked[:1], 必在循环内
         for refined_row in refined_after.pop(candidate.candidate_id, []):
             candidate_rows.append(refined_row)
+    candidate_rows.extend(regime_candidate_rows)
+    folds = pl.DataFrame(fold_rows, schema_overrides={
+        "total_return": pl.Float64,
+        "sharpe": pl.Float64,
+        "max_drawdown": pl.Float64,
+        "n_trades": pl.Int64,
+    })
     candidates = pl.DataFrame(candidate_rows, schema_overrides={
         "score": pl.Float64,
         "oos_return": pl.Float64,
@@ -1460,11 +1483,19 @@ def _fold_row(
     n_dates: int,
     reason: str | None,
     evaluation_kind: str = "selected",
+    signature: str | None = None,
 ) -> dict[str, Any]:
     error = reason or (evaluation.error if evaluation is not None else None)
     metrics = evaluation.metrics if evaluation is not None else {}
+    # 变体行 (如「仅 strong」) 是独立候选, 逐折证据必须挂在它自己的签名上,
+    # 否则读取侧按 signature 关联会把它的 folds 投影成空列表 (指标达标但无证据)。
+    candidate_signature = (
+        signature
+        if signature is not None
+        else (candidate.candidate_id if candidate is not None else None)
+    )
     return {
-        "candidate_signature": candidate.candidate_id if candidate is not None else None,
+        "candidate_signature": candidate_signature,
         "evaluation_kind": evaluation_kind,
         "fold": fold_index,
         "label": f"OOS {fold_index + 1}",
@@ -1542,6 +1573,116 @@ def _regime_date_count(
         if validation_fold.test_start <= label <= validation_fold.test_end
     )
 
+
+def _champion_regime_variants(
+    panel: pl.DataFrame,
+    request: RuntimeRequest,
+    ranked_candidates: Sequence[MiningCandidate],
+    overall_rows: Sequence[Mapping[str, Any]],
+    outer_by_index: Mapping[int, Any],
+    evaluator: MatcherCandidateEvaluator,
+    cancel_check: CancelCheck | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """给冠军补「只在某类行情开仓」的样本外证据, 产出带 regime_filter 的候选行。
+
+    冠军常常在全天候口径下卡在回撤门槛: 弱市满仓吃的是小盘 beta, 不是策略本身
+    失效。发布物已经能声明 REGIME_FILTER (回测与实盘都按它开仓), 这里补的证据
+    就是那份声明的效果 —— 门禁评的版本与上线跑的版本是同一个。
+
+    ponytail: 行情状态是看同一批外层折选的 (3 选 1), 属于额外一层选择自由度,
+    门槛本身一个字没动。要收紧就只允许预设状态 (例如恒为 strong) 而不逐个比。
+    """
+    champion = next(
+        (item for item in ranked_candidates if item.kind == "factor_rank"), None
+    )
+    if champion is None:
+        return [], []
+    evidence_folds = sorted({
+        row["fold"]
+        for row in overall_rows
+        if row["candidate_signature"] == champion.candidate_id and not row["skipped"]
+    })
+    if not evidence_folds:
+        return [], []
+    base_definition = champion.definition()
+    known = {candidate.candidate_id for candidate in ranked_candidates}
+
+    fold_rows: list[dict[str, Any]] = []
+    candidate_rows: list[dict[str, Any]] = []
+    for state in ("strong", "range", "weak"):
+        regime_filter = _REGIME_FILTERS[state]
+        definition = {**base_definition, "regime_filter": dict(regime_filter)}
+        signature = compute_candidate_signature(definition)
+        if signature in known:
+            continue
+        rows: list[dict[str, Any]] = []
+        for fold_index in evidence_folds:
+            outer = outer_by_index.get(fold_index)
+            if outer is None:
+                continue
+            _raise_if_cancelled(cancel_check)
+            try:
+                n_dates = _regime_date_count(panel, outer, state, evaluator.data_dir)
+            except ValueError:
+                # 环境数据覆盖不到这折: 这个状态评不了, 整档放弃 (fail-closed)。
+                rows = []
+                break
+            evaluation = evaluator.evaluate_test(
+                _panel_for_dates(panel, outer.test_labels), definition
+            )
+            row = _fold_row(
+                fold_index,
+                champion,
+                outer,
+                evaluation,
+                regime_state=state,
+                n_dates=n_dates,
+                reason=None,
+                evaluation_kind="regime",
+                signature=signature,
+            )
+            rows.append(row)
+        if not rows:
+            continue
+        fold_rows.extend(rows)
+        successful = [row for row in rows if not row["skipped"]]
+        returns = [row["total_return"] for row in successful if row["total_return"] is not None]
+        sharpes = [row["sharpe"] for row in successful if row["sharpe"] is not None]
+        drawdowns = [row["max_drawdown"] for row in successful if row["max_drawdown"] is not None]
+        trades = [row["n_trades"] for row in successful if row["n_trades"] is not None]
+        candidate_rows.append({
+            "signature": signature,
+            "name": f"{_candidate_name(champion)} · 仅{state}",
+            "kind": "factor_combination",
+            "factor_names_json": json.dumps(
+                list(champion.factor_names), ensure_ascii=False, separators=(",", ":")
+            ),
+            "strategy_id": champion.strategy_id,
+            "definition_json": json.dumps(
+                definition,
+                ensure_ascii=False,
+                allow_nan=False,
+                sort_keys=True,
+                separators=(",", ":"),
+            ),
+            "regime_state": state,
+            "score": _robust_or_none(sharpes),
+            "oos_return": _mean_or_none(returns),
+            "oos_sharpe": _mean_or_none(sharpes),
+            "oos_worst_sharpe": min(sharpes) if sharpes else None,
+            "oos_max_drawdown": min(drawdowns) if drawdowns else None,
+            "oos_positive_fold_ratio": (
+                sum(value > 0 for value in returns) / len(returns) if returns else None
+            ),
+            "oos_n_trades": sum(int(value) for value in trades) if trades else None,
+            "confidence": _confidence(request.profile),
+            "valid_folds": len(successful),
+            "skipped_folds": len(rows) - len(successful),
+            "promoted_candidate_id": None,
+            "published_strategy_id": None,
+            "selector": champion.selector,
+        })
+    return fold_rows, candidate_rows
 
 def _refine_champion_weights(
     panel: pl.DataFrame,

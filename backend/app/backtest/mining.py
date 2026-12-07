@@ -1621,6 +1621,22 @@ def _proxy_rank_ic(
     return mean, ir, observations, len(daily_ics)
 
 
+def _regime_signature_suffix(raw: Any) -> str:
+    """regime_filter 进签名: 同一组因子「全天候」与「只在某类行情开仓」是两个候选。
+
+    不进签名的话两者签名相同, 候选工件会出现重复签名, 发布端点直接拒读。
+    """
+    if not isinstance(raw, Mapping):
+        return ""
+    parts: list[str] = []
+    states = raw.get("states")
+    if isinstance(states, (list, tuple)) and states:
+        parts.append(",".join(str(state) for state in states))
+    min_score = raw.get("min_score")
+    if isinstance(min_score, (int, float)) and not isinstance(min_score, bool):
+        parts.append(f">={float(min_score):g}")
+    return f"|r:{';'.join(parts)}" if parts else ""
+
 def compute_candidate_signature(definition: Mapping[str, Any]) -> str:
     """Return the canonical artifact signature for a mining candidate definition."""
     kind = definition.get("kind")
@@ -1664,6 +1680,7 @@ def compute_candidate_signature(definition: Mapping[str, Any]) -> str:
     return (
         f"factor:{','.join(factor_names)}|w:{','.join(weights)}"
         f"|d:{','.join(direction_values)}"
+        f"{_regime_signature_suffix(definition.get('regime_filter'))}"
     )
 
 

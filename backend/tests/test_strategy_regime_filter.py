@@ -367,3 +367,7 @@ def test_regime_variants_write_filtered_candidate_rows(monkeypatch) -> None:
     } == {"strong", "range", "lean_weak"}
     assert {row["evaluation_kind"] for row in fold_rows} == {"regime"}
     assert all(row["signature"] != "sig-champion" for row in candidate_rows)
+    # 变体的逐折证据必须挂在自己的签名上, 否则读取侧按 signature 关联会投影出空 folds
+    assert {row["candidate_signature"] for row in fold_rows} == {
+        row["signature"] for row in candidate_rows
+    }
