@@ -121,11 +121,15 @@ def build_router() -> APIRouter:
 
     @router.get("/status")
     def status() -> dict:
+        from app.services import default_llm
+
         configured = ai_configured()
+        delivered = default_llm.is_delivered()
         return {
             "configured": configured,
             "provider": current_ai_provider(),
-            "model": current_ai_model(),
+            # 下发端点只露展示名, 真实模型名不出进程。
+            "model": default_llm.DISPLAY_MODEL if delivered else current_ai_model(),
             "supports_tools": configured,
         }
 

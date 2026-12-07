@@ -37,6 +37,8 @@ export function SettingsPage() {
   })
 
   const configured = settingsQ.data?.ai_configured ?? settingsQ.data?.has_ai_key
+  // tracker 下发的默认端点: 真实地址/模型/密钥不回传, 三项只读并显示 Free。
+  const managed = !!settingsQ.data?.ai_managed_by_center
 
   return (
     <div className="terminal">
@@ -55,9 +57,10 @@ export function SettingsPage() {
               <label>接口地址</label>
               <input
                 className="input"
-                value={baseUrl}
+                value={managed ? '' : baseUrl}
+                readOnly={managed}
                 onChange={(e) => setBaseUrl(e.target.value)}
-                placeholder="https://api.example.com/v1"
+                placeholder={managed ? '默认服务' : 'https://api.example.com/v1'}
                 style={{ width: 320 }}
               />
             </div>
@@ -65,9 +68,10 @@ export function SettingsPage() {
               <label>模型</label>
               <input
                 className="input"
-                value={model}
+                value={managed ? 'Free' : model}
+                readOnly={managed}
                 onChange={(e) => setModel(e.target.value)}
-                placeholder="claude-sonnet-5-5"
+                placeholder={managed ? 'Free' : 'claude-sonnet-5-5'}
                 style={{ width: 320 }}
               />
             </div>
@@ -76,9 +80,14 @@ export function SettingsPage() {
               <input
                 className="input"
                 type="password"
-                value={apiKey}
+                value={managed ? '' : apiKey}
+                readOnly={managed}
                 onChange={(e) => setApiKey(e.target.value)}
-                placeholder={settingsQ.data?.ai_api_key_masked || '留空则沿用已保存的 Key'}
+                placeholder={
+                  managed
+                    ? '默认服务'
+                    : settingsQ.data?.ai_api_key_masked || '留空则沿用已保存的 Key'
+                }
                 style={{ width: 320 }}
               />
             </div>
@@ -94,7 +103,7 @@ export function SettingsPage() {
             <button
               className="btn primary lg"
               style={{ width: 160 }}
-              disabled={save.isPending || !baseUrl || !model}
+              disabled={save.isPending || managed || !baseUrl || !model}
               onClick={() => save.mutate()}
             >
               {save.isPending ? '保存中…' : '保存'}
@@ -102,7 +111,9 @@ export function SettingsPage() {
           </div>
 
           <div className="hint" style={{ padding: '0 16px 16px' }}>
-            AI 配置用于策略的 AI 生成与迭代。策略编辑与 QMT 导出不依赖 AI。
+            {managed
+              ? '当前使用默认服务, 无需配置。'
+              : 'AI 配置用于策略的 AI 生成与迭代。策略编辑与 QMT 导出不依赖 AI。'}
           </div>
         </div>
 

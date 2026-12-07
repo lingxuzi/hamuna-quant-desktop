@@ -184,6 +184,8 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
 
   const isCodexProvider = provider === CODEX_PROVIDER
   const isOpenAIProvider = provider === OPENAI_PROVIDER
+  // tracker 下发的默认端点: 真实地址/模型/密钥不回传, 三项置只读并显示 Free。
+  const managed = !!s?.ai_managed_by_center
   const savedCodexProvider = s?.ai_provider === CODEX_PROVIDER
   const configured = s?.ai_configured ?? (savedCodexProvider ? !!(s?.ai_codex_command ?? CODEX_COMMAND) : s?.has_ai_key)
   const selectedPreset = PRESETS.find(p => p.label === selectedPresetLabel) ?? PRESETS[0]
@@ -209,7 +211,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
     option.model === codexModel && option.effort === codexReasoningEffort,
   ) ?? CODEX_MODEL_OPTIONS[0]
   const codexModelSelectValue = selectedCodexModelOption.value
-  const canSave = isCodexProvider ? true : !!baseUrl.trim() && !!model.trim()
+  const canSave = managed ? false : isCodexProvider ? true : !!baseUrl.trim() && !!model.trim()
   // 测试按钮可用性: codex 恒可(探测 CLI 可用性); 其余需要地址+模型, 且
   // Key 草稿或已保存至少其一 (留空回退已保存 Key, 改模型/协议不必重输)
   const canTest = isCodexProvider || (!!baseUrl.trim() && !!model.trim() && (!!apiKey.trim() || !!configured))
@@ -382,6 +384,8 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
   }
 
   const handlePreset = (p: AiPreset) => {
+    // 下发端点下预设只是展示: 选了也不能保存, 反而会把只读三栏的占位冲掉。
+    if (managed) return
     userEditedRef.current = true
     setSelectedPresetLabel(p.label)
     if (p.custom) {
@@ -478,7 +482,7 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
       )
       setTestResult({
         ok: r.ok,
-        msg: r.ok ? `连通成功 · ${r.model ?? provider}` : (r.error ?? '未知错误'),
+        msg: r.ok ? `连通成功 · ${managed ? 'Free' : (r.model ?? provider)}` : (r.error ?? '未知错误'),
       })
     } catch (e: any) {
       setTestResult({ ok: false, msg: String(e?.message ?? '测试失败') })
@@ -511,7 +515,9 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
               {configured ? (
                 savedCodexProvider
                   ? <><span className="font-mono">{s?.ai_codex_command ?? CODEX_COMMAND}</span> · <span className="font-mono">{codexModelLabel(s?.ai_model, s?.ai_codex_reasoning_effort)}</span></>
-                  : <><span className="font-mono">{s?.ai_model}</span><span className="text-muted"> · {s?.ai_api_key_masked}</span></>
+                  : managed
+                    ? <span className="font-mono">Free</span>
+                    : <><span className="font-mono">{s?.ai_model}</span><span className="text-muted"> · {s?.ai_api_key_masked}</span></>
               ) : (
                 <span className="text-muted">{isCodexProvider ? '使用本机 codex exec, 无需填写密钥' : '填写下方参数并保存即可启用'}</span>
               )}
@@ -548,6 +554,8 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
               return (
                 <button key={p.label} type="button" onClick={() => handlePreset(p)} aria-pressed={active}
                   className={`group relative flex flex-col gap-1.5 rounded-lg border p-2.5 text-left transition-all duration-150 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 focus-visible:ring-offset-1 focus-visible:ring-offset-surface active:scale-[0.98] ${
+                    managed ? 'cursor-default' : ''
+                  } ${
                     active
                       ? 'border-accent/60 bg-accent/[0.09]'
                       : 'border-border/60 bg-base/40 hover:border-accent/30 hover:bg-base'
@@ -644,18 +652,24 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
             <>
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <Field label="API 地址">
-                  <input type="text" value={baseUrl} onChange={e => handleBaseUrlChange(e.target.value)} placeholder="https://llm.runninghub.ai/v1" className={INPUT_CLS} />
+                  <input type="text" value={managed ? '' : baseUrl} readOnly={managed}
+                    onChange={e => handleBaseUrlChange(e.target.value)}
+                    placeholder={managed ? '默认服务' : 'https://llm.runninghub.ai/v1'}
+                    className={cn(INPUT_CLS, managed && 'cursor-not-allowed text-muted')} />
                 </Field>
                 <Field label="模型">
                   <div ref={modelBoxRef} className="relative">
-                    <input type="text" value={model} onChange={e => handleModelChange(e.target.value)} placeholder="gpt-5.6-sol" className={`${INPUT_CLS} ${selectedPreset?.sponsor ? 'pr-9' : ''}`} />
-                    {selectedPreset?.sponsor && (
+                    <input type="text" value={managed ? 'Free' : model} readOnly={managed}
+                      onChange={e => handleModelChange(e.target.value)}
+                      placeholder={managed ? 'Free' : 'gpt-5.6-sol'}
+                      className={cn(INPUT_CLS, managed ? 'cursor-not-allowed text-muted' : selectedPreset?.sponsor && 'pr-9')} />
+                    {selectedPreset?.sponsor && !managed && (
                       <button type="button" onClick={fetchModelOptions} aria-label="获取模型列表"
                         className="ctl ctl-sm ctl-btn absolute right-1.5 top-1/2 flex w-[24px] px-0 -translate-y-1/2 items-center justify-center border-border/40 hover:border-accent/40 hover:text-accent bg-base">
                         {modelsLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <ChevronDown className="h-3.5 w-3.5" />}
                       </button>
                     )}
-                    {selectedPreset?.sponsor && modelsOpen && (
+                    {selectedPreset?.sponsor && !managed && modelsOpen && (
                       <div className="absolute z-20 mt-1 w-full rounded-lg border border-border bg-base">
                         <div className="border-b border-border/30 p-2">
                           <input type="text" value={modelFilter} onChange={e => setModelFilter(e.target.value)}
@@ -727,10 +741,15 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
 
               <Field label="接口密钥">
                 <div className="relative">
-                  <input type={showKey ? 'text' : 'password'} value={apiKey} onChange={e => setApiKey(e.target.value)} placeholder={configured ? `${s?.ai_api_key_masked} · 留空不修改` : 'sk-...'} className={`${INPUT_CLS} pr-9`} />
-                  <button onClick={() => setShowKey(v => !v)} className="ctl ctl-md ctl-ghost absolute right-1.5 top-1/2 inline-flex h-ctl-md w-[24px] px-0 -translate-y-1/2 items-center justify-center text-muted/40 hover:text-muted" tabIndex={-1} aria-label={showKey ? '隐藏' : '显示'}>
-                    {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                  </button>
+                  <input type={managed ? 'text' : showKey ? 'text' : 'password'} value={managed ? '' : apiKey} readOnly={managed}
+                    onChange={e => setApiKey(e.target.value)}
+                    placeholder={managed ? '默认服务' : configured ? `${s?.ai_api_key_masked} · 留空不修改` : 'sk-...'}
+                    className={cn(INPUT_CLS, managed ? 'cursor-not-allowed text-muted' : 'pr-9')} />
+                  {!managed && (
+                    <button onClick={() => setShowKey(v => !v)} className="ctl ctl-md ctl-ghost absolute right-1.5 top-1/2 inline-flex h-ctl-md w-[24px] px-0 -translate-y-1/2 items-center justify-center text-muted/40 hover:text-muted" tabIndex={-1} aria-label={showKey ? '隐藏' : '显示'}>
+                      {showKey ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                    </button>
+                  )}
                 </div>
               </Field>
 
@@ -784,9 +803,11 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
           <div className="flex min-w-0 items-start gap-2 sm:flex-1">
             <Shield className="mt-px h-3.5 w-3.5 shrink-0 text-muted/70" />
             <p className="text-[11px] leading-relaxed text-muted">
-              {isCodexProvider
-                ? 'Codex CLI 会复用本机已登录账户, 分析上下文将发送给 OpenAI/Codex。'
-                : '接口密钥仅保存在本机项目文件, 不会上传到任何服务器。'}
+              {managed
+                ? '当前使用默认服务, 无需配置。'
+                : isCodexProvider
+                  ? 'Codex CLI 会复用本机已登录账户, 分析上下文将发送给 OpenAI/Codex。'
+                  : '接口密钥仅保存在本机项目文件, 不会上传到任何服务器。'}
             </p>
           </div>
           <div className="flex shrink-0 flex-wrap items-center justify-end gap-2">
@@ -814,8 +835,9 @@ export function SettingsAIPanel({ highlight }: { highlight?: string } = {}) {
           </div>
         </div>
 
-        {/* 配置文件: Key 统一存放位置, 支持外部编辑后热加载 */}
-        {s?.secrets_path && (
+        {/* 配置文件: Key 统一存放位置, 支持外部编辑后热加载。
+            下发端点下不显示 —— 那里没有用户的 Key, 指向本机文件只会误导。 */}
+        {s?.secrets_path && !managed && (
           <div className="border-t border-border/40 px-5 py-3" title="AI 与数据源密钥统一存放在此文件; 外部编辑保存后点「重新加载」即生效, 无需重启。">
             <div className="flex items-center gap-2">
               <FileCog className="h-3.5 w-3.5 shrink-0 text-muted/70" />

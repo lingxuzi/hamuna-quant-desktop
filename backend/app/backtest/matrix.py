@@ -2522,8 +2522,15 @@ def build_market_matrix_from_signals(
     reference_price: np.ndarray | None = None,
     minute_exit_trigger: bool = False,
     entry_price_override: np.ndarray | None = None,
+    reference_price_fallback: bool = True,
 ) -> MarketMatrix:
-    """Combine base data and strategy signals into the matcher input matrix."""
+    """Combine base data and strategy signals into the matcher input matrix.
+
+    ``reference_price_fallback`` 控制「没传 reference_price 时是否按 panel 均线
+    造一份」。回测引擎只在 ``minute_fill`` 时读这个场；矩阵路径的调用方要么显式
+    传, 要么根本不是分钟成交 —— 给他们整片 NaN 等于白占 54 MiB/年。旧长表路径
+    依赖回退, 保持默认 True。
+    """
     if entry_delay_bars not in (0, 1) or exit_delay_bars not in (0, 1):
         raise ValueError("phase-two MarketMatrix supports only zero or one bar delay")
     validate_signal_matrix(signals, market.shape)
@@ -2548,6 +2555,10 @@ def build_market_matrix_from_signals(
         if reference_price.shape != market.shape:
             raise ValueError("reference_price shape does not match MarketDataMatrix")
         resolved_reference_price = np.array(reference_price, dtype=np.float32, copy=True)
+    elif not reference_price_fallback and not minute_exit_trigger:
+        # 调用方确认不需要参考价 (见 docstring)。引擎的 _refill / _minute_trigger
+        # 都在 config.minute_fill 为假时提前返回, 不会碰到这个场。
+        resolved_reference_price = np.empty(0, dtype=np.float32)
     else:
         # polars_expr / 长表路径不传 reference_price, 回退用 panel 均线。
         # enriched maN 含当根收盘; 盘中成交不可能知道当日收盘, 代数剔除
@@ -2568,6 +2579,8 @@ def build_market_matrix_from_signals(
                 resolved_reference_price[use] = stripped[use].astype(np.float32, copy=False)
 
     if minute_exit_trigger:
+        if resolved_reference_price.shape != market.shape:
+            resolved_reference_price = np.full(market.shape, np.nan, dtype=np.float32)
         trigger_reference = build_minute_exit_reference(
             market.close,
             market.fields,
@@ -3151,7 +3164,10 @@ def _delay_signal_matrix(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     shape = raw.shape
     output = np.zeros(shape, dtype=np.uint8)
-    signal_time = np.full(shape, -1, dtype=np.int32)
+    # 行号上限 32767 时用 int16 (10 年日线 2429 行, 连 30 年也放得下);
+    # 超了就退回 int32 —— 一张 time×asset 场差一半就是几十 MiB。
+    time_dtype = np.int16 if shape[0] <= np.iinfo(np.int16).max else np.int32
+    signal_time = np.full(shape, -1, dtype=time_dtype)
     signal_code = np.full(shape, -1, dtype=np.int16)
     for asset_id in range(shape[1]):
         rows = np.flatnonzero(present[:, asset_id])
@@ -3165,7 +3181,7 @@ def _delay_signal_matrix(
         sources = source_rows[active]
         targets = target_rows[active]
         output[targets, asset_id] = 1
-        signal_time[targets, asset_id] = sources.astype(np.int32)
+        signal_time[targets, asset_id] = sources.astype(time_dtype)
         signal_code[targets, asset_id] = codes[sources, asset_id]
     return output, signal_time, signal_code
 

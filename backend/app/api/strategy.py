@@ -523,6 +523,11 @@ def _overlay_changed(old, new) -> bool:
 # 的叠加合并语义, minute 帧不带 enriched 列 (ext_*/因子列不可见)。
 _OVERLAY_UNSUPPORTED_BACKENDS = frozenset({"composite", "minute_filter"})
 
+# 观察级草稿 (未过晋级门槛) 的 ID 前缀。它落 custom 目录 (custom_ 前缀是硬性
+# 校验), 但同样带 research_only, 删除端点必须按前缀放行, 否则用户删不掉。
+# 中间带 obs_ 段而非裸 obs_ 前缀, 是为了同时满足 custom_ 前缀校验。
+OBSERVATION_PREFIX = "custom_obs_"
+
 
 # 观察级草稿 (未过晋级门槛) 的 ID 前缀。它落 custom 目录 (custom_ 前缀是硬性
 # 校验), 但同样带 research_only, 删除端点必须按前缀放行, 否则用户删不掉。
@@ -1122,6 +1127,7 @@ def _apply_strategy_bundle(request: Request, data: bytes, allow_overwrite: bool)
 @router.post("/ai/test")
 async def ai_test(request: Request):
     """Send a small prompt through the selected AI provider."""
+    from app.services import default_llm
     from app.services.ai_provider import current_ai_model, current_ai_provider, generate_ai_text
 
     try:
@@ -1131,11 +1137,15 @@ async def ai_test(request: Request):
             max_tokens=8,
             timeout=15,
         )
-        return {"ok": True, "model": current_ai_model() or current_ai_provider(), "response": text[:80]}
+        model = current_ai_model() or current_ai_provider()
+        # 下发端点只露展示名, 真实模型名不出进程。
+        if default_llm.is_delivered():
+            model = default_llm.DISPLAY_MODEL
+        return {"ok": True, "model": model, "response": text[:80]}
     except Exception as e:
         return {
             "ok": False,
-            "error": str(e) or repr(e),
+            "error": default_llm.scrub(str(e) or repr(e)),
             "error_type": type(e).__name__,
         }
 

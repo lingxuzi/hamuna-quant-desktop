@@ -2759,7 +2759,13 @@ class KlineRepository:
 
         合并语义: 新数据覆盖同名行, 但新数据为 null 的字段沿用旧值 (源偶尔
         漏名字段, 不能把已有名称抹成 null); 新源没给的旧行保留。
+
+        例外: 880 号段的统计量 (涨跌家数/停板家数, 见 ``stat_indices``) 一律剔除。
+        它们不是指数, 但 merge-upsert 只增不删, 旧行会一直留到下一次同步覆盖回来。
+        不进维表 = 不同步日K = 不自检 = 不登记异常, 从源头上断掉修补死循环。
         """
+        from app.data_providers.stat_indices import STAT_INDEX_SYMBOLS
+
         if df.is_empty() or "symbol" not in df.columns:
             return
         out = self.store.data_dir / "instruments_index" / "instruments_index.parquet"
@@ -2777,6 +2783,8 @@ class KlineRepository:
                 merged = old.update(new.select(["symbol", *common]), on="symbol", how="left")
                 extra = new.join(old.select("symbol"), on="symbol", how="anti")
                 merged = pl.concat([merged, extra], how="diagonal_relaxed")
+        # 合并在后 → 存量统计量也一并剔除 (整表覆盖会丢已知指数, 只能这样清)。
+        merged = merged.filter(~pl.col("symbol").cast(pl.String).is_in(list(STAT_INDEX_SYMBOLS)))
         self._atomic_write_parquet(merged.sort("symbol"), out)
         self._index_instruments_cache = None
         self._etf_instruments_cache = None

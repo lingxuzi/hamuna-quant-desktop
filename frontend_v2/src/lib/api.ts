@@ -2351,6 +2351,9 @@ export interface SettingsState {
   has_ai_key: boolean
   ai_configured?: boolean
   ai_model: string
+  // tracker 下发的默认端点: 真实地址/模型/密钥不回传, ai_model 恒为 "Free",
+  // 地址与密钥为空串。此时三个输入框只读。
+  ai_managed_by_center?: boolean
   ai_openai_model?: string
   ai_reasoning_effort?: string
   ai_codex_model?: string

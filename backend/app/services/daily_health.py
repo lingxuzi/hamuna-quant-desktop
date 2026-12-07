@@ -174,15 +174,36 @@ def clear_assets(root: Path, assets: set[str]) -> None:
         _save(root, old, [e for e in old["entries"] if e["asset_type"] not in assets])
 
 
+def _is_dependent_index(entry_symbol: str | None) -> bool:
+    """该指数是否被股票/ETF 的计算实际消费。
+
+    stock/etf 的 enriched 只从指数取两样东西: 偏离值的板块基准指数
+    (``BENCHMARK_INDEX_SYMBOLS``, 已含交易日历锚 000001.SH)。其余指数
+    (板块/概念指数, 如 880006.SH) 只服务于指数自身的展示与回测, 它们损坏
+    不应冻结股票/ETF 链路 —— 否则一只源长期返回错位价的板块指数会让全市场
+    的 ETF 同步、回测、选股一起 fail-closed。
+
+    ``symbol`` 为 None 表示整日无法定位 (分区损坏), 无法排除其中就有基准指数,
+    仍按依赖处理 (fail-closed)。
+    """
+    if entry_symbol is None:
+        return True
+    from app.indicators.pipeline import BENCHMARK_INDEX_SYMBOLS
+
+    return entry_symbol in BENCHMARK_INDEX_SYMBOLS
+
+
 def assert_usable(
     root: Path, asset_type: str = "stock", *, symbols: list[str] | None = None, end: date | None = None,
     enriched_only: bool = False,
 ) -> None:
     end = end or date.max
+    check_dependent_index = asset_type in {"stock", "etf"}
     for entry in snapshot(root)["entries"]:
         if enriched_only and not entry["needs_raw"] and not entry.get("needs_enriched", True):
             continue
-        dependency = entry["asset_type"] == "index" and asset_type in {"stock", "etf"}
+        dependency = (entry["asset_type"] == "index" and check_dependent_index
+                      and _is_dependent_index(entry["symbol"]))
         if ((entry["asset_type"] == asset_type or dependency) and entry["day"] <= end.isoformat()
                 and (dependency or symbols is None or entry["symbol"] is None or entry["symbol"] in symbols)):
             raise DailyIntegrityError(

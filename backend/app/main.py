@@ -148,6 +148,18 @@ async def _application_lifespan(app: FastAPI):
         repo = KlineRepository(store)
     app.state.datastore = store
     app.state.repo = repo
+    # 一次性清理 880 统计量 (涨跌家数/停板家数) 的历史遗留行与完整性记录。
+    # 中心早已不再收录, 但客户端 merge-upsert 把旧行留在了维表/日K/enriched,
+    # 且自检把它们登记成「永不收敛的异常」—— 不清会让指数修补永远失败。
+    # 幂等: 维表和 daily 分区里都没有这些 symbol 时零成本返回。
+    try:
+        from app.services.stat_index_purge import purge_stat_indices
+
+        _purged = purge_stat_indices(store.data_dir)
+        if any(_purged.values()):
+            logger.warning("已清理 880 统计量历史遗留: %s", _purged)
+    except Exception as e:  # noqa: BLE001 — 清理失败不阻断启动
+        logger.warning("880 统计量存量清理失败 (ignored): %s", e)
     # 去内置化种子迁移必须赶在下方 refresh_cache 之前: enriched 缓存构建时
     # 编译自定义信号表达式, 晚种会让本次启动的看板/梯队引用的 signal_limit_*
     # 列缺失 (跌停恒 0、连板梯队无数据), 直到下一次缓存刷新才自愈。
@@ -554,8 +566,13 @@ async def _application_lifespan(app: FastAPI):
         if preferences.get_strategy_monitor_enabled():
             ids = preferences.get_strategy_monitor_ids()
             if ids:
-                names = {s["id"]: s["name"] for s in strategy_engine.list_strategies()}
-                mr_store.migrate_strategy_monitors(store.data_dir, ids, names)
+                all_strategies = strategy_engine.list_strategies(include_research=True)
+                names = {s["id"]: s["name"] for s in all_strategies}
+                # 草稿/观察级策略不进监控池 (fail-closed)。
+                ineligible = [s["id"] for s in all_strategies if s.get("research_only")]
+                mr_store.migrate_strategy_monitors(
+                    store.data_dir, ids, names, ineligible_ids=ineligible
+                )
                 logger.info("strategy monitor migrated: %d strategies", len(ids))
     except Exception as e:  # noqa: BLE001
         logger.warning("strategy monitor migration failed: %s", e)

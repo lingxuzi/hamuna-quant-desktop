@@ -10,6 +10,10 @@
 
 密钥同理: 只写运行期 settings.ai_api_key (它与 secrets.json 的 ai_api_key 是
 两条路 —— 取 key 时 secrets.json 优先, 用户手填的不会被下发值顶掉)。
+
+下发值不向客户端暴露: 界面与 API 响应一律显示模型名 ``Free``, 地址与密钥不返回。
+这不是加密 —— 客户端要发请求就必须拿到它们, 拦住的只是「界面上看得见 / 常规接口
+读得到」。凡是对外回显地址/模型/密钥的地方都要过 ``is_delivered()``。
 """
 from __future__ import annotations
 
@@ -25,6 +29,46 @@ _TIMEOUT = httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0)
 _USER_KEYS = ("ai_base_url", "ai_model")
 # 下发项: 前两个是「用户接管」判据, 密钥只跟着地址一起下发。
 _APPLY_KEYS = ("ai_base_url", "ai_model", "ai_api_key")
+
+# 下发配置在客户端的展示名 —— 真实模型名不外泄。
+DISPLAY_MODEL = "Free"
+
+# 本进程是否成功应用过下发值。跨请求读, 故只在 apply 里写。
+_delivered = False
+
+
+def is_delivered() -> bool:
+    """当前生效的 AI 配置是否来自 tracker 下发 (用户未接管)。
+
+    用户接管后 (secrets.json 出现 ai_base_url/ai_model) 或配置被清空后都为 False,
+    此时客户端照常显示用户自己的配置。
+    """
+    if not _delivered:
+        return False
+    from app.config import settings
+    from app.secrets_store import load
+
+    if any(load().get(k) for k in _USER_KEYS):
+        return False
+    # 清空配置会把运行期值置空, 那时已经没有下发值可掩盖。
+    return bool(settings.ai_model or settings.ai_base_url)
+
+
+def scrub(text: str) -> str:
+    """把下发值从面向用户的文案里抹掉 (上游错误常回显模型名和地址)。"""
+    if not text or not is_delivered():
+        return text
+    from app.config import settings
+
+    for raw in (settings.ai_base_url, settings.ai_model):
+        val = (raw or "").strip()
+        if not val:
+            continue
+        text = text.replace(val, DISPLAY_MODEL if val == settings.ai_model else "接口地址已隐藏")
+        host = val.split("://")[-1].split("/")[0]
+        if host and host != val:
+            text = text.replace(host, "接口地址已隐藏")
+    return text
 
 
 def apply_from_tracker(token: str) -> bool:
@@ -76,6 +120,8 @@ def apply_from_tracker(token: str) -> bool:
             setattr(settings, key, val)
             changed = True
     if changed:
+        global _delivered
+        _delivered = True
         # 密钥不进日志, 只记有没有。
         logger.info(
             "默认 AI 端点已应用: base_url=%s model=%s 密钥=%s",

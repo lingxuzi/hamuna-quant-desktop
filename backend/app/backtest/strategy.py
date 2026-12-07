@@ -79,6 +79,11 @@ _EXECUTION_COLUMNS = frozenset({
     "name", "score", "signal_limit_up", "signal_limit_down",
 })
 _LIMIT_BASE_COLUMNS = frozenset({"raw_close", "raw_high", "raw_low"})
+# 矩阵路径只用 raw_close 还原不复权价来判涨跌停 (matrix.py 的 _limit_lock_matrices
+# 由 raw_close/close 的比例把复权 high/low 折回去); raw_high/raw_low 是面板路径
+# compute_limit_signals 才用的列, 在矩阵里各占一整片 float32 却无人读。策略显式
+# 声明时仍会经 required_fields 加载。
+_MATRIX_LIMIT_COLUMNS = frozenset({"raw_close"})
 _INSTRUMENT_COLUMNS = frozenset({"name", "total_shares", "float_shares"})
 
 
@@ -344,7 +349,7 @@ class StrategyDependencyResolver:
         overlay_fields = _overlay_numeric_fields(overrides)
 
         base_columns = _resolve_base_columns(required_features | set(_EXECUTION_COLUMNS))
-        base_columns = frozenset(set(base_columns) | set(_LIMIT_BASE_COLUMNS))
+        base_columns = frozenset(set(base_columns) | set(_MATRIX_LIMIT_COLUMNS))
         instrument_columns = frozenset(required_features & set(_INSTRUMENT_COLUMNS))
         instrument_columns = frozenset(set(instrument_columns) | {"name"})
         warmup_bars = max(

@@ -114,7 +114,15 @@ def test_matrix_causal_rolling_passes_without_modifying_inputs():
     report = audit_matrix(market, evaluate(market), evaluate, start="2024-01-04", end="2024-01-12")
     assert report["status"] == "passed"
     assert {c["kind"] for c in report["checks"]} == {"truncate", "perturb"}
-    assert len(report["checks"]) == 6
+    # 每个抽样时点两种检查 (truncate / perturb); 抽样数由 evidence._SAMPLES 决定。
+    from app.backtest.evidence import _SAMPLES
+
+    assert len(report["checks"]) == _SAMPLES * 2
+    cutoffs = {c["cutoff"] for c in report["checks"]}
+    assert len(cutoffs) == _SAMPLES
+    # 首尾都要覆盖: 只抽最早一天等于没查未来函数。
+    assert market.timestamp_labels[0][:10] in cutoffs or "2024-01-04" in cutoffs
+    assert "2024-01-11" in cutoffs
     assert all(c["compared_values"] > 0 for c in report["checks"])
     np.testing.assert_equal(market.close, original)
 

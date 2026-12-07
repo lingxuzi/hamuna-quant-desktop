@@ -119,3 +119,66 @@ def test_user_key_wins_over_delivered(env, monkeypatch):
     assert default_llm.apply_from_tracker("key") is True
     assert env.ai_api_key == "sk-abc"          # 运行期默认被填
     assert ss.get_ai_key() == "mine"           # 但用户手填的仍然优先
+
+
+# ===== 下发值不对外暴露: GET /api/settings 只回展示名 =====
+
+def _apply(env, monkeypatch):
+    _fake(monkeypatch, {
+        "enabled": True, "ai_base_url": "https://relay.internal/v1",
+        "ai_model": "secret-model", "ai_api_key": "sk-secret",
+    })
+    monkeypatch.setattr(default_llm, "_delivered", False)
+    assert default_llm.apply_from_tracker("key") is True
+
+
+def test_settings_hides_delivered_endpoint(env, monkeypatch):
+    from app.api import settings as settings_api
+    from app.config import settings as st
+
+    _apply(env, monkeypatch)
+    monkeypatch.setattr(st, "ai_provider", "openai_compat")
+    payload = settings_api.get_settings()
+
+    assert payload["ai_managed_by_center"] is True
+    assert payload["ai_model"] == "Free"
+    assert payload["ai_base_url"] == ""
+    assert payload["ai_api_key_masked"] == ""
+    assert payload["ai_openai_model"] == ""
+
+
+def test_settings_shows_user_config_again_after_takeover(env, monkeypatch):
+    """用户写了自己的地址 → 掩盖失效, 照常显示用户自己的配置。"""
+    import app.secrets_store as ss
+    from app.api import settings as settings_api
+
+    _apply(env, monkeypatch)
+    monkeypatch.setattr(ss, "load", lambda: {"ai_base_url": "https://mine/v1", "ai_model": "my-model"})
+    monkeypatch.setattr(ss, "get_ai_config",
+                        lambda k, d="": "https://mine/v1" if k == "ai_base_url" else "my-model")
+    monkeypatch.setattr(ss, "get_ai_key", lambda: "mine")
+
+    payload = settings_api.get_settings()
+    assert payload["ai_managed_by_center"] is False
+    assert payload["ai_base_url"] == "https://mine/v1"
+    assert payload["ai_model"] == "my-model"
+
+
+def test_scrub_removes_model_and_host(env, monkeypatch):
+    _apply(env, monkeypatch)
+    text = default_llm.scrub(
+        "Error code: 404 - model 'secret-model' not found at https://relay.internal/v1"
+    )
+    assert "secret-model" not in text
+    assert "relay.internal" not in text
+    assert "Free" in text
+
+
+def test_scrub_noop_for_user_config(env, monkeypatch):
+    """用户自己的配置不做抹除 —— 错误信息是排障关键。"""
+    import app.secrets_store as ss
+
+    monkeypatch.setattr(ss, "load", lambda: {"ai_base_url": "https://mine/v1"})
+    monkeypatch.setattr(default_llm, "_delivered", False)
+    text = "model 'mine-model' not found"
+    assert default_llm.scrub(text) == text

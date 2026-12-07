@@ -39,7 +39,7 @@ def _sync_financial_scheduler_caps(app_state, capset) -> None:
 def get_settings() -> dict:
     """返回当前配置概况(Key 脱敏)。"""
     from app.config import settings
-    from app.services import preferences
+    from app.services import default_llm, preferences
     from app.services.ai_provider import (
         ai_configured,
         current_ai_context_window,
@@ -55,6 +55,9 @@ def get_settings() -> dict:
     )
 
     ai_provider = secrets_store.get_ai_config("ai_provider", settings.ai_provider)
+    # tracker 下发的默认端点: 真实地址/模型/密钥不得离开进程。只回一个展示名,
+    # 前端据此把三项置为只读并显示 Free (见 default_llm 模块头)。
+    delivered = default_llm.is_delivered()
     return {
         # 首次使用引导
         "onboarding_completed": preferences.get_onboarding_completed(),
@@ -63,12 +66,13 @@ def get_settings() -> dict:
         # AI 配置
         "ai_provider": ai_provider,
         "ai_protocol": current_ai_protocol(),
-        "ai_base_url": secrets_store.get_ai_config("ai_base_url", settings.ai_base_url),
-        "ai_api_key_masked": secrets_store.mask(secrets_store.get_ai_key()),
+        "ai_base_url": "" if delivered else secrets_store.get_ai_config("ai_base_url", settings.ai_base_url),
+        "ai_api_key_masked": "" if delivered else secrets_store.mask(secrets_store.get_ai_key()),
         "has_ai_key": bool(secrets_store.get_ai_key()),
         "ai_configured": ai_configured(ai_provider),
-        "ai_model": current_ai_model(),
-        "ai_openai_model": current_openai_model(),
+        "ai_model": default_llm.DISPLAY_MODEL if delivered else current_ai_model(),
+        "ai_managed_by_center": delivered,
+        "ai_openai_model": "" if delivered else current_openai_model(),
         "ai_reasoning_effort": current_openai_reasoning_effort(),
         "ai_codex_model": current_codex_model(),
         "ai_codex_command": current_codex_command(),
@@ -162,6 +166,9 @@ async def test_ai_settings(req: AiTestIn) -> dict:
     provider = req.provider or "openai_compat"
     api_key = (req.api_key or "").strip() or (secrets_store.get_ai_key() or "")
     protocol = req.protocol if req.protocol == RESPONSES_PROTOCOL else ""
+    from app.services import default_llm
+
+    delivered = default_llm.is_delivered()
     try:
         text = await probe_ai_config(
             provider=provider,
@@ -174,8 +181,9 @@ async def test_ai_settings(req: AiTestIn) -> dict:
         detail = str(exc) or repr(exc)
         if _is_openai_transport_error(exc):
             detail = _format_openai_error(exc)
-        return {"ok": False, "error": detail, "error_type": type(exc).__name__}
-    return {"ok": True, "model": req.model.strip() or provider, "response": text[:80]}
+        return {"ok": False, "error": default_llm.scrub(detail), "error_type": type(exc).__name__}
+    model = req.model.strip() or provider
+    return {"ok": True, "model": default_llm.DISPLAY_MODEL if delivered else model, "response": text[:80]}
 
 
 @router.post("/ai")
@@ -266,12 +274,17 @@ def save_ai_settings(req: AiSettingsIn) -> dict:
         secrets_store.save(updates)
 
     provider = current_ai_provider()
+    # 用户此刻刚保存, 说明已由自己接管 —— 下发值的掩盖不再生效 (见 default_llm)。
+    from app.services import default_llm
+
+    delivered = default_llm.is_delivered()
     return {
         "ok": True,
         "ai_provider": provider,
         "ai_protocol": current_ai_protocol(),
-        "ai_model": current_ai_model(),
-        "ai_openai_model": current_openai_model(),
+        "ai_model": default_llm.DISPLAY_MODEL if delivered else current_ai_model(),
+        "ai_managed_by_center": delivered,
+        "ai_openai_model": "" if delivered else current_openai_model(),
         "ai_reasoning_effort": current_openai_reasoning_effort(),
         "ai_codex_model": current_codex_model(),
         "ai_codex_command": current_codex_command(),

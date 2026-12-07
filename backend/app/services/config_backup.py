@@ -330,7 +330,11 @@ def _backup_secrets(data_dir: Path) -> dict[str, Any]:
     # 解不开的字段 load() 已剔除, 不会让「换台机器解不开的密文」进了备份。
     payload = secrets_store.load()
     ai_key = secrets_store.get_ai_key()
-    if ai_key:
+    # tracker 下发的端点不是用户配置: 导成明文 zip 会把管理员那把 key 带出去,
+    # 且新设备启动时会自己重新拉。
+    from app.services import default_llm
+
+    if ai_key and not default_llm.is_delivered():
         payload["ai_api_key"] = ai_key
         # 仅带 Key 而漏掉服务地址/模型, 在新设备上仍无法按原配置使用。
         for field in (

@@ -22,7 +22,11 @@ import polars as pl
 
 from app.backtest.matrix import MarketDataMatrix, SignalMatrix, slice_market_data_matrix
 
-_SAMPLES = 3
+# 抽几个时点做截断/扰动重算。每个时点要复制整张矩阵 (10 年全市场约 362 MiB),
+# 所以 3 → 2 直接省掉一份全程驻留。取 2 而不是 1: linspace(0, n-1, 1) 只落在
+# 最早一天, 那时没有历史可泄露, 检查形同虚设; 首尾两点才既覆盖早期又覆盖
+# 有完整历史积累、真能测出未来函数的末端。
+_SAMPLES = 2
 _EXAMPLES = 5
 _RUN_ID = re.compile(r"[0-9a-f]{10,32}\Z")
 _MAX_MANIFEST_BYTES = 4 * 1024 * 1024
@@ -106,9 +110,23 @@ def _scalar(value):
 def _different(left: np.ndarray, right: np.ndarray) -> np.ndarray:
     if left.shape != right.shape:
         raise ValueError("重算输出形状与基线不一致")
-    if left.dtype.kind in "iufb" and right.dtype.kind in "iufb":
-        return ~np.isclose(left, right, rtol=1e-6, atol=1e-7, equal_nan=True)
-    return ~((left == right) | ((left == None) & (right == None)))  # noqa: E711
+    numeric = left.dtype.kind in "iufb" and right.dtype.kind in "iufb"
+    # 分块比较: np.isclose 对 (2429, 5583) float32 一次要吃 200+ MiB 临时数组
+    # (减法/绝对值/容差/比较各一份), 这比被比较的数据本身还大。按行切块后
+    # 临时量只跟块高有关, 结果逐位相同。
+    out = np.empty(left.shape, dtype=bool)
+    for start in range(0, left.shape[0], 256):
+        block = slice(start, start + 256)
+        if numeric:
+            out[block] = ~np.isclose(
+                left[block], right[block], rtol=1e-6, atol=1e-7, equal_nan=True,
+            )
+        else:
+            out[block] = ~(
+                (left[block] == right[block])
+                | ((left[block] == None) & (right[block] == None))  # noqa: E711
+            )
+    return out
 
 
 def _report(checks: list[dict]) -> dict:

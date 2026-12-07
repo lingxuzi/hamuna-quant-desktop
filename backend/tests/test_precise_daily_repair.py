@@ -406,6 +406,42 @@ def test_known_bad_data_blocks_dependents_but_not_other_stock_or_etf(env, monkey
         ScreenerService(env.repo).run(TODAY, ["close > 0"])
 
 
+def test_sector_index_issue_does_not_block_stock_or_etf(env):
+    """板块指数 (如 880006.SH) 损坏只阻断指数自身, 不冻结股票/ETF。
+
+    这类指数只服务于指数展示与回测, 不是股票/ETF enriched 的输入; 若按「所有
+    index 都是依赖」处理, 一只源长期返回错位价的板块指数会让全市场 fail-closed。
+    """
+    from app.services import daily_health
+
+    issue = data_integrity.IntegrityIssue(
+        BAD_DAY, "kline_index_daily", "invalid", symbols=("880006.SH",),
+        reason="最低价大于开盘价、收盘价或最高价",
+    )
+    daily_health.record_scan(env.root, [issue], assets=["index"], start=BAD_DAY, end=BAD_DAY)
+    # 股票/ETF 不受影响
+    daily_health.assert_usable(env.root, "stock")
+    daily_health.assert_usable(env.root, "etf")
+    # 指数自身仍然 fail-closed
+    with pytest.raises(daily_health.DailyIntegrityError):
+        daily_health.assert_usable(env.root, "index")
+
+
+def test_benchmark_index_issue_blocks_stock_and_etf(env):
+    """基准指数 (偏离值输入) 损坏必须继续阻断股票/ETF。"""
+    from app.services import daily_health
+
+    issue = data_integrity.IntegrityIssue(
+        BAD_DAY, "kline_index_daily", "invalid", symbols=("000001.SH",),
+        reason="最低价大于开盘价、收盘价或最高价",
+    )
+    daily_health.record_scan(env.root, [issue], assets=["index"], start=BAD_DAY, end=BAD_DAY)
+    with pytest.raises(daily_health.DailyIntegrityError):
+        daily_health.assert_usable(env.root, "stock")
+    with pytest.raises(daily_health.DailyIntegrityError):
+        daily_health.assert_usable(env.root, "etf")
+
+
 def test_scanning_another_asset_cannot_erase_known_pending_stock(env):
     from app.services import daily_health
 

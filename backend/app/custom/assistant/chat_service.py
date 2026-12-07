@@ -100,7 +100,10 @@ def _error_event(kind: str, message: str, hint: str = "") -> dict[str, str]:
 
 
 def _classify_exception(exc: Exception) -> dict[str, str]:
-    text = str(exc)
+    from app.services import default_llm
+
+    # 上游错误常回显模型名与地址; 下发配置下这些都不许到客户端。
+    text = default_llm.scrub(str(exc))
     if "API Key" in text and "未配置" in text:
         return _error_event("no_key", text, _SETTINGS_HINT)
     if "上下文窗口" in text or "输入过长" in text:

@@ -489,8 +489,10 @@ function MeshBadge({ className }: { className?: string }) {
   )
 }
 
-function AIConfigBadge({ configured, model, className }: { configured?: boolean; model?: string; className?: string }) {
-  const descText = configured ? (model || '已接入模型') : '接入策略生成模型'
+function AIConfigBadge({ configured, model, managed, className }: { configured?: boolean; model?: string; managed?: boolean; className?: string }) {
+  // tracker 下发的端点: 只显示 "Free", 不显示真实模型名。
+  const display = managed ? 'Free' : (model || '已接入模型')
+  const descText = configured ? display : '接入策略生成模型'
   return (
     <NavLink
       to="/settings?tab=ai"
@@ -500,7 +502,7 @@ function AIConfigBadge({ configured, model, className }: { configured?: boolean;
       <Sparkles className="h-[12px] w-[12px] shrink-0 text-muted group-hover:text-foreground transition-colors" />
       {configured ? (
         <span className="min-w-0 flex-1 truncate text-[10px] text-secondary group-hover:text-foreground transition-colors">
-          {model || '已接入模型'}
+          {display}
         </span>
       ) : (
         <>
@@ -1149,10 +1151,11 @@ export function Layout() {
             <AIConfigBadge
               configured={settingsState?.ai_configured ?? settingsState?.has_ai_key}
               model={settingsState?.ai_model}
+              managed={settingsState?.ai_managed_by_center}
               className="toc-rowline"
             />
-            <span>沪深京<b>{universeCount != null ? universeCount.toLocaleString('zh-CN') : '—'}</b></span>
             <MeshBadge className="toc-rowline" />
+            <span>沪深京<b>{universeCount != null ? universeCount.toLocaleString('zh-CN') : '—'}</b></span>
             {/* 版本行: 有新版本时把版本号换成「→ 新版本号」并挂下载图标。
                 只放图标不写版本号, 用户看不出「新版本是哪个」, 还得点进去猜。
                 点击开应用内弹窗看更新内容并直接下载 —— 不跳 GitHub (国内访问不了)。 */}
