@@ -7,6 +7,13 @@ import { CHIP } from '@/components/controls'
 import { api, type MarketDimension, type MarketFacts } from '@/lib/api'
 import { cn } from '@/lib/cn'
 import {
+  CandidateBoard,
+  FoldLedger,
+  Funnel,
+  LAB_ICONS,
+  SectionTitle,
+} from '@/components/mining/LabPanels'
+import {
   MARKET_AWARE_WINDOW_DAYS,
   closeMarketAware,
   minimizeMarketAware,
@@ -42,7 +49,7 @@ function elapsedText(ms: number): string {
 /** 市场感知生成: 近 120 天事实 → 挖掘冠军因子池 → AI 决策 → 合并成因子排名策略。 */
 export function MarketAwareDialog() {
   const {
-    phase, logs, aiText, result, error, assetType, dimensions, startedAt,
+    phase, logs, aiText, result, error, assetType, dimensions, startedAt, runId,
   } = useMarketAware()
   const qc = useQueryClient()
   const logRef = useRef<HTMLDivElement>(null)
@@ -66,19 +73,44 @@ export function MarketAwareDialog() {
     ? String((factsQuery.error as Error).message || factsQuery.error)
     : null
 
-  // 挖掘可用性预检: 观察窗口 ≠ 挖掘窗口, 挖掘用全部历史
+  // 挖掘可用性预检: 观察窗口 ≠ 挖掘窗口, 挖掘用全部历史。
+  // 按 balanced 口径探一次 —— 它能跑就用它 (confidence=standard, 才够发布门槛);
+  // 跑不了降 exploratory。exploratory 的 low 置信度候选永远过不了门槛。
   const availabilityQuery = useQuery({
-    queryKey: QK.miningAvailability(assetType, 'exploratory', '', ''),
-    queryFn: () => api.miningAvailability({
-      assetType,
-      budgetProfile: 'exploratory',
-    }),
+    queryKey: QK.miningAvailability(assetType, 'balanced', '', ''),
+    queryFn: () => api.miningAvailability({ assetType, budgetProfile: 'balanced' }),
     staleTime: 30_000,
   })
   const availability = availabilityQuery.data
-  const canMine = availability?.eligible ?? false
+  // exploratory 只需 1 折, balanced 需要 3 折 —— 用 exploratory 兜底探一次
+  const fallbackQuery = useQuery({
+    queryKey: QK.miningAvailability(assetType, 'exploratory', '', ''),
+    queryFn: () => api.miningAvailability({ assetType, budgetProfile: 'exploratory' }),
+    enabled: availability !== undefined && !availability.eligible,
+    staleTime: 30_000,
+  })
+  const effectiveAvailability = availability?.eligible ? availability : fallbackQuery.data
+  const canMine = effectiveAvailability?.eligible ?? false
 
   const running = phase === 'mining' || phase === 'building'
+
+  // 挖掘过程: 只认本轮自己的 run (全局任务可能是回测工作台发起的)。
+  // 结果在挖掘落盘后才有, 所以 building/done/error 三态才去读。
+  const miningRun = useQuery({
+    queryKey: QK.miningRun(runId ?? ''),
+    queryFn: () => api.miningRun(runId as string),
+    enabled: Boolean(runId),
+    retry: false,
+    staleTime: 60_000,
+  })
+  const miningResult = useQuery({
+    queryKey: QK.miningResult(runId ?? ''),
+    queryFn: () => api.miningResult(runId as string),
+    enabled: Boolean(runId) && phase !== 'mining' && phase !== 'idle',
+    retry: false,
+    staleTime: 60_000,
+  })
+  const autoScreening = miningRun.data?.request?.auto_screening ?? null
 
   // 计时: 运行中每秒刷新已用时
   useEffect(() => {
@@ -98,7 +130,13 @@ export function MarketAwareDialog() {
     if (!result || toastedRef.current === result.strategy_id) return
     toastedRef.current = result.strategy_id
     void qc.invalidateQueries({ queryKey: ['screener-strategies'] })
-    toast(`已生成策略「${result.decisions.name || result.strategy_id}」`, 'success')
+    const label = result.decisions.name || result.strategy_id
+    toast(
+      result.observation_only
+        ? `已生成观察级策略「${label}」：未过门槛，仅供观察`
+        : `已生成策略「${label}」`,
+      'success',
+    )
   }, [result, qc])
 
   const stateText = useMemo(() => {
@@ -268,12 +306,12 @@ export function MarketAwareDialog() {
           </section>
         )}
 
-        {availability && !availability.eligible && (
+        {availability && !availability.eligible && fallbackQuery.data && (
           <div className="flex items-start gap-2 rounded-btn border border-danger/40 bg-danger/5 px-3 py-2 text-[11px] leading-relaxed text-danger">
             <AlertTriangle className="mt-[1px] h-3.5 w-3.5 shrink-0" />
             <span>
-              当前{assetType === 'etf' ? ' ETF' : '个股'}数据只有 {availability.trading_bars} 个交易日，
-              不足以支撑挖掘（需 {availability.required_bars} 个）。
+              当前{assetType === 'etf' ? ' ETF' : '个股'}数据只有 {fallbackQuery.data.trading_bars} 个交易日，
+              不足以支撑挖掘（需 {fallbackQuery.data.required_bars} 个）。
               请先到数据页的{assetType === 'etf' ? '「ETF」卡片' : '「日 K」卡片'}里补拉更早的历史行情。
             </span>
           </div>
@@ -287,12 +325,28 @@ export function MarketAwareDialog() {
         )}
 
         {result && (
-          <section className="rounded-btn border border-accent/40 bg-accent/5 px-3 py-2">
-            <div className="mb-1.5 text-[11px] font-medium text-foreground">
-              {result.decisions.name || '已生成策略'}
+          <section
+            className={cn(
+              'rounded-btn border px-3 py-2',
+              result.observation_only
+                ? 'border-warning/40 bg-warning/5'
+                : 'border-accent/40 bg-accent/5',
+            )}
+          >
+            <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
+              <span className="text-[11px] font-medium text-foreground">
+                {result.decisions.name || '已生成策略'}
+              </span>
+              {result.observation_only && (
+                <span className={cn(CHIP, 'border-warning/50 bg-warning/15 text-warning')}>
+                  未过门槛 · 仅供观察
+                </span>
+              )}
             </div>
             <p className="mb-1.5 text-[11px] leading-relaxed text-secondary">
-              {result.decisions.description}
+              {result.observation_only
+                ? `未过晋级门槛${result.champion.gate_reasons?.length ? `：${result.champion.gate_reasons.join('；')}` : '，缺样本外证据'}。这份策略不会出现在公开策略列表，也不能挂监控。`
+                : result.decisions.description}
             </p>
             <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] text-secondary sm:grid-cols-3">
               <span>入场分：{result.decisions.params.entry_score}</span>
@@ -312,6 +366,21 @@ export function MarketAwareDialog() {
                   {result.champion.directions[name] === 'high' ? ' 越高越好' : ' 越低越好'}
                 </span>
               ))}
+            </div>
+          </section>
+        )}
+
+        {runId && miningResult.data && (
+          <section className="overflow-hidden rounded-btn border border-border bg-base/60">
+            <SectionTitle icon={LAB_ICONS.funnel} title="挖掘过程" note="从因子全集到过门槛候选" />
+            <Funnel auto={autoScreening} result={miningResult.data} />
+            <div className="border-t border-border">
+              <SectionTitle icon={LAB_ICONS.candidates} title="候选结构" note="束搜索与遗传搜索同池竞争" />
+              <CandidateBoard candidates={miningResult.data.candidates} />
+            </div>
+            <div className="border-t border-border">
+              <SectionTitle icon={LAB_ICONS.folds} title="逐折证据" note="训练窗 / 测试窗 / 跳过原因" />
+              <FoldLedger result={miningResult.data} />
             </div>
           </section>
         )}
@@ -353,7 +422,7 @@ export function MarketAwareDialog() {
                   className={cn(
                     'flex gap-2',
                     entry.level === 'error' ? 'text-danger'
-                      : entry.level === 'ok' ? 'text-success'
+                      : entry.level === 'ok' ? 'text-accent'
                         : 'text-secondary',
                   )}
                 >
@@ -385,7 +454,10 @@ export function MarketAwareDialog() {
           </button>
           <button
             type="button"
-            onClick={() => startMarketAwareGeneration(facts?.sector?.pool?.symbols ?? null)}
+            onClick={() => startMarketAwareGeneration(
+              facts?.sector?.pool?.symbols ?? null,
+              effectiveAvailability,
+            )}
             disabled={
               running ||
               !canMine ||

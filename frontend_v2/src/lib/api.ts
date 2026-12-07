@@ -1974,11 +1974,16 @@ export interface MarketAwareDecisions {
 export interface MarketAwareBuildResult {
   ok: boolean
   strategy_id: string
+  /** 无折级证据时的兜底产物: 未过晋级门槛, 仅供观察, 不可发布 / 挂监控。 */
+  observation_only?: boolean
   champion: {
     run_id: string
     signature: string
     name: string
     score: number | null
+    observation_only?: boolean
+    /** 未过门槛的具体原因 (中文由后端门槛口径给出, 原样展示) */
+    gate_reasons?: string[]
     factors: Record<string, number>
     directions: Record<string, 'high' | 'low'>
     provenance: {
@@ -2101,6 +2106,8 @@ export interface MiningCandidateRow {
   skipped_folds?: number | null
   promoted_candidate_id?: string | null
   published_strategy_id?: string | null
+  /** 产出该候选的搜索器。历史工件没有这一列。 */
+  selector?: 'beam' | 'ga' | null
   gate?: MiningCandidateGate | null
   folds?: MiningFoldRow[]
 }

@@ -8,7 +8,7 @@
  * - AI 合并阶段来自后端 NDJSON 阶段流 (/strategies/market-aware/build)。
  */
 import { useSyncExternalStore } from 'react'
-import { api, type MarketAwareBuildResult, type MarketDimension } from './api'
+import { api, type MarketAwareBuildResult, type MarketDimension, type MiningAvailability, type MiningBudgetProfile } from './api'
 import { cnHms } from './cnDate'
 import { getMiningTask, startAutoMining, subscribeMiningTask } from './miningTask'
 
@@ -33,10 +33,16 @@ export interface MarketAwareState {
   dimensions: MarketDimension[]
   /** 本轮开始时刻 (毫秒), 用于显示已用时 */
   startedAt: number | null
+  /** 本轮挖掘档位 —— 由可用性预检决定, 不写死 */
+  budgetProfile: MiningBudgetProfile
+  /** 本轮挖掘的 run id —— 弹窗据此读漏斗/候选/逐折证据, 不认全局任务 */
+  runId: string | null
 }
 
 export const MARKET_AWARE_WINDOW_DAYS = 120
-const MINING_PROFILE = 'exploratory'
+/** 档位优先级: 越靠前越严。balanced 的 confidence=standard, 才够门槛发布;
+ *  exploratory 的 confidence=low, 候选永远过不了发布门槛。 */
+export const MINING_PROFILE_ORDER: MiningBudgetProfile[] = ['balanced', 'exploratory']
 
 let state: MarketAwareState = {
   open: false,
@@ -49,6 +55,8 @@ let state: MarketAwareState = {
   assetType: 'stock',
   dimensions: ['market'],
   startedAt: null,
+  budgetProfile: 'exploratory',
+  runId: null,
 }
 
 const listeners = new Set<() => void>()
@@ -93,7 +101,13 @@ async function runBuild(runId: string, assetType: 'stock' | 'etf', dimensions: M
         return
       } else if (event.type === 'done') {
         set({ phase: 'done', result: event.result })
-        log(`策略已生成：${event.result.decisions.name || event.result.strategy_id}`, 'ok')
+        const label = event.result.decisions.name || event.result.strategy_id
+        log(
+          event.result.observation_only
+            ? `策略已生成（观察级，未过门槛）：${label}`
+            : `策略已生成：${label}`,
+          'ok',
+        )
       }
     }
   } catch (error) {
@@ -113,7 +127,10 @@ subscribeMiningTask(() => {
     lastProgressLabel = label
     log(label)
   }
-  if (task.runId && !pendingRunId) pendingRunId = task.runId
+  if (task.runId && !pendingRunId) {
+    pendingRunId = task.runId
+    set({ runId: pendingRunId })
+  }
   if (!pendingRunId) {
     // 还没创建 run: 筛选阶段直接失败 (无达标因子)
     if (!task.isPending && task.error) {
@@ -181,10 +198,30 @@ export function toggleMarketAwareDimension(id: MarketDimension) {
   set({ dimensions })
 }
 
+/** 从可用性预检结果决定档位: 严档能跑就用严档, 跑不了再退。 */
+export function pickMiningProfile(
+  availability: Pick<MiningAvailability, 'eligible' | 'outer_folds' | 'required_outer_folds'> | undefined,
+): MiningBudgetProfile {
+  if (!availability?.eligible) return 'exploratory'
+  for (const profile of MINING_PROFILE_ORDER) {
+    // balanced/strict 要求至少 required_outer_folds 个外层折, 预检按同一公式算过
+    if (profile === 'exploratory' || availability.outer_folds >= availability.required_outer_folds) {
+      return profile
+    }
+  }
+  return 'exploratory'
+}
+
+
 /** 发起一轮市场感知生成 (挖掘 → AI 合并 → 落盘)。 */
-export function startMarketAwareGeneration(symbols?: string[] | null) {
+export function startMarketAwareGeneration(
+  symbols?: string[] | null,
+  availability?: Pick<MiningAvailability, 'eligible' | 'outer_folds' | 'required_outer_folds'>,
+) {
   const assetType = state.assetType
   const dimensions = state.dimensions
+  // 手动指定过档位就用它; 否则按预检结果选 (拿不到预检时退回最宽松档)
+  const budgetProfile = availability ? pickMiningProfile(availability) : state.budgetProfile
   pendingRunId = null
   buildStarted = false
   lastProgressLabel = ''
@@ -196,12 +233,14 @@ export function startMarketAwareGeneration(symbols?: string[] | null) {
     result: null,
     error: null,
     startedAt: Date.now(),
+    budgetProfile,
+    runId: null,
   })
-  log('开始挖掘因子组合')
+  log(`开始挖掘因子组合（${budgetProfile} 档）`)
   ownRunStarted = true
   void startAutoMining({
     asset_type: assetType,
-    budget_profile: MINING_PROFILE,
+    budget_profile: budgetProfile,
     symbols: dimensions.includes('sector') ? symbols ?? null : null,
   })
 }

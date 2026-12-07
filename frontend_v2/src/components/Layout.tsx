@@ -98,7 +98,7 @@ type CoreIndex = (typeof CORE_INDEXES)[number]
  */
 const NAV_GROUPS: ReadonlyArray<{ name: string; paths: ReadonlyArray<string> }> = [
   { name: '每日', paths: ['/', '/watchlist'] },
-  { name: '研究', paths: ['/screener', '/factors', '/backtest', '/stock-analysis', '/signals', '/experts'] },
+  { name: '研究', paths: ['/screener', '/factors', '/backtest', '/strategy-lab', '/stock-analysis', '/signals', '/experts'] },
   { name: '市场', paths: ['/regime', '/indices', '/limit-ladder', '/industry-analysis', '/concept-analysis', '/abnormal'] },
   { name: '交易', paths: ['/paper', '/lots', '/monitor', '/review', '/financials'] },
   { name: '系统', paths: ['/data', '/settings'] },
