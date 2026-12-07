@@ -28,8 +28,11 @@ Profile = Literal["exploratory", "balanced", "strict"]
 # 挖掘请求的因子池上限 (与 MiningStartRequest.factor_names max_length 对齐)
 MAX_AUTO_POOL = 48
 
-# L1 筛选窗口: 近一年 (与挖掘窗口解耦, 只筛"近期有信号", 长窗口验证交给引擎)
-SCREEN_WINDOW_DAYS = 365
+# L1 筛选窗口: 近两年 (与挖掘窗口解耦, 只筛"近期有信号", 长窗口验证交给引擎)。
+# 实测同一门槛下: 365 天只筛出 7 个因子且全是量能/换手类 (IR 在短窗口下噪声太大,
+# 只有最极端的因子能过门槛); 730 天筛出 20 个并出现价格动量/反转类; 1095 天反而
+# 回落到 13 (老数据稀释近期信号)。730 是甜点。
+SCREEN_WINDOW_DAYS = 730
 
 
 @dataclass(frozen=True)

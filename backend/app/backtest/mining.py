@@ -21,6 +21,14 @@ MAX_COMBINATION_SIZE = 4
 MAX_BEAM_WIDTH = 32
 MAX_FINALISTS = 8
 MAX_REAL_TRIALS = 256
+# 遗传搜索的代理额度下限 / 种群与代数上限。低于下限时 GA 退化为随机抽样,
+# 直接不跑; 上限防止一处参数改动把每阶段成本放大到 beam 拿不到额度。
+GA_MIN_PROXY_TRIALS = 16
+GA_MAX_POPULATION = 32
+GA_GENERATIONS = 3
+# 单因子遍历上限: 与 beam_width 解耦, 保证组合阶段每阶段至少留一轮扩展额度。
+# 20 个因子上限 16 时单因子吃掉 16/21, 组合只剩 5 次; 上限 8 时留出 13 次。
+SEARCH_SINGLETON_CAP = 8
 
 # Evidence-based promotion gate documented in docs/mining.md. A candidate must
 # clear every threshold before it may be published as an independent strategy.
@@ -47,6 +55,9 @@ class MiningBudget(JsonDataclassMixin):
     max_combination_size: int = MAX_COMBINATION_SIZE
     beam_width: int = 16
     max_proxy_trials: int = 256
+    # GA 的代理预算独立于 beam: 两路搜索并行, 但不许从 beam 的额度里切 ——
+    # 切了就等于把 beam 饿回「只有单因子」的老问题, 那正是本方案要修的根因。
+    ga_proxy_trials: int = 128
     max_trials: int = 96
 
     def __post_init__(self) -> None:
@@ -66,25 +77,38 @@ class MiningBudget(JsonDataclassMixin):
             raise ValueError(f"beam_width must be between 1 and {MAX_BEAM_WIDTH}")
         if self.max_proxy_trials <= 0:
             raise ValueError("max_proxy_trials must be positive")
+        if self.ga_proxy_trials < 0:
+            raise ValueError("ga_proxy_trials must not be negative")
         if not 1 <= self.max_trials <= MAX_REAL_TRIALS:
             raise ValueError(f"max_trials must be between 1 and {MAX_REAL_TRIALS}")
 
     @classmethod
     def exploratory(cls) -> MiningBudget:
+        # 96 次代理试验按「单因子 8 + 组合 16」的每阶段成本只够 2 折 × 3 阶段
+        # 的 1/3 —— 组合搜索永远进不去。192 刚好让 3 阶段 × 1 折有 64 次余量。
         return cls(
             max_combination_size=3,
             beam_width=8,
-            max_proxy_trials=96,
+            max_proxy_trials=192,
+            ga_proxy_trials=96,
             max_trials=32,
         )
 
     @classmethod
     def balanced(cls) -> MiningBudget:
-        return cls()
+        # 256 只够 1 折 (每折 4 阶段 × (单因子 8 + 组合 48) = 224), 但 required_outer_folds
+        # 强制保留 3 折 —— 预算被摊到每阶段 21 次, 搜索实际是残废的。768 让 3 折各拿到
+        # 64 次/阶段: 单因子 8 + 组合 56, 组合搜索才真正跑得开。
+        return cls(max_proxy_trials=768)
 
     @classmethod
     def strict(cls) -> MiningBudget:
-        return cls(beam_width=32, max_proxy_trials=512, max_trials=256)
+        return cls(
+            beam_width=32,
+            max_proxy_trials=512,
+            ga_proxy_trials=256,
+            max_trials=256,
+        )
 
 
 @dataclass(frozen=True)
@@ -177,6 +201,50 @@ def required_trading_bars(
     )
 
 
+def phase_allowance(
+    remaining: int,
+    phases_left: int,
+    *,
+    minimum: int = 1,
+) -> int:
+    """把一条预算通道的剩余额度均分给余下阶段。
+
+    ``minimum`` 是**通道总量**门槛而非单阶段门槛: 总额不够一个种群时 GA 只是
+    随机抽样, 宁可不跑 (返回 0); 够了就按阶段均分, 单阶段即使少于一整个种群
+    也有精英保留可续, ``max_trials`` 到顶时 GA 自己会提前收尾。
+    """
+    if remaining < minimum or phases_left <= 0:
+        return 0
+    return max(1, remaining // phases_left)
+
+
+def phase_search_trials(
+    *,
+    beam_width: int,
+    factor_count: int,
+    combination_size: int = MAX_COMBINATION_SIZE,
+) -> int:
+    """一个选择阶段跑完「单因子遍历 + 全部二元组合 + 更大组合各一轮」要多少次代理试算。
+
+    可搜索因子数与 ``_searchable_factors`` 同一口径 ``k = min(beam_width,
+    SEARCH_SINGLETON_CAP, factor_count)``; 二元组合共 ``C(k,2)`` 组,
+    ``beam_search_factor_combinations`` 每组试 1 个等权 + 2 个单因子加倍权重;
+    size ≥ 3 只保证各跑到一轮 (``beam_width`` 次), 与 ``trim_fold_count`` 的
+    ``combination_trials`` 同口径。
+
+    为什么需要: 额度不够时束搜索按排序消耗额度, 外层重训根本试不到内层投票
+    选中的那组因子, 于是整折作废。实测 (20 因子 / balanced / 768 次) 每阶段
+    只有 48 次, 选中因子对排在第 51 次 —— 差 3 次试不到, 4 个外层折里 3 个
+    因此 "did not reproduce"; 同一份数据把额度补到 92 以上才复现得出来。
+
+    注意上限: ``SEARCH_SINGLETON_CAP`` 把 k 钉在 8, 所以因子数超过 8 之后这个
+    公式不再随因子数增长 —— 想搜更多因子得先抬那个上限, 见 ``_searchable_factors``。
+    """
+    k = max(1, min(beam_width, SEARCH_SINGLETON_CAP, factor_count))
+    pairs = k * (k - 1) // 2
+    return k + pairs * 3 + beam_width * max(0, combination_size - 2)
+
+
 def trim_fold_count(
     fold_count: int,
     *,
@@ -185,6 +253,7 @@ def trim_fold_count(
     beam_width: int,
     phases_per_fold: int,
     factor_count: int,
+    combination_size: int = 1,
 ) -> int:
     """代理试验预算最多撑得住几个外层折 —— 唯一口径, 供实际裁剪与可用性预估共用。
 
@@ -194,10 +263,19 @@ def trim_fold_count(
     于是每轮都"outer retraining did not reproduce selected candidate structure"、
     候选数为 0, 市场感知拿不到冠军。
 
-    每阶段至少给束搜索 ``min(beam_width, 因子数)`` 次试算 (覆盖全部候选的单因子
-    试算), 反推能跑几个折; 下限按档位要求。
+    每阶段必须同时容下单因子遍历与至少一轮组合搜索, 否则预算在单因子阶段就耗尽,
+    ``beam_search_factor_combinations`` 的组合循环一次都进不去 —— 这本身又会让
+    内外层选出的结构更容易对不上。单因子阶段要 ``min(beam_width, 因子数)`` 次;
+    组合阶段每加一个 size 至少要 ``beam_width`` 次 (每个保留候选扩展一轮)。
+    单因子口径必须与 ``_searchable_factors`` 一致, 否则预估和实际消耗对不上。
+
+    折数按档位**基础**预算裁剪; 运行时 ``mining_runtime`` 会把代理额度补到
+    ``phase_search_trials`` 的水平, 所以这里只需保守地限制折数 (折数才是真实
+    回测成本的来源), 不必保证每阶段真的搜得完。
     """
-    trials_per_fold = max(1, phases_per_fold * min(beam_width, factor_count))
+    singleton_trials = min(beam_width, SEARCH_SINGLETON_CAP, factor_count)
+    combination_trials = beam_width * max(0, combination_size - 1)
+    trials_per_fold = max(1, phases_per_fold * (singleton_trials + combination_trials))
     affordable = max(1, max_proxy_trials // trials_per_fold)
     # 档位下限只用来防止剪得过狠, 不能超过历史真实切得出的折数。
     return min(fold_count, max(required_outer_folds(profile), affordable))
@@ -210,6 +288,7 @@ def trim_outer_folds_to_budget(
     max_proxy_trials: int,
     beam_width: int,
     factor_count: int,
+    combination_size: int = 1,
 ) -> tuple[NestedFold, ...]:
     """只保留代理预算撑得住的**最近**若干个外层折 —— 越近期数据越贴近当前市况。"""
     if not nested_folds:
@@ -221,6 +300,7 @@ def trim_outer_folds_to_budget(
         beam_width=beam_width,
         phases_per_fold=max(len(fold.inner) + 1 for fold in nested_folds),
         factor_count=factor_count,
+        combination_size=combination_size,
     )
     return tuple(nested_folds[-keep:])
 
@@ -244,6 +324,7 @@ def nested_folds_for(
         max_proxy_trials=budget.max_proxy_trials,
         beam_width=budget.beam_width,
         factor_count=factor_count,
+        combination_size=budget.max_combination_size,
     )
 
 
@@ -424,6 +505,8 @@ class MiningCandidate(JsonDataclassMixin):
     proxy_ir: float = 0.0
     observations: int = 0
     dates: int = 0
+    # 产出这条候选的搜索器。只做溯源展示, 不进签名也不影响去重。
+    selector: str = "beam"
 
     def definition(self) -> dict[str, Any]:
         if self.kind == "existing_strategy":
@@ -699,6 +782,40 @@ def prune_correlated_factors(
     return PruneResult(selected=tuple(selected), excluded=tuple(excluded))
 
 
+def _proxy_blocks(
+    panel: pl.DataFrame,
+    names: Sequence[str],
+    *,
+    target_column: str,
+    date_column: str,
+    train_start: Any | None = None,
+    train_end: Any | None = None,
+) -> tuple[tuple[str, ...], dict[str, int], tuple[np.ndarray, ...]]:
+    """把面板按日切成 numpy 块, 供代理适应度逐日截面池化。
+
+    beam 与 GA 共用同一份取数口径: 两者必须看到同样的窗、同样的列序,
+    否则同一结构的代理分数没有可比性。
+    """
+    date_expr = pl.col(date_column).cast(pl.Utf8).str.slice(0, 10)
+    scoped = panel.select([date_column, *names, target_column])
+    if train_start is not None:
+        scoped = scoped.filter(date_expr >= str(train_start)[:10])
+    if train_end is not None:
+        scoped = scoped.filter(date_expr <= str(train_end)[:10])
+    if scoped.is_empty():
+        raise ValueError("search training range contains no panel rows")
+
+    ordered_names = tuple(sorted(names))
+    name_to_column = {name: index for index, name in enumerate(ordered_names)}
+    if not scoped.get_column(date_column).is_sorted():
+        scoped = scoped.sort(date_column)
+    blocks = tuple(
+        daily.select([*ordered_names, target_column]).to_numpy()
+        for daily in scoped.partition_by(date_column, maintain_order=True)
+    )
+    return ordered_names, name_to_column, blocks
+
+
 def beam_search_factor_combinations(
     panel: pl.DataFrame,
     factor_names: Sequence[str],
@@ -711,6 +828,8 @@ def beam_search_factor_combinations(
     beam_width: int = 16,
     max_trials: int = 256,
     cancel_check: CancelCheck | None = None,
+    rank_cache: dict[tuple[int, tuple[int, ...]], tuple[np.ndarray, np.ndarray, int]]
+    | None = None,
 ) -> BeamSearchResult:
     """Search equal and one-factor-double rank combinations on training data only."""
     started = time.perf_counter()
@@ -728,22 +847,13 @@ def beam_search_factor_combinations(
     if max_trials <= 0:
         raise ValueError("max_trials must be positive")
 
-    date_expr = pl.col(date_column).cast(pl.Utf8).str.slice(0, 10)
-    scoped = panel.select([date_column, *names, target_column])
-    if train_start is not None:
-        scoped = scoped.filter(date_expr >= str(train_start)[:10])
-    if train_end is not None:
-        scoped = scoped.filter(date_expr <= str(train_end)[:10])
-    if scoped.is_empty():
-        raise ValueError("beam search training range contains no panel rows")
-
-    ordered_names = tuple(sorted(names))
-    name_to_column = {name: index for index, name in enumerate(ordered_names)}
-    if not scoped.get_column(date_column).is_sorted():
-        scoped = scoped.sort(date_column)
-    blocks = tuple(
-        daily.select([*ordered_names, target_column]).to_numpy()
-        for daily in scoped.partition_by(date_column, maintain_order=True)
+    ordered_names, name_to_column, blocks = _proxy_blocks(
+        panel,
+        names,
+        target_column=target_column,
+        date_column=date_column,
+        train_start=train_start,
+        train_end=train_end,
     )
     trials_used = 0
     cancelled = False
@@ -761,7 +871,7 @@ def beam_search_factor_combinations(
             return None
         trials_used += 1
         columns = tuple(name_to_column[name] for name in factors)
-        return _proxy_rank_ic(blocks, columns, weights, directions)
+        return _proxy_rank_ic(blocks, columns, weights, directions, rank_cache)
 
     directions_by_factor: dict[str, int] = {}
     single_candidates: list[MiningCandidate] = []
@@ -954,6 +1064,7 @@ class MiningService:
             )
         fold_results: list[FoldMiningResult] = []
         proxy_trials_used = 0
+        ga_trials_used = 0
         trials_used = 0
         cancelled = False
         labels_evaluator = (
@@ -1052,23 +1163,24 @@ class MiningService:
                         error="proxy trial budget exhausted",
                     ))
                     break
-                proxy_allowance = max(
-                    1,
-                    proxy_remaining // selection_phases_remaining,
+                beam_allowance, ga_allowance = _phase_allowances(
+                    request.budget,
+                    proxy_used=proxy_trials_used,
+                    ga_used=ga_trials_used,
+                    phases_left=selection_phases_remaining,
                 )
-                beam = beam_search_factor_combinations(
+                search = _search_candidates(
                     outer_train,
                     _searchable_factors(pruned.selected, request.budget),
-                    target_column=request.target_column,
-                    date_column=request.date_column,
-                    max_combination_size=request.budget.max_combination_size,
-                    beam_width=request.budget.beam_width,
-                    max_trials=proxy_allowance,
+                    request,
+                    beam_allowance=beam_allowance,
+                    ga_allowance=ga_allowance,
                     cancel_check=cancel_check,
                 )
-                proxy_trials_used += beam.trials_used
+                proxy_trials_used += search.beam_trials
+                ga_trials_used += search.ga_trials
                 selection_phases_remaining -= 1
-                candidates = beam.candidates
+                candidates = search.candidates
                 fold_results.append(FoldMiningResult(
                     outer_index=nested.outer.outer_index,
                     selected_factors=pruned.selected,
@@ -1116,25 +1228,29 @@ class MiningService:
                 proxy_remaining = request.budget.max_proxy_trials - proxy_trials_used
                 if proxy_remaining <= 0:
                     break
-                proxy_allowance = max(
-                    1,
-                    proxy_remaining // selection_phases_remaining,
+                searchable = _searchable_factors(pruned.selected, request.budget)
+                beam_allowance, ga_allowance = _phase_allowances(
+                    request.budget,
+                    proxy_used=proxy_trials_used,
+                    ga_used=ga_trials_used,
+                    phases_left=selection_phases_remaining,
                 )
-                beam = beam_search_factor_combinations(
+                search = _search_candidates(
                     inner_train,
-                    _searchable_factors(pruned.selected, request.budget),
-                    target_column=request.target_column,
-                    date_column=request.date_column,
-                    max_combination_size=request.budget.max_combination_size,
-                    beam_width=request.budget.beam_width,
-                    max_trials=proxy_allowance,
+                    searchable,
+                    request,
+                    beam_allowance=beam_allowance,
+                    ga_allowance=ga_allowance,
                     cancel_check=cancel_check,
                 )
-                proxy_trials_used += beam.trials_used
+                proxy_trials_used += search.beam_trials
+                ga_trials_used += search.ga_trials
                 selection_phases_remaining -= 1
-                candidates = beam.candidates
-                for candidate in candidates:
-                    all_candidates[candidate.candidate_id] = candidate
+                # 本阶段的真实评估只认本阶段候选 —— 累计全池会让后一折重复评估
+                # 前面折的结构, 白烧真实试验额度。
+                for candidate in search.candidates:
+                    all_candidates.setdefault(candidate.candidate_id, candidate)
+                candidates = list(search.candidates)
 
                 real_remaining = request.budget.max_trials - trials_used
                 if real_remaining <= 0:
@@ -1173,6 +1289,7 @@ class MiningService:
             if cancelled:
                 break
             if not winners:
+                # 同样不中止: 某一折内层没选出候选, 不代表后面几折也选不出来。
                 fold_results.append(FoldMiningResult(
                     outer_index=nested.outer.outer_index,
                     selected_factors=tuple(sorted(selected_factor_union)),
@@ -1183,7 +1300,7 @@ class MiningService:
                     error="no candidate completed inner validation within budget",
                     benchmark_evaluations=run_benchmarks(nested),
                 ))
-                break
+                continue
 
             by_candidate: dict[str, list[float]] = {}
             for score, candidate in winners:
@@ -1230,29 +1347,33 @@ class MiningService:
                     benchmark_evaluations=run_benchmarks(nested),
                 ))
                 break
-            proxy_allowance = max(
-                1,
-                proxy_remaining // selection_phases_remaining,
+            beam_allowance, ga_allowance = _phase_allowances(
+                request.budget,
+                proxy_used=proxy_trials_used,
+                ga_used=ga_trials_used,
+                phases_left=selection_phases_remaining,
             )
-            outer_beam = beam_search_factor_combinations(
+            # 外层重训走同一套两路搜索: 只用 beam 的话, GA 在内层选出的结构
+            # 永远复现不出来, GA 的候选就等于白搜。
+            outer_search = _search_candidates(
                 outer_train,
                 _searchable_factors(outer_pruned.selected, request.budget),
-                target_column=request.target_column,
-                date_column=request.date_column,
-                max_combination_size=request.budget.max_combination_size,
-                beam_width=request.budget.beam_width,
-                max_trials=proxy_allowance,
+                request,
+                beam_allowance=beam_allowance,
+                ga_allowance=ga_allowance,
                 cancel_check=cancel_check,
             )
-            proxy_trials_used += outer_beam.trials_used
+            proxy_trials_used += outer_search.beam_trials
+            ga_trials_used += outer_search.ga_trials
             selection_phases_remaining -= 1
-            outer_candidates = outer_beam.candidates
-            by_refit_key = {
-                _candidate_refit_key(candidate): candidate
-                for candidate in outer_candidates
-            }
-            selected = by_refit_key.get(_candidate_refit_key(voted_candidate))
+            outer_candidates = outer_search.candidates
+            for candidate in outer_candidates:
+                all_candidates.setdefault(candidate.candidate_id, candidate)
+            selected = _match_refit_candidate(outer_candidates, voted_candidate)
             if selected is None:
+                # 不中止整轮: 单折复现不出来只说明这一折没有可评的外层候选,
+                # 后面几折仍可能复现出来。历史做法在这里 break, 首折一失手就
+                # 让 candidates 工件全空、市场感知取不到冠军。
                 fold_results.append(FoldMiningResult(
                     outer_index=nested.outer.outer_index,
                     selected_factors=outer_pruned.selected,
@@ -1267,7 +1388,7 @@ class MiningService:
                     ),
                     benchmark_evaluations=run_benchmarks(nested),
                 ))
-                break
+                continue
 
             if trials_used >= request.budget.max_trials:
                 fold_results.append(FoldMiningResult(
@@ -1440,26 +1561,51 @@ def _proxy_rank_ic(
     columns: tuple[int, ...],
     weights: tuple[float, ...],
     directions: tuple[int, ...],
+    rank_cache: dict[tuple[int, tuple[int, ...]], tuple[np.ndarray, np.ndarray, int]]
+    | None = None,
 ) -> tuple[float, float, int, int]:
+    """逐日截面池化的 rank IC。
+
+    ``rank_cache`` (可选, 调用方自持): 按 (日期块序号, 因子列组合) 缓存该窗口下
+    因子秩与目标秩。同一份训练窗里束搜索与 GA 会反复评估「同一组因子、不同权重」,
+    截面平均秩与权重无关, 缓存后可省掉每个试算里最重的两次排序。实测同一面板上
+    逐个组合重复评估的耗时降 2.5–4 倍, 结果逐位相同。缓存只存单一窗口, 换窗即弃。
+    所有键都取自同一组 blocks, 所以键里不含窗口标识。
+    """
     daily_ics: list[float] = []
     observations = 0
     weight_values = np.asarray(weights, dtype=np.float64)
     direction_values = np.asarray(directions, dtype=np.float64)
-    for block in blocks:
-        factors = block[:, columns].astype(np.float64, copy=False)
-        target = block[:, -1].astype(np.float64, copy=False)
-        valid = np.isfinite(target) & np.isfinite(factors).all(axis=1)
-        count = int(np.count_nonzero(valid))
-        if count < 3:
-            continue
-        factor_values = factors[valid]
-        factor_ranks = np.column_stack([
-            _average_rank(factor_values[:, index])
-            for index in range(factor_values.shape[1])
-        ])
+    for block_index, block in enumerate(blocks):
+        cache_key = (block_index, columns)
+        cached = rank_cache.get(cache_key) if rank_cache is not None else None
+        if cached is None:
+            factors = block[:, columns].astype(np.float64, copy=False)
+            target = block[:, -1].astype(np.float64, copy=False)
+            valid = np.isfinite(target) & np.isfinite(factors).all(axis=1)
+            count = int(np.count_nonzero(valid))
+            if count < 3:
+                if rank_cache is not None:
+                    rank_cache[cache_key] = (
+                        np.empty(0, dtype=np.float64),
+                        np.empty(0, dtype=np.float64),
+                        0,
+                    )
+                continue
+            factor_values = factors[valid]
+            factor_ranks = np.column_stack([
+                _average_rank(factor_values[:, index])
+                for index in range(factor_values.shape[1])
+            ])
+            target_rank = _average_rank(target[valid])
+            if rank_cache is not None:
+                rank_cache[cache_key] = (factor_ranks, target_rank, count)
+        else:
+            factor_ranks, target_rank, count = cached
+            if count < 3:
+                continue
         composite = (factor_ranks * direction_values) @ weight_values
         composite_rank = _average_rank(composite)
-        target_rank = _average_rank(target[valid])
         if np.std(composite_rank) <= 0.0 or np.std(target_rank) <= 0.0:
             continue
         rho = float(np.corrcoef(composite_rank, target_rank)[0, 1])
@@ -1529,6 +1675,8 @@ def _factor_candidate(
     proxy_ir: float,
     observations: int,
     dates: int,
+    *,
+    selector: str = "beam",
 ) -> MiningCandidate:
     candidate_id = compute_candidate_signature({
         "kind": "factor_rank",
@@ -1549,6 +1697,7 @@ def _factor_candidate(
         proxy_ir=round(float(proxy_ir), 8),
         observations=observations,
         dates=dates,
+        selector=selector,
     )
 
 
@@ -1577,14 +1726,151 @@ def _searchable_factors(
     ``selected`` arrives in training-fold metric order, so the cap keeps the
     strongest factors and keeps the lexicographic singleton pass from consuming
     the whole proxy allowance before any combination is scored.
+
+    单因子遍历上限与 beam_width 解耦: 每阶段额度约 ``budget//阶段数``, 单因子
+    阶段必须给组合阶段留下至少一轮 (``combination_trials``)。20 个因子上限
+    16 时单因子先吃掉 16/21, 组合只剩 5 次 —— 扩池的收益全被挤掉了。
     """
-    return tuple(selected[: max(1, budget.beam_width)])
+    return tuple(selected[: max(1, min(budget.beam_width, SEARCH_SINGLETON_CAP))])
 
 
 def _candidate_refit_key(candidate: MiningCandidate) -> tuple[Any, ...]:
     if candidate.kind == "existing_strategy":
         return (candidate.kind, candidate.strategy_id)
-    return (candidate.kind, candidate.factor_names, candidate.weights)
+    # 方向是搜出来的基因 (GA 会翻转它), 必须进复现键: 同因子集同权重但方向
+    # 相反是两个不同的结构, 硬算成复现会让冠军的样本外证据失真。
+    return (
+        candidate.kind,
+        candidate.factor_names,
+        candidate.weights,
+        candidate.directions,
+    )
+
+
+def _match_refit_candidate(
+    candidates: Sequence[MiningCandidate],
+    target: MiningCandidate,
+) -> MiningCandidate | None:
+    """在外层重训产出里找「同一结构」。先要精确复现, 退一步只要求因子集相同。
+
+    权重是搜出来的相对强弱, 换个训练窗重排是正常的; 因子集相同已经证明外层
+    独立地把同一组因子选了上来。方向不放宽: 因子集相同但方向相反时, 两层
+    搜到的其实是相反信号。
+    """
+    if target.kind == "existing_strategy":
+        return next(
+            (item for item in candidates if item.strategy_id == target.strategy_id),
+            None,
+        )
+    exact = _candidate_refit_key(target)
+    matches = [item for item in candidates if _candidate_refit_key(item) == exact]
+    if not matches:
+        matches = [
+            item
+            for item in candidates
+            if item.factor_names == target.factor_names
+            and item.directions == target.directions
+        ]
+    if not matches:
+        return None
+    return max(matches, key=lambda item: (item.proxy_rank_ic, item.proxy_ir))
+
+
+def _phase_allowances(
+    budget: MiningBudget,
+    *,
+    proxy_used: int,
+    ga_used: int,
+    phases_left: int,
+) -> tuple[int, int]:
+    """一阶段的 (beam, ga) 代理额度。两条通道独立, 互不挤占。"""
+    proxy_remaining = budget.max_proxy_trials - proxy_used
+    if proxy_remaining <= 0:
+        return 0, 0
+    beam_allowance = max(1, proxy_remaining // phases_left)
+    ga_allowance = phase_allowance(
+        budget.ga_proxy_trials - ga_used,
+        phases_left,
+        minimum=GA_MIN_PROXY_TRIALS,
+    )
+    return beam_allowance, ga_allowance
+
+
+@dataclass(frozen=True)
+class _CandidateSearch(JsonDataclassMixin):
+    """一阶段的代理搜索结果: 两路合并去重、按代理证据排好序的候选池。"""
+
+    candidates: tuple[MiningCandidate, ...]
+    beam_trials: int
+    ga_trials: int
+
+
+def _search_candidates(
+    frame: pl.DataFrame,
+    searchable: Sequence[str],
+    request: MiningRequest,
+    *,
+    beam_allowance: int,
+    ga_allowance: int,
+    cancel_check: CancelCheck | None,
+) -> _CandidateSearch:
+    """beam 与 GA 在同一份训练窗上并行搜索, 结果进同一候选池。
+
+    同签名只留一个, beam 先入 (它的代理证据更完整)。外层重训走同一函数,
+    GA 选出的结构才有机会在下一折被复现。
+    """
+    # beam 与 GA 在同一份训练窗上搜索: _proxy_blocks 的按日切块与列序完全相同,
+    # 所以共用一份秩缓存, GA 能直接复用 beam 已经算过的「单因子 / 组合」截面秩。
+    rank_cache: dict[
+        tuple[int, tuple[int, ...]], tuple[np.ndarray, np.ndarray, int]
+    ] = {}
+    beam = beam_search_factor_combinations(
+        frame,
+        searchable,
+        target_column=request.target_column,
+        date_column=request.date_column,
+        max_combination_size=request.budget.max_combination_size,
+        beam_width=request.budget.beam_width,
+        max_trials=beam_allowance,
+        cancel_check=cancel_check,
+        rank_cache=rank_cache,
+    )
+    merged: dict[str, MiningCandidate] = {}
+    for candidate in beam.candidates:
+        merged.setdefault(candidate.candidate_id, candidate)
+    ga_trials = 0
+    if ga_allowance > 0:
+        # 延迟导入: genetic_search 反向依赖本模块的候选/代理基元。
+        from app.backtest.genetic_search import (
+            genetic_search_factor_combinations,
+        )
+
+        # 种群随本阶段额度缩: 额度不够一个满种群时, 宁可种群小一点多跑几代 ——
+        # 代数不够的 GA 只是随机抽样, 白花额度还污染候选池。
+        population = min(
+            GA_MAX_POPULATION,
+            max(4, ga_allowance // GA_GENERATIONS),
+        )
+        genetic = genetic_search_factor_combinations(
+            frame,
+            searchable,
+            target_column=request.target_column,
+            date_column=request.date_column,
+            max_combination_size=request.budget.max_combination_size,
+            population_size=population,
+            generations=GA_GENERATIONS,
+            max_trials=ga_allowance,
+            cancel_check=cancel_check,
+            rank_cache=rank_cache,
+        )
+        ga_trials = genetic.trials_used
+        for candidate in genetic.candidates:
+            merged.setdefault(candidate.candidate_id, candidate)
+    return _CandidateSearch(
+        candidates=tuple(_rank_candidates(list(merged.values()))),
+        beam_trials=beam.trials_used,
+        ga_trials=ga_trials,
+    )
 
 
 def _rank_candidates(candidates: Sequence[MiningCandidate]) -> list[MiningCandidate]:

@@ -132,6 +132,7 @@ def mining_availability(
         beam_width=budget.beam_width,
         phases_per_fold=inner_fold_count(config) + 1,
         factor_count=MAX_MINING_FACTORS,
+        combination_size=budget.max_combination_size,
     )
     return MiningAvailability(
         asset_type=asset_type,

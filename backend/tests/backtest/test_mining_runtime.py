@@ -518,6 +518,7 @@ def _two_factor_champion(weights=(1.0, 1.0)):
         candidate_id = "sig-original"
         kind = "factor_rank"
         factor_names = ("f1", "f2")
+        selector = "beam"
 
         @staticmethod
         def definition():

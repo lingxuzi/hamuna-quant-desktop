@@ -250,6 +250,137 @@ def test_champion_from_run_rejects_unknown_run(tmp_path: Path) -> None:
         champion_from_run(store, "missing")
 
 
+def _write_candidates(store: MiningRunStore, rows: dict) -> None:
+    store.create(
+        {
+            "factor_names": ["turnover_rate", "rsi_14"],
+            "strategy_ids": [],
+            "asset_type": "stock",
+            "start": "2025-01-01",
+            "end": "2026-01-09",
+            "budget_profile": "exploratory",
+            "commission_pct": 0.0002,
+            "stamp_tax_pct": 0.0005,
+            "slippage_bps": 5.0,
+        },
+        {"generation": "test"},
+        run_id="run-obs",
+    )
+    pl.DataFrame(rows, schema_overrides={
+        "strategy_id": pl.String,
+        "promoted_candidate_id": pl.String,
+        "published_strategy_id": pl.String,
+    }).write_parquet(store.artifact_path("run-obs", "candidates"))
+    store.register_artifact("run-obs", "candidates")
+
+
+def test_champion_from_run_marks_evidence_free_candidate_as_observation(tmp_path: Path) -> None:
+    """零候选兜底产物没有折级证据 → 诚实降级成观察级, 不能伪装成冠军。"""
+    store = MiningRunStore(tmp_path)
+    definition = {
+        "kind": "factor_rank",
+        "factor_names": ["turnover_rate", "rsi_14"],
+        "scoring": {"turnover_rate": 1.0, "rsi_14": 2.0},
+        "directions": {"turnover_rate": "high", "rsi_14": "low"},
+    }
+    _write_candidates(store, {
+        "signature": [compute_candidate_signature(definition)],
+        "name": ["兜底结构"],
+        "kind": ["factor_combination"],
+        "factor_names_json": [json.dumps(definition["factor_names"])],
+        "strategy_id": [None],
+        "definition_json": [json.dumps(definition, sort_keys=True)],
+        "regime_state": ["overall"],
+        "score": [None],
+        "oos_return": [None],
+        "oos_sharpe": [None],
+        "oos_max_drawdown": [None],
+        "oos_positive_fold_ratio": [None],
+        "oos_n_trades": [None],
+        "confidence": [None],
+        "valid_folds": [0],
+        "skipped_folds": [4],
+        "promoted_candidate_id": [None],
+        "published_strategy_id": [None],
+    })
+
+    champion = champion_from_run(store, "run-obs")
+    assert champion["observation_only"] is True
+    assert champion["score"] is None
+
+
+def _gate_rows(**overrides):
+    definition = {
+        "kind": "factor_rank",
+        "factor_names": ["turnover_rate", "rsi_14"],
+        "scoring": {"turnover_rate": 1.0, "rsi_14": 2.0},
+        "directions": {"turnover_rate": "high", "rsi_14": "low"},
+    }
+    rows = {
+        "signature": [compute_candidate_signature(definition)],
+        "name": ["结构"],
+        "kind": ["factor_combination"],
+        "factor_names_json": [json.dumps(definition["factor_names"])],
+        "strategy_id": [None],
+        "definition_json": [json.dumps(definition, sort_keys=True)],
+        "regime_state": ["overall"],
+        "score": [0.9],
+        "oos_return": [0.08],
+        "oos_sharpe": [0.9],
+        "oos_max_drawdown": [-0.12],
+        "oos_positive_fold_ratio": [1.0],
+        "oos_n_trades": [70],
+        "confidence": ["standard"],
+        "valid_folds": [3],
+        "skipped_folds": [0],
+        "promoted_candidate_id": [None],
+        "published_strategy_id": [None],
+    }
+    rows.update(overrides)
+    return rows
+
+
+def test_champion_from_run_marks_gate_failing_candidate_as_observation(tmp_path: Path) -> None:
+    """有折级证据但过不了晋级门槛的冠军同样不可发布 —— 提前降级, 别等发布时撞墙。"""
+    store = MiningRunStore(tmp_path)
+    _write_candidates(store, _gate_rows(
+        score=[0.4], oos_sharpe=[0.2], oos_max_drawdown=[-0.3],
+        oos_positive_fold_ratio=[0.5], oos_n_trades=[20], valid_folds=[1],
+    ))
+
+    champion = champion_from_run(store, "run-obs")
+    assert champion["observation_only"] is True
+    assert champion["score"] == 0.4
+    assert champion["gate_reasons"]
+
+
+def test_champion_from_run_keeps_gate_passing_candidate(tmp_path: Path) -> None:
+    """过门槛的冠军照常按可发布处理。"""
+    store = MiningRunStore(tmp_path)
+    _write_candidates(store, _gate_rows())
+
+    champion = champion_from_run(store, "run-obs")
+    assert champion["observation_only"] is False
+    assert champion["gate_reasons"] == []
+
+
+def test_observation_only_render_sets_research_only_and_obs_id() -> None:
+    source = render_market_aware_strategy(
+        {"name": "兜底结构", "factors": FACTORS, "directions": DIRECTIONS},
+        {
+            "name": "观察草稿",
+            "description": "",
+            "params": {"entry_score": 70.0, "exit_score": 40.0, "top_rank": 20},
+            "basic_filter": {},
+            "risk": {"stop_loss": -0.05, "max_hold_days": 12},
+        },
+        strategy_id="custom_obs_market_aware_abc",
+        asset_type="stock",
+        observation_only=True,
+    )
+    assert "'research_only': True" in source
+
+
 # ── 提示词 ──
 
 def test_build_messages_contains_facts_and_factor_pool() -> None:

@@ -43,6 +43,7 @@ from app.backtest.mining import (
     compute_rank_correlation,
     generate_nested_folds,
     nested_folds_for,
+    phase_search_trials,
     required_outer_folds,
     required_trading_bars,
     validation_config_for_profile,
@@ -50,6 +51,7 @@ from app.backtest.mining import (
 from app.backtest.robust_optimizer import robust_score
 from app.backtest.strategy import (
     BacktestResultPolicy,
+    PreparedMatrixBacktest,
     ResolvedFeaturePlan,
     StrategyBacktestConfig,
     StrategyBacktestService,
@@ -71,7 +73,18 @@ from app.strategy.engine import StrategyEngine
 ProgressCallback = Callable[[dict[str, Any]], None]
 CancelCheck = Callable[[], bool] | Any
 _PROFILE_NAMES = frozenset({"exploratory", "balanced", "strict"})
-_MINING_MATRIX_CACHE_BYTES = 32 * 1024 * 1024
+# 派生信号缓存的预算必须装得下单个「折窗口」的 float32 特征矩阵:
+# 千万行全窗面板上, 一个特征是 ~42MB、bool mask 是 ~12MB; 32MB 会让大于
+# max_item_bytes 的结果被拒收 (_skipped++), 缓存形同虚设 —— 这正是精调
+# 8 变体 × 3 折只算一次却退化成每次重算的原因。
+# 折窗口只有全窗的 1/N, 精调又只调冠军的 2-4 个因子; 128MB 足够装下一折
+# 的全部特征 + 掩码, 同时不给 worker 峰值加太多 (worker 已有数百 MB 矩阵)。
+_MINING_MATRIX_CACHE_BYTES = 128 * 1024 * 1024
+# prepared 复用上限 1: 缓存 key 里的 market token 来自 prepared 自己的切片视图,
+# 跨折/跨 regime 的切片都是新对象、新 token, 缓存条目本来就不可能命中。
+# 唯一有效的复用是「同一折、同一 regime、仅权重不同」的精调变体 —— 它们共用一个
+# prepared, 派生信号只算一次。留 1 份即可, 内存不翻倍。
+_EVALUATOR_PREPARED_LRU = 1
 _RESULT_POLICY = BacktestResultPolicy(
     required_stats=frozenset({"total_return", "sharpe", "max_drawdown", "n_trades"}),
     include_monte_carlo=False,
@@ -173,6 +186,14 @@ class MatcherCandidateEvaluator:
         self.cancel_check = cancel_check
         self.backtest_count = 0
         self.peak_compute_cache_bytes = 0
+        # prepared 复用: 矩阵签名不含 params (见 _matrix_prepare_signature)。
+        # 同一测试窗 + 同一 overrides/regime 下, 精调的每个权重变体给出的
+        # prepared 只差 params 驱动的打分, 而派生信号 (截面百分位/排名) 与权重
+        # 无关 —— 全部命中同一个 compute_cache. 每次 evaluate_test 重建再 close
+        # 等于把精调 8 变体 × 3 折的派生计算从「一次」变成「八次」, 全窗口复验
+        # 更要在 1200 万行面板上重算两遍。按签名缓存后整段精调只算一次。
+        self._prepared: dict[tuple, PreparedMatrixBacktest] = {}
+        self._prepared_order: list[tuple] = []
 
     def evaluate_candidate(
         self,
@@ -222,24 +243,17 @@ class MatcherCandidateEvaluator:
                 date.fromisoformat(labels[-1]),
                 regime_state,
             )
-            prepared = self.service.prepare_matrix_optimization(
-                [config],
-                matrix_cache_max_bytes=_MINING_MATRIX_CACHE_BYTES,
-                market_data_override=self.base_market,
+            prepared = self._prepared_for(config)
+            result = self.service.run(
+                config,
+                cancel_event=self.cancel_check,
+                prepared=prepared,
+                result_policy=_RESULT_POLICY,
             )
-            try:
-                result = self.service.run(
-                    config,
-                    cancel_event=self.cancel_check,
-                    prepared=prepared,
-                    result_policy=_RESULT_POLICY,
-                )
-                self.peak_compute_cache_bytes = max(
-                    self.peak_compute_cache_bytes,
-                    prepared.compute_cache.snapshot()["peak_bytes"],
-                )
-            finally:
-                prepared.compute_cache.close()
+            self.peak_compute_cache_bytes = max(
+                self.peak_compute_cache_bytes,
+                prepared.compute_cache.snapshot()["peak_bytes"],
+            )
             self.backtest_count += 1
             if result.error:
                 return CandidateEvaluation(score=None, error=result.error)
@@ -257,6 +271,40 @@ class MatcherCandidateEvaluator:
             return CandidateEvaluation(score=score, metrics=metrics)
         except (OSError, ValueError, TypeError) as exc:
             return CandidateEvaluation(score=None, error=str(exc))
+
+    def _prepared_for(self, config: StrategyBacktestConfig) -> PreparedMatrixBacktest:
+        """按矩阵签名复用 prepared; 派生信号缓存跨权重变体共享。
+
+        签名不含 params, 所以精调各变体 (同一折、仅权重不同) 命中同一个 prepared。
+        上限 1 份: 缓存条目绑定 prepared 自己的切片视图 token, 跨折不可能命中,
+        同时驻留多份只会白占内存。
+        """
+        signature = self.service._matrix_prepare_signature(config)
+        cached = self._prepared.get(signature)
+        if cached is not None:
+            self._prepared_order.remove(signature)
+            self._prepared_order.append(signature)
+            return cached
+        prepared = self.service.prepare_matrix_optimization(
+            [config],
+            matrix_cache_max_bytes=_MINING_MATRIX_CACHE_BYTES,
+            market_data_override=self.base_market,
+        )
+        self._prepared[signature] = prepared
+        self._prepared_order.append(signature)
+        while len(self._prepared_order) > _EVALUATOR_PREPARED_LRU:
+            evicted = self._prepared_order.pop(0)
+            stale = self._prepared.pop(evicted, None)
+            if stale is not None:
+                stale.compute_cache.close()
+        return prepared
+
+    def close(self) -> None:
+        """释放所有复用的 prepared; run 结束后必须调用, 否则 compute_cache 泄漏。"""
+        for prepared in self._prepared.values():
+            prepared.compute_cache.close()
+        self._prepared.clear()
+        self._prepared_order.clear()
 
     def _backtest_config(
         self,
@@ -615,51 +663,56 @@ def run_mining_runtime(
     emit({"phase": "search", "label": "嵌套样本外搜索", "done": 0, "total": 1})
     start_phase()
     search_started = time.perf_counter()
-    result = MiningService().run(
-        panel,
-        request.mining_request,
-        metric_provider=metric_provider,
-        evaluator=evaluator,
-        cancel_check=cancel_check,
-    )
-    phase_ms["search"] = round((time.perf_counter() - search_started) * 1000.0, 3)
-    finish_phase("search")
-    if result.cancelled:
-        raise MiningRuntimeCancelledError("mining cancelled")
-    emit({
-        "phase": "search",
-        "label": "候选搜索完成",
-        "done": 1,
-        "total": 1,
-        "proxy_trials": result.proxy_trials_used,
-        "real_trials": result.trials_used,
-    })
-
-    _raise_if_cancelled(cancel_check)
-    start_phase()
-    artifact_started = time.perf_counter()
-    emit({"phase": "artifacts", "label": "写入研究结果", "done": 0, "total": 4})
-    artifact_frames, refinement_summary = _build_artifacts(
-        panel,
-        request,
-        result,
-        metric_provider,
-        evaluator,
-        cancel_check,
-    )
-    for done, (name, frame) in enumerate(artifact_frames.items(), start=1):
-        _raise_if_cancelled(cancel_check)
-        path = store.artifact_path(request.run_id, name)  # type: ignore[arg-type]
-        _atomic_write_parquet(frame, path)
-        store.register_artifact(request.run_id, name)  # type: ignore[arg-type]
+    # prepared 复用只在本次 run 有效; 派生信号缓存是最大一块常驻内存。
+    # 放在 finally: 搜索/写工件任一阶段抛错或取消都要立即归还, 而不是等 worker 退出。
+    try:
+        result = MiningService().run(
+            panel,
+            request.mining_request,
+            metric_provider=metric_provider,
+            evaluator=evaluator,
+            cancel_check=cancel_check,
+        )
+        phase_ms["search"] = round((time.perf_counter() - search_started) * 1000.0, 3)
+        finish_phase("search")
+        if result.cancelled:
+            raise MiningRuntimeCancelledError("mining cancelled")
         emit({
-            "phase": "artifacts",
-            "label": f"已写入 {name}",
-            "done": done,
-            "total": 4,
+            "phase": "search",
+            "label": "候选搜索完成",
+            "done": 1,
+            "total": 1,
+            "proxy_trials": result.proxy_trials_used,
+            "real_trials": result.trials_used,
         })
-    phase_ms["artifacts"] = round((time.perf_counter() - artifact_started) * 1000.0, 3)
-    finish_phase("artifacts")
+
+        _raise_if_cancelled(cancel_check)
+        start_phase()
+        artifact_started = time.perf_counter()
+        emit({"phase": "artifacts", "label": "写入研究结果", "done": 0, "total": 4})
+        artifact_frames, refinement_summary = _build_artifacts(
+            panel,
+            request,
+            result,
+            metric_provider,
+            evaluator,
+            cancel_check,
+        )
+        for done, (name, frame) in enumerate(artifact_frames.items(), start=1):
+            _raise_if_cancelled(cancel_check)
+            path = store.artifact_path(request.run_id, name)  # type: ignore[arg-type]
+            _atomic_write_parquet(frame, path)
+            store.register_artifact(request.run_id, name)  # type: ignore[arg-type]
+            emit({
+                "phase": "artifacts",
+                "label": f"已写入 {name}",
+                "done": done,
+                "total": 4,
+            })
+        phase_ms["artifacts"] = round((time.perf_counter() - artifact_started) * 1000.0, 3)
+        finish_phase("artifacts")
+    finally:
+        evaluator.close()
 
     folds = artifact_frames["folds"]
     candidates = artifact_frames["candidates"]
@@ -913,7 +966,29 @@ def _decode_runtime_request(
     reserved_regime_trials = 3 * len(nested) if request.get("require_regime", True) else 0
     real_trials = max(len(nested) + 1, budget.max_trials - reserved_regime_trials)
     real_trials = min(real_trials, budget.max_trials)
-    budget = replace(budget, max_trials=real_trials)
+    # 折数已按档位基础预算裁好 (与 preflight 同一口径, 不动), 这里只把代理额度
+    # 补到「每个选择阶段都跑得完二元组合」。代理试算远比真实回测便宜, 折数才是
+    # 成本来源; 额度不足时外层重训试不到内层投票选中的因子, 整折作废
+    # (见 phase_search_trials 的实测数字)。
+    selection_phases = sum(len(fold.inner) + 1 for fold in nested)
+    # 每阶段再多留 1 次: ``_budget_exhausted`` 用 ``>=`` 判定, 额度贴着精确成本
+    # 时会把「刚好搜完」误标成「预算耗尽」, 状态与 UI 都会变味。
+    budget = replace(
+        budget,
+        max_trials=real_trials,
+        max_proxy_trials=max(
+            budget.max_proxy_trials,
+            selection_phases
+            * (
+                phase_search_trials(
+                    beam_width=budget.beam_width,
+                    factor_count=len(factor_names),
+                    combination_size=budget.max_combination_size,
+                )
+                + 1
+            ),
+        ),
+    )
     correlation_threshold = _bounded_float(
         request.get("correlation_threshold", 0.75),
         "correlation_threshold",
@@ -1205,7 +1280,20 @@ def _build_artifacts(
         winner_by_id.values(),
         overall_rows,
         limit=request.max_finalists,
-    ) + [benchmark_by_id[cid] for cid in sorted(benchmark_by_id)]
+    )
+    # 零冠军兜底: 每折都没复现出可评候选时, 上面只剩基准策略, candidates 工件
+    # 里没有任何因子组合, 市场感知直接报「挖不到」。改取「有测试窗证据的候选」
+    # (含复现失败折的 outer 候选) 继续往下写: 它们证据不足, 过不了晋级门槛,
+    # 但足以作为观察级草稿的基因来源 —— 宁可给用户一份可看的, 不是空手。
+    if not ranked_candidates:
+        ranked_candidates = _rank_artifact_candidates(
+            candidate_by_id.values(),
+            overall_rows,
+            limit=request.max_finalists,
+        )
+    ranked_candidates = ranked_candidates + [
+        benchmark_by_id[cid] for cid in sorted(benchmark_by_id)
+    ]
     refined_rows, refinement_summary = _refine_champion_weights(
         panel,
         request,
@@ -1260,6 +1348,7 @@ def _build_artifacts(
             "skipped_folds": len(rows) - len(successful),
             "promoted_candidate_id": None,
             "published_strategy_id": None,
+            "selector": candidate.selector,
         })
         # P2b: 原冠军行落盘后紧随其精调变体 (若产出); 冠军取自 ranked[:1], 必在循环内
         for refined_row in refined_after.pop(candidate.candidate_id, []):
@@ -1506,16 +1595,20 @@ def _refine_champion_weights(
     if n_trials > remaining:
         return [], None
 
-    fold_results: dict[tuple[float, ...], list[dict[str, Any] | None]] = {}
-    for ratios in all_variants:
-        _raise_if_cancelled(cancel_check)
-        definition = _weighted_definition(champion, ratios)
-        per_fold: list[dict[str, Any] | None] = []
-        for labels in test_label_sets:
+    # 折在外、变体在内: 矩阵签名只随折变 (不含 params), 一折的全部权重变体共用
+    # 同一个 prepared。反过来 (变体在外) 每换一个变体就要切折、切签名,
+    # LRU 上限 2 在 3 折上会次次抖动, 派生信号一次都命中不了。
+    fold_results: dict[tuple[float, ...], list[dict[str, Any] | None]] = {
+        ratios: [None] * len(test_label_sets) for ratios in all_variants
+    }
+    for fold_index, labels in enumerate(test_label_sets):
+        fold_panel = _panel_for_dates(panel, labels)
+        for ratios in all_variants:
+            _raise_if_cancelled(cancel_check)
             evaluation = evaluator.evaluate_test(
-                _panel_for_dates(panel, labels), definition
+                fold_panel, _weighted_definition(champion, ratios)
             )
-            per_fold.append(
+            fold_results[ratios][fold_index] = (
                 None
                 if evaluation.error is not None
                 else {
@@ -1525,7 +1618,6 @@ def _refine_champion_weights(
                     for key in ("total_return", "sharpe", "max_drawdown", "n_trades")
                 }
             )
-        fold_results[ratios] = per_fold
 
     def _variant_robust(ratios: tuple[float, ...]) -> float:
         scores = [
@@ -1629,6 +1721,7 @@ def _refine_champion_weights(
         "skipped_folds": len(folds) - len(successful),
         "promoted_candidate_id": None,
         "published_strategy_id": None,
+        "selector": champion.selector,
     }
     summary["applied"] = True
     return [row], summary
@@ -1710,6 +1803,7 @@ def _empty_candidates_frame() -> pl.DataFrame:
         "skipped_folds": pl.Int64,
         "promoted_candidate_id": pl.Utf8,
         "published_strategy_id": pl.Utf8,
+        "selector": pl.Utf8,
     })
 
 

@@ -17,6 +17,9 @@ from app.backtest.mining import (
     MiningRequest,
     MiningService,
     NestedValidationConfig,
+    SEARCH_SINGLETON_CAP,
+    _factor_candidate,
+    _match_refit_candidate,
     _searchable_factors,
     beam_search_factor_combinations,
     compute_rank_correlation,
@@ -635,7 +638,9 @@ def test_outer_refit_fails_when_selected_factor_structure_is_missing():
     )
 
     fold = result.folds[0]
-    assert len(evaluator.calls) == 2
+    # 每阶段真实评估上界是 real_allowance (≤MAX_FINALISTS), 具体条数取决于
+    # 候选池大小 —— beam 与 GA 并列后同折可能有 2 个以上候选, 不能钉死条数。
+    assert len(evaluator.calls) >= 2
     assert fold.selected_candidate_id is None
     assert fold.outer_evaluation is None
     assert fold.error == "outer retraining did not reproduce selected candidate structure"
@@ -751,7 +756,9 @@ def test_small_real_allowance_evaluates_factor_and_finalists_stay_capped():
     assert evaluator.calls[0][2]["kind"] == "factor_rank"
     finalists = result.folds[0].candidates
     assert all(candidate.kind == "factor_rank" for candidate in finalists)
-    assert len(finalists) == 2
+    # 候选池条数取决于两个搜索器各自搜出多少结构; 真实评估次数由 real_allowance
+    # 卡死 (上面已断言只有 1 次), 候选池本身不钉条数。
+    assert len(finalists) >= 2
     assert result.folds[0].selected_candidate_id is not None
 
 
@@ -869,15 +876,15 @@ def test_benchmarks_run_even_when_factor_track_fails_on_a_fold():
         evaluator=_FailingEvaluator(),
     )
 
-    assert len(result.folds) == 1
-    fold = result.folds[0]
-    assert fold.error == "no candidate completed inner validation within budget"
-    assert fold.selected_candidate_id is None
-    assert [candidate_id for candidate_id, _ in fold.benchmark_evaluations] == [
-        "strategy:alpha"
-    ]
-    benchmark = fold.benchmark_evaluations[0][1]
-    assert benchmark.error == "backtest exploded"
+    assert result.folds, "单折失败不再中止整轮, 后续折仍要跑完"
+    for fold in result.folds:
+        assert fold.error == "no candidate completed inner validation within budget"
+        assert fold.selected_candidate_id is None
+        assert [candidate_id for candidate_id, _ in fold.benchmark_evaluations] == [
+            "strategy:alpha"
+        ]
+        benchmark = fold.benchmark_evaluations[0][1]
+        assert benchmark.error == "backtest exploded"
 
 
 def test_outer_folds_are_trimmed_so_every_phase_covers_the_candidate_pool():
@@ -905,13 +912,18 @@ def test_outer_folds_are_trimmed_so_every_phase_covers_the_candidate_pool():
     kept = trim_outer_folds_to_budget(
         folds,
         profile="exploratory",
-        max_proxy_trials=96,
+        max_proxy_trials=MiningBudget.exploratory().max_proxy_trials,
         beam_width=12,
         factor_count=12,
+        combination_size=3,
     )
 
     phases = sum(len(fold.inner) + 1 for fold in kept)
-    assert 96 // phases >= 12, "每阶段必须能试满 12 个候选因子"
+    # 每阶段额度 = 单因子遍历 min(beam_width, SEARCH_SINGLETON_CAP)=8
+    #             + 组合搜索 beam_width×(size-1)=12×2=24 → 32
+    assert (
+        MiningBudget.exploratory().max_proxy_trials // phases >= 32
+    ), "每阶段必须同时容下单因子遍历与组合搜索"
     assert len(kept) < len(folds)
     # 保留的是最近的折 (越贴近当前市况), 不是最早的
     assert kept[-1] == folds[-1]
@@ -1007,10 +1019,29 @@ def test_fold_trimming_never_reports_more_folds_than_history_allows():
     ) == 2
 
 
-def test_searchable_factors_are_capped_by_beam_width():
-    budget = MiningBudget(beam_width=3)
-    assert _searchable_factors(("a", "b", "c", "d", "e"), budget) == ("a", "b", "c")
+def test_refit_falls_back_to_same_factor_set_when_weights_differ():
+    """外层重训换个训练窗后权重重排是正常的, 不该当成"复现失败"整轮作废。"""
+    voted = _factor_candidate(("a", "b"), (1.0, 1.0), (1, 1), 0.05, 0.2, 100, 20)
+    reweighted = _factor_candidate(("a", "b"), (2.0, 1.0), (1, 1), 0.04, 0.3, 100, 20)
+    unrelated = _factor_candidate(("a", "c"), (1.0, 1.0), (1, 1), 0.09, 0.9, 100, 20)
+
+    assert _match_refit_candidate([unrelated], voted) is None
+    assert _match_refit_candidate([reweighted], voted) is reweighted
+    # 精确复现优先于同因子集
+    exact = _factor_candidate(("a", "b"), (1.0, 1.0), (1, 1), 0.01, 0.1, 100, 20)
+    assert _match_refit_candidate([reweighted, exact], voted) is exact
+
+
+def test_searchable_factors_are_capped_by_beam_width_and_singleton_cap():
+    """单因子上限取 beam_width 与 SEARCH_SINGLETON_CAP 的较小者:
+    后者保证组合阶段不会被单因子遍历吃光额度。"""
+    assert _searchable_factors(("a", "b", "c", "d", "e"), MiningBudget(beam_width=3)) == (
+        "a", "b", "c",
+    )
     assert _searchable_factors(("a",), MiningBudget(beam_width=8)) == ("a",)
+    # beam_width 远大于单因子上限时, 按 SEARCH_SINGLETON_CAP 截断
+    wide = tuple(f"f{index}" for index in range(20))
+    assert len(_searchable_factors(wide, MiningBudget(beam_width=16))) == SEARCH_SINGLETON_CAP
 
 
 def test_beam_search_only_receives_capped_factor_inputs():

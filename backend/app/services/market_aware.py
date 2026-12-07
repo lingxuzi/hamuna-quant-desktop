@@ -16,6 +16,7 @@ from typing import Any
 
 import polars as pl
 
+from app.backtest.mining import evaluate_candidate_gate
 from app.services.market_facts import DEFAULT_WINDOW_DAYS, build_market_facts
 from app.strategy import market_plan
 from app.strategy.factor_rank_render import render_factor_rank_strategy
@@ -42,15 +43,32 @@ def champion_from_run(run_store, run_id: str) -> dict[str, Any]:
     )
     if frame.is_empty():
         raise ValueError("该挖掘任务没有因子组合类候选, 无法合并为因子排名策略")
-    row = frame.sort("score", descending=True).row(0, named=True)
+    # nulls_last 是关键: 有 OOS 证据的候选排前, 证伪不了的自然垫底。
+    row = frame.sort("score", descending=True, nulls_last=True).row(0, named=True)
     definition = json.loads(row["definition_json"])
     names = list(definition["factor_names"])
     summary = run_store.read_summary(run_id) or {}
+    # 没有任何折级证据 (score/valid_folds 为空) 的结构不是冠军, 只是「唯一还能用的」:
+    # 产物按观察级落盘, 不进公开列表、不可发布、不可挂监控。
+    # 有证据但过不了晋级门槛的同样不能发布 (publish 端点会按同一门槛拒绝),
+    # 提前标成观察级, 免得用户点发布才撞墙。
+    gate = evaluate_candidate_gate(
+        confidence=row.get("confidence"),
+        valid_folds=row.get("valid_folds"),
+        positive_fold_ratio=row.get("oos_positive_fold_ratio"),
+        sharpe=row.get("oos_sharpe"),
+        max_drawdown=row.get("oos_max_drawdown"),
+        n_trades=row.get("oos_n_trades"),
+        worst_fold_sharpe=row.get("oos_worst_sharpe"),
+    )
+    observation_only = not gate.qualified
     return {
         "run_id": run_id,
         "signature": row["signature"],
         "name": row["name"],
         "score": _finite(row["score"]),
+        "observation_only": observation_only,
+        "gate_reasons": list(gate.reasons),
         "factors": {name: float(definition["scoring"][name]) for name in names},
         "directions": {name: definition["directions"][name] for name in names},
         "provenance": {
@@ -84,7 +102,10 @@ def validate_decisions(decisions: dict, factors: dict[str, float]) -> dict:
     return decisions
 
 
-def new_market_aware_id() -> str:
+def new_market_aware_id(*, observation_only: bool = False) -> str:
+    # custom_ 前缀是落盘校验的硬要求; 观察级再嵌一段 obs_, 供删除端点放行识别。
+    if observation_only:
+        return f"custom_obs_market_aware_{uuid.uuid4().hex[:12]}"
     return f"custom_market_aware_{uuid.uuid4().hex[:12]}"
 
 
@@ -94,6 +115,7 @@ def render_market_aware_strategy(
     *,
     strategy_id: str,
     asset_type: str,
+    observation_only: bool = False,
 ) -> str:
     name = decisions.get("name") or f"市场感知·{champion['name']}"
     description = decisions.get("description") or "由近 120 天市场事实与挖掘冠军因子池合并生成"
@@ -110,6 +132,7 @@ def render_market_aware_strategy(
         stop_loss=decisions["risk"]["stop_loss"],
         max_hold_days=decisions["risk"]["max_hold_days"],
         provenance=champion.get("provenance"),
+        research_only=observation_only,
         docstring="市场感知因子排名策略: 挖掘冠军因子池 + 近 120 天市场事实决定的参数。",
     )
 
@@ -138,9 +161,14 @@ def build_strategy(
         market_plan.parse_and_validate(ai_text, factors=champion["factors"]),
         champion["factors"],
     )
-    strategy_id = new_market_aware_id()
+    observation_only = bool(champion.get("observation_only"))
+    strategy_id = new_market_aware_id(observation_only=observation_only)
     source = render_market_aware_strategy(
-        champion, decisions, strategy_id=strategy_id, asset_type=asset_type
+        champion,
+        decisions,
+        strategy_id=strategy_id,
+        asset_type=asset_type,
+        observation_only=observation_only,
     )
     return {
         "strategy_id": strategy_id,
@@ -148,6 +176,7 @@ def build_strategy(
         "champion": champion,
         "decisions": decisions,
         "facts": facts,
+        "observation_only": observation_only,
     }
 
 
@@ -213,10 +242,19 @@ async def build_market_aware_stream(
             market_plan.parse_and_validate(text, factors=champion["factors"]),
             champion["factors"],
         )
-        yield _stage("render", "渲染因子排名策略源码")
-        strategy_id = new_market_aware_id()
+        observation_only = bool(champion.get("observation_only"))
+        yield _stage(
+            "render",
+            "渲染观察级策略源码（未过晋级门槛）" if observation_only
+            else "渲染因子排名策略源码",
+        )
+        strategy_id = new_market_aware_id(observation_only=observation_only)
         source = render_market_aware_strategy(
-            champion, decisions, strategy_id=strategy_id, asset_type=asset_type
+            champion,
+            decisions,
+            strategy_id=strategy_id,
+            asset_type=asset_type,
+            observation_only=observation_only,
         )
         yield _stage("save", "落盘并自检策略")
         await persist(source, strategy_id, decisions)
@@ -232,6 +270,7 @@ async def build_market_aware_stream(
             "champion": champion,
             "decisions": decisions,
             "facts": facts,
+            "observation_only": observation_only,
         },
     }
 

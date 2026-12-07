@@ -35,8 +35,10 @@ _FACTOR_IDS = frozenset(str(item["id"]) for item in FACTOR_COLUMNS)
 _FACTOR_DEFINITION_FIELDS = frozenset({"kind", "factor_names", "scoring", "directions"})
 _EXISTING_DEFINITION_FIELDS = frozenset({"kind", "strategy_id"})
 _BACKLINK_FIELDS = frozenset({"promoted_candidate_id", "published_strategy_id"})
-# mining-v3 新增列: v2 历史工件缺失时不拒读 (按产出时口径放行), 只在存在时校验类型
-_OPTIONAL_ARTIFACT_COLUMNS = frozenset({"oos_worst_sharpe"})
+# 历史工件缺失时不拒读 (按产出时口径放行), 只在存在时校验类型:
+#   oos_worst_sharpe — mining-v3 新增
+#   selector         — GA 并入候选池后新增, 纯溯源展示列
+_OPTIONAL_ARTIFACT_COLUMNS = frozenset({"oos_worst_sharpe", "selector"})
 _PUBLISHED_PREFIX = "mined_factor_"
 _STRATEGY_ID_PATTERN = re.compile(r"^mined_factor_[A-Za-z0-9_-]{1,49}$")
 _ARTIFACT_SCHEMA = {
@@ -59,6 +61,7 @@ _ARTIFACT_SCHEMA = {
     "skipped_folds": pl.Int64,
     "promoted_candidate_id": pl.String,
     "published_strategy_id": pl.String,
+    "selector": pl.String,
 }
 _LOCK = threading.RLock()
 logger = logging.getLogger(__name__)

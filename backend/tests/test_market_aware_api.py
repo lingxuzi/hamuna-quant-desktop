@@ -156,3 +156,37 @@ def test_build_stream_reports_error_event(client: TestClient, monkeypatch) -> No
     events = [json.loads(line) for line in response.text.splitlines() if line.strip()]
     assert events[-1]["type"] == "error"
     assert "模型不可用" in events[-1]["message"]
+
+
+def test_build_stream_marks_observation_only_result(client: TestClient, monkeypatch) -> None:
+    """零候选兜底: 无折级证据的冠军要落成观察级 (custom_obs_ 前缀 + 观察级阶段文案)。"""
+    class _FakeStore:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def get(self, run_id):
+            return {"run_id": run_id, "artifacts": {}}
+
+    async def _fake_ai(messages, **kwargs):
+        yield '{"name":"兜底草稿","params":{"entry_score":70,"exit_score":40,'
+        yield '"top_rank":20},"risk":{"stop_loss":-0.05,"max_hold_days":10}}'
+
+    champion = {**_CHAMPION, "score": None, "observation_only": True}
+    monkeypatch.setattr("app.services.mining_jobs.MiningRunStore", _FakeStore)
+    monkeypatch.setattr("app.services.market_facts.build_market_facts", lambda *a, **k: _FACTS)
+    monkeypatch.setattr("app.services.market_aware.champion_from_run", lambda *a, **k: champion)
+    monkeypatch.setattr("app.services.ai_provider.stream_ai_text", _fake_ai)
+    monkeypatch.setattr(strategy_api, "_get_engine", lambda request: object())
+    monkeypatch.setattr(strategy_api, "save_strategy_code_core", lambda *a, **k: {})
+    monkeypatch.setattr(strategy_api, "_invalidate_strategy_runtime", lambda request: None)
+
+    response = client.post("/api/strategies/market-aware/build", json={
+        "run_id": "run-1", "dimensions": ["market"], "asset_type": "stock", "window_days": 120,
+    })
+    assert response.status_code == 200
+    events = [json.loads(line) for line in response.text.splitlines() if line.strip()]
+    result = events[-1]["result"]
+    assert result["observation_only"] is True
+    assert result["strategy_id"].startswith("custom_obs_")
+    labels = [e["label"] for e in events if e["type"] == "stage"]
+    assert any("观察级" in label for label in labels)
