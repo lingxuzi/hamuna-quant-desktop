@@ -148,3 +148,58 @@ def test_pair_from_the_field_case_is_reachable_within_one_phase():
     assert phase_search_trials(beam_width=12, factor_count=20, combination_size=4) == 116
     # 768 次摊到 16 个阶段是 48 次, 不够; 补到 116×16=1856 才够
     assert 768 // 16 < 116 <= (1856 // 16)
+
+
+def test_outer_fold_cap_survives_proxy_top_up():
+    """抬升代理额度后折数必须不变 —— 否则真实额度按旧折数预留, 尾部折全饿死。
+
+    现场 (2026-12-07 真实 run): exploratory / 8 因子 / 组合 2, 基础额度 192 裁出
+    6 折、按 6 折预留 14 次真实回测; 额度抬到 1104 后重算成 13 折, 12 个内层阶段
+    吃掉 12 次, 只剩 2 折拿得到外层证据, 门禁要求至少 2 折刚好卡在边缘, 且每个
+    尾部折都写 "real trial budget exhausted before cross-fold evaluation"。
+    """
+    from dataclasses import replace
+
+    from app.backtest.mining import nested_folds_for, validation_config_for_profile
+
+    labels = [f"T{index:05d}" for index in range(1024)]
+    budget = replace(
+        MiningBudget.exploratory(), max_combination_size=2, beam_width=8
+    )
+    config = validation_config_for_profile("exploratory")
+    base = nested_folds_for(labels, config, profile="exploratory",
+                            budget=budget, factor_count=8)
+    assert len(base) > 1
+
+    phases = sum(len(fold.inner) + 1 for fold in base)
+    topped_up = replace(
+        budget,
+        outer_fold_cap=len(base),
+        max_proxy_trials=max(
+            budget.max_proxy_trials,
+            phases * (phase_search_trials(
+                beam_width=8, factor_count=8, combination_size=2,
+            ) + 1),
+        ),
+    )
+    assert topped_up.max_proxy_trials > budget.max_proxy_trials
+    after = nested_folds_for(labels, config, profile="exploratory",
+                             budget=topped_up, factor_count=8)
+    assert len(after) == len(base)
+    # 同一个尾折 (最近的那份), 不是重新切出来的别的窗口
+    assert after[-1].outer.test_end == base[-1].outer.test_end
+
+
+def test_outer_fold_cap_zero_means_derive_from_proxy_budget():
+    """未钉上限时 (运行前 / preflight) 仍按代理额度推导, 行为不变。"""
+    from app.backtest.mining import nested_folds_for, validation_config_for_profile
+
+    labels = [f"T{index:05d}" for index in range(1024)]
+    config = validation_config_for_profile("exploratory")
+    inflated = MiningBudget(max_proxy_trials=100000, max_combination_size=2, beam_width=8)
+    assert inflated.outer_fold_cap == 0
+    a = nested_folds_for(labels, config, profile="exploratory",
+                         budget=inflated, factor_count=8)
+    b = nested_folds_for(labels, config, profile="exploratory",
+                         budget=inflated, factor_count=8)
+    assert len(a) == len(b)

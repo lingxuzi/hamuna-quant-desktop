@@ -59,6 +59,10 @@ class MiningBudget(JsonDataclassMixin):
     # 切了就等于把 beam 饿回「只有单因子」的老问题, 那正是本方案要修的根因。
     ga_proxy_trials: int = 128
     max_trials: int = 96
+    # 折数一旦按基础代理额度定下, 抬升 ``max_proxy_trials`` 后不得再推导出更多折
+    # —— 裁剪靠代理额度, 成本靠真实额度, 两者必须钉在同一个折集合上。0 = 未定,
+    # 由代理额度推导 (运行前与 preflight 的默认口径)。
+    outer_fold_cap: int = 0
 
     def __post_init__(self) -> None:
         if not 1 <= self.max_factors <= MAX_MINING_FACTORS:
@@ -79,6 +83,8 @@ class MiningBudget(JsonDataclassMixin):
             raise ValueError("max_proxy_trials must be positive")
         if self.ga_proxy_trials < 0:
             raise ValueError("ga_proxy_trials must not be negative")
+        if self.outer_fold_cap < 0:
+            raise ValueError("outer_fold_cap must not be negative")
         if not 1 <= self.max_trials <= MAX_REAL_TRIALS:
             raise ValueError(f"max_trials must be between 1 and {MAX_REAL_TRIALS}")
 
@@ -254,6 +260,7 @@ def trim_fold_count(
     phases_per_fold: int,
     factor_count: int,
     combination_size: int = 1,
+    max_folds: int | None = None,
 ) -> int:
     """代理试验预算最多撑得住几个外层折 —— 唯一口径, 供实际裁剪与可用性预估共用。
 
@@ -272,13 +279,20 @@ def trim_fold_count(
     折数按档位**基础**预算裁剪; 运行时 ``mining_runtime`` 会把代理额度补到
     ``phase_search_trials`` 的水平, 所以这里只需保守地限制折数 (折数才是真实
     回测成本的来源), 不必保证每阶段真的搜得完。
+
+    ``max_folds`` 用在运行时抬升额度之后: 折数已经在基础额度下定死, 后续重算
+    必须带上这个上限, 否则抬额度会把折数放大回去, 真实回测额度却按旧折数预留,
+    后面的折全部逐条报 "real trial budget exhausted"。
     """
     singleton_trials = min(beam_width, SEARCH_SINGLETON_CAP, factor_count)
     combination_trials = beam_width * max(0, combination_size - 1)
     trials_per_fold = max(1, phases_per_fold * (singleton_trials + combination_trials))
     affordable = max(1, max_proxy_trials // trials_per_fold)
+    keep = max(required_outer_folds(profile), affordable)
+    if max_folds is not None:
+        keep = min(keep, max(1, max_folds))
     # 档位下限只用来防止剪得过狠, 不能超过历史真实切得出的折数。
-    return min(fold_count, max(required_outer_folds(profile), affordable))
+    return min(fold_count, keep)
 
 
 def trim_outer_folds_to_budget(
@@ -289,6 +303,7 @@ def trim_outer_folds_to_budget(
     beam_width: int,
     factor_count: int,
     combination_size: int = 1,
+    max_folds: int | None = None,
 ) -> tuple[NestedFold, ...]:
     """只保留代理预算撑得住的**最近**若干个外层折 —— 越近期数据越贴近当前市况。"""
     if not nested_folds:
@@ -301,6 +316,7 @@ def trim_outer_folds_to_budget(
         phases_per_fold=max(len(fold.inner) + 1 for fold in nested_folds),
         factor_count=factor_count,
         combination_size=combination_size,
+        max_folds=max_folds,
     )
     return tuple(nested_folds[-keep:])
 
@@ -317,6 +333,10 @@ def nested_folds_for(
 
     搜索 (MiningService.run)、试验额度预留、工件写入都吃这一份, 否则
     ``result.folds`` 与重新生成的 ``nested`` 折数不一致, ``zip`` 会错配窗口。
+
+    ``budget.outer_fold_cap`` 一旦非零就作为硬上限: 运行时会抬升
+    ``max_proxy_trials``, 若不做这个钉死, 后几步重算出的折数会比预留真实额度时
+    多得多, 尾部折全部报 "real trial budget exhausted"。
     """
     return trim_outer_folds_to_budget(
         generate_nested_folds(trading_labels, config),
@@ -325,6 +345,7 @@ def nested_folds_for(
         beam_width=budget.beam_width,
         factor_count=factor_count,
         combination_size=budget.max_combination_size,
+        max_folds=budget.outer_fold_cap or None,
     )
 
 

@@ -971,6 +971,10 @@ def _decode_runtime_request(
         budget=budget,
         factor_count=len(factor_names),
     )
+    # 折数在基础代理额度下已经定了, 下面把额度抬到 phase_search_trials 之后,
+    # 后续每次重建 nested (MiningService.run、_build_artifacts) 都必须重放出同一
+    # 份折集合, 否则真实额度按旧折数预留、折数却变多, 尾部折全部饿死。
+    budget = replace(budget, outer_fold_cap=len(nested))
     reserved_regime_trials = 3 * len(nested) if request.get("require_regime", True) else 0
     real_trials = max(len(nested) + 1, budget.max_trials - reserved_regime_trials)
     real_trials = min(real_trials, budget.max_trials)
