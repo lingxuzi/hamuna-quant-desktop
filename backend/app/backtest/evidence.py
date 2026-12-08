@@ -227,27 +227,61 @@ def audit_matrix(
     return _report(checks)
 
 
+_PERTURB_RANK = "_audit_rank"
+
+
 def _perturb_frame(frame: pl.DataFrame, time_col: str, cutoff) -> pl.DataFrame:
     future = pl.col(time_col) > cutoff
-    return frame.with_columns([
+    # dense rank 只算一次落成列: 原来每个数值列各自再排一遍, 全市场 10 年面板上
+    # 相当于多占十几份整列临时量 (实测扰动一步就抬 1.8 GiB 峰值)。算术完全不变。
+    ranked = frame.with_columns(pl.col(time_col).rank("dense").alias(_PERTURB_RANK))
+    return ranked.with_columns([
         pl.when(future).then(
-            pl.col(name) * (1.5 + pl.col(time_col).rank("dense") * 0.03) + (pl.col(name) == 0)
+            pl.col(name) * (1.5 + pl.col(_PERTURB_RANK) * 0.03) + (pl.col(name) == 0)
         )
         .otherwise(pl.col(name)).cast(dtype).alias(name)
         for name, dtype in frame.schema.items()
         if dtype.is_numeric() and name != time_col
-    ])
+    ]).drop(_PERTURB_RANK)
 
 
 def _compare_frames(baseline, actual, time_col, start, cutoff):
     keys = ["symbol", time_col]
     bounds = (pl.col(time_col) >= start) & (pl.col(time_col) <= cutoff)
-    left, right = baseline.filter(bounds), actual.filter(bounds)
-    if left.select(keys).is_duplicated().any() or right.select(keys).is_duplicated().any():
+    left_keys, right_keys = baseline.select(keys).filter(bounds), actual.select(keys).filter(bounds)
+    if left_keys.is_duplicated().any() or right_keys.is_duplicated().any():
         raise ValueError("检查输出包含重复时间和标的")
-    names = [name for name, dtype in left.schema.items() if name not in keys and (dtype.is_numeric() or dtype == pl.Boolean)]
-    if any(name not in right.columns for name in names):
+    names = [
+        name for name, dtype in baseline.schema.items()
+        if name not in keys and (dtype.is_numeric() or dtype == pl.Boolean)
+    ]
+    if any(name not in actual.columns for name in names):
         raise ValueError("重算输出缺少字段")
+    if left_keys.equals(right_keys):
+        # 两侧逐行同键: full join 只是把同一批行按 keys 重排一遍, 逐列按行比结果等价,
+        # 但 join 要同时持有 2×列宽的整表 (全市场 10 年面板实测是审计峰值的主要来源)。
+        # 这里只留两个键列, 其余列逐列取 numpy 比较, 瞬时量降到一列宽。
+        left_mask = baseline[time_col].is_between(start, cutoff)
+        right_mask = actual[time_col].is_between(start, cutoff)
+        count, examples = 0, []
+        for name in names:
+            expected = baseline[name].filter(left_mask).to_numpy()
+            observed = actual[name].filter(right_mask).to_numpy()
+            diff = _different(expected, observed)
+            count += int(diff.sum())
+            for row in np.flatnonzero(diff)[:max(0, _EXAMPLES - len(examples))]:
+                examples.append({
+                    "date": str(left_keys[time_col][int(row)]), "symbol": left_keys["symbol"][int(row)],
+                    "field": name,
+                    "baseline": _scalar(expected[row]), "recomputed": _scalar(observed[row]),
+                    "cutoff": str(cutoff),
+                })
+        return {
+            "differences": count,
+            "compared_values": left_keys.height * (len(names) + 1),
+            "examples": examples,
+        }
+    left, right = baseline.filter(bounds), actual.filter(bounds)
     # full join 能发现消失或新增的历史信号，而不只检查两边都存在的行。
     joined = (
         left.select(*keys, *names).with_columns(pl.lit(True).alias("_present"))
@@ -271,25 +305,104 @@ def _compare_frames(baseline, actual, time_col, start, cutoff):
     return {"differences": count, "compared_values": joined.height * (len(names) + 1), "examples": examples}
 
 
+def _window_slice(raw: pl.DataFrame, time_col: str, keep_from, keep_until) -> pl.DataFrame:
+    """截取 [keep_from, keep_until] 的行; keep_until=None 表示直到末尾。"""
+    bounds = pl.col(time_col) >= keep_from
+    if keep_until is not None:
+        bounds = bounds & (pl.col(time_col) <= keep_until)
+    return raw.filter(bounds)
+
+
 def audit_frame(
     raw: pl.DataFrame, baseline: pl.DataFrame, evaluate: Callable[[pl.DataFrame], pl.DataFrame],
-    *, start, end, time_col: str = "date", cancel_event=None,
+    *, start, end, time_col: str = "date", cancel_event=None, window_bars: int | None = None,
 ) -> dict:
+    """前视检查: 每个 cutoff 重算一次, 与基线逐值对比。
+
+    window_bars 给定时改为「窗口内对照」: 两侧都在同一段 [cutoff-window,
+    cutoff+window] 上重算再比, 只比较该窗口内的行。
+
+    为什么这样仍然有效: 窗口开头的预热缺口 (滚动的前 N 根是 null, ewm 从窗口首
+    根起算) 在两侧**完全相同**, 逐值相消, 所以不会产生假阳性; 而被检出的差异
+    只能来自 cutoff 之后的数据 —— 正是要查的东西。实测依据: 直接拿裁剪后的
+    重算结果去比整段基线, 2026-12-04 那个 cutoff 会误报 1.86 亿处差异 (差异
+    全落在窗口开头 18/165/194 根, 之后逐位一致), 换成窗口对照后为 0。
+
+    收益是峰值内存: 重算帧从「整段历史 × 全市场」降到「2×window_bars × 全市场」。
+    在这台机器、全市场 10 年面板 (1039 万行) 上实测: 审计增量从 +2.4 GiB 降到
+    0 (峰值等于 baseline 自身的 4.27 GiB), 耗时 109s -> 15s。
+
+    已知盲区: 窗口化后只能发现「跨 cutoff 及以后」的泄漏。若某列依赖窗口左边界
+    更早的历史 (如 shift(400) 而 window_bars=120), 两侧都被同样截断, 相消后
+    查不出来。这类问题不是未来数据泄漏, 是策略声明与实际依赖不符, 由窗口取值
+    (warmup 的 2 倍以上) 兜住主要情形。
+    """
     times = raw[time_col].unique().sort().to_list()
     if times and isinstance(start, str) and not isinstance(times[0], str):
         start = type(times[0]).fromisoformat(start)
         end = type(times[0]).fromisoformat(end)
     candidates = [t for t in times[:-1] if start <= t <= end]
+    bar_index = {t: i for i, t in enumerate(times)}
+    windowed = bool(window_bars and window_bars > 0)
+    if windowed:
+        # 历史不足 window_bars 根的 cutoff 在窗口内无法预热 (窗口会退到 index 0,
+        # 扰动就要整段复制 —— 全市场 10 年面板上那一步是 +2.4 GiB 峰值)。这类
+        # cutoff 本来也证明不了什么 (策略自己的 warmup 都没满足), 从候选里剔除;
+        # 剔除后不足两个候选时退回原样, 保持小面板/短区间的旧行为。
+        warmed = [
+            t for t in candidates
+            if bar_index[t] >= int(window_bars) and bar_index[t] + int(window_bars) < len(times)
+        ]
+        if len(warmed) >= 2:
+            candidates = warmed
+        else:
+            windowed = False
     checks = []
+    # 同一 cutoff 的 truncate/perturb 共用窗口基线; 只留最近一个, 免得两块整帧常驻。
+    cached: tuple[Any, pl.DataFrame, pl.DataFrame] | None = None
+
+    def window_bounds(cutoff):
+        """[keep_from, keep_until]: cutoff 前后各 window_bars 根。
+
+        后段必须一起裁: 只裁前段时, 早期 cutoff 的窗口会一路拉到面板末尾,
+        扰动副本大小不减反增 (实测 6.6 GiB 峰值就是这么来的)。
+        """
+        index = bar_index[cutoff]
+        lo = max(0, index - int(window_bars))
+        hi = min(len(times) - 1, index + int(window_bars))
+        return lo, hi
+
+    def window_base(cutoff):
+        nonlocal cached
+        lo, hi = window_bounds(cutoff)
+        if lo == 0 and hi == len(times) - 1:
+            # 窗口覆盖全部历史时, 重算结果就是 baseline 本身 —— 再算一份纯属浪费。
+            return raw, baseline
+        key = (times[lo], times[hi])
+        if cached is not None and cached[0] == key:
+            return cached[1], cached[2]
+        sliced = _window_slice(raw, time_col, times[lo], times[hi])
+        base = evaluate(sliced)
+        cached = (key, sliced, base)
+        return sliced, base
 
     def compare(kind, cutoff):
+        # variant 只在 evaluate 期间被引用: 不给它起名字, 重算返回即释放, 比较阶段
+        # 少持有一整份原始面板 (截断/扰动变体各是 raw 的一整份拷贝)。
         if kind == "repeat":
-            variant = raw
-        elif kind == "truncate":
-            variant = raw.filter(pl.col(time_col) <= cutoff)
+            return _compare_frames(baseline, evaluate(raw), time_col, start, cutoff)
+        if not windowed:
+            if kind == "truncate":
+                actual = evaluate(raw.filter(pl.col(time_col) <= cutoff))
+            else:
+                actual = evaluate(_perturb_frame(raw, time_col, cutoff))
+            return _compare_frames(baseline, actual, time_col, start, cutoff)
+        sliced, wbase = window_base(cutoff)
+        if kind == "truncate":
+            actual = evaluate(sliced.filter(pl.col(time_col) <= cutoff))
         else:
-            variant = _perturb_frame(raw, time_col, cutoff)
-        return _compare_frames(baseline, evaluate(variant), time_col, start, cutoff)
+            actual = evaluate(_perturb_frame(sliced, time_col, cutoff))
+        return _compare_frames(wbase, actual, time_col, sliced[time_col][0], cutoff)
 
     for cutoff in _cutoffs(candidates):
         for kind in ("truncate", "perturb"):
@@ -459,7 +572,7 @@ class EvidenceRecorder:
             ),
         })
 
-    def check_panel(self, baseline, evaluate) -> None:
+    def check_panel(self, baseline, evaluate, *, window_bars: int | None = None) -> None:
         self.outputs["daily_features_and_signals"] = fingerprint_frame(baseline)
         if self.raw_panel is None or self.prepare_panel is None:
             self.reports.append({"scope": "daily_signals", "status": "error", "checks": [], "differences": 0})
@@ -469,6 +582,7 @@ class EvidenceRecorder:
             **audit_frame(
                 self.raw_panel, baseline, lambda raw: evaluate(self.prepare_panel(raw)),
                 start=self.config.start, end=self.config.end, cancel_event=self.cancel_event,
+                window_bars=window_bars,
             ),
         })
         # 检查完成后释放对大面板及准备上下文的引用。

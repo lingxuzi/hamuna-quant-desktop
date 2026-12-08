@@ -91,6 +91,55 @@ def test_process_rss_bytes_for_invalid_pid():
     assert _process_rss_bytes(999999999) == 0
 
 
+def test_swapped_out_bytes_reads_linux_swap_field():
+    from types import SimpleNamespace
+
+    from app.backtest.worker import _swapped_out_bytes
+
+    assert _swapped_out_bytes(SimpleNamespace(swap=123)) == 123
+    # Linux 上 swap=0 是真值, 不能因为 falsy 就退到 Windows 分支
+    assert _swapped_out_bytes(SimpleNamespace(swap=0, pagefile=9, uss=1)) == 0
+
+
+def test_swapped_out_bytes_ignores_windows_commit_charge():
+    from types import SimpleNamespace
+
+    from app.backtest.worker import _swapped_out_bytes
+
+    # Windows 的 pfullmem 没有 swap 字段, 而 pagefile 是提交量不是换出量:
+    # 把它当换出会误杀, 所以这里必须报 0。
+    assert _swapped_out_bytes(SimpleNamespace(pagefile=8 * 1024**3, uss=5 * 1024**3)) == 0
+    assert _swapped_out_bytes(SimpleNamespace()) == 0
+
+
+def test_process_commit_bytes_reads_pagefile_only(monkeypatch):
+    from types import SimpleNamespace
+
+    import psutil
+
+    from app.backtest import worker as worker_module
+
+    class _Fake:
+        def __init__(self, info):
+            self._info = info
+
+        def memory_full_info(self):
+            return self._info
+
+    monkeypatch.setattr(psutil, "Process", lambda _pid: _Fake(SimpleNamespace(pagefile=7 * 1024**3)))
+    assert worker_module._process_commit_bytes(123) == 7 * 1024**3
+    # Linux 上没有 pagefile 字段 → 0, 日志里不会冒出一个假的提交量
+    monkeypatch.setattr(psutil, "Process", lambda _pid: _Fake(SimpleNamespace(rss=1, swap=2)))
+    assert worker_module._process_commit_bytes(123) == 0
+    import sys
+
+    from app.backtest.worker import _windows_commit_available_bytes
+
+    if sys.platform.startswith("win"):
+        pytest.skip("Windows 上返回真实提交余量, 不做断言")
+    assert _windows_commit_available_bytes() is None
+
+
 # ── 回测 worker RSS 上限: 设置页偏好 + 环境变量解析 ──────────────────
 
 

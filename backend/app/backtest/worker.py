@@ -1,16 +1,19 @@
 """Spawn-isolated strategy backtest and optimizer task runner."""
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import multiprocessing as mp
 import os
 import queue
+import sys
 import threading
 import time
 import traceback
 from collections.abc import Callable
 from contextlib import suppress
+from ctypes import wintypes
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
@@ -70,23 +73,88 @@ def _process_rss_bytes(pid: int | None) -> int:
         return 0
 
 
+def _swapped_out_bytes(info: Any) -> int:
+    """从 psutil 的进程内存快照里取"已换出到 swap"的字节数 (只 Linux 有)。
+
+    Linux: memory_full_info().swap 直接给。
+    Windows: psutil 的 pfullmem 根本没有 swap 字段, 旧代码 getattr(..., "swap", 0)
+    恒返回 0 —— 日志里那句 "swap 0.00" 不是"没有换出", 是这一项压根没测。
+    Windows 的 pagefile (commit charge) 不是换出量, 是地址空间承诺: PyInstaller
+    的 DLL 映射和申请了没碰过的零页都算在里面, 实测父进程 WS 0.96 GiB 而 commit
+    2.46 GiB。拿 commit-uss 当换出量会把上限的语义偷换成虚拟内存上限 (本模块开头
+    明确拒绝 RLIMIT_AS 就是这个理由), 所以只用它填日志的 commit 字段, 不参与判定。
+    """
+    return int(getattr(info, "swap", 0) or 0)
+
+
 def _process_swap_bytes(pid: int | None) -> int:
     """进程被换出到 swap 的字节数 —— 这部分 RSS 看不到。
 
     只看 RSS 会漏判: 内存紧张时内核对 worker 换页, RSS 随之缩水, 6GiB 上限永远
     撞不到, 任务在 swap 里反复抖动却既不报错也不中止, 表现为"回测卡住"。
-    所以超限判断用 RSS+swap 的真实占用 (仍不用 VMS —— polars/numpy 的虚拟内存
-    映射远大于实际占用, 用它会大量误杀)。
+    所以 Linux 上超限判断用 RSS+swap 的真实占用 (仍不用 VMS —— polars/numpy 的
+    虚拟内存映射远大于实际占用, 用它会大量误杀)。Windows 没有进程级换出量可读,
+    退回只按工作集判。
 
-    memory_full_info() 走 /proc/<pid>/smaps_rollup, 比 memory_info() 贵一个数量级,
-    因此只用在 2 秒一次的父进程检测上; 0.05 秒的峰值采样线程仍只读 RSS。
+    memory_full_info() 走 /proc/<pid>/smaps_rollup (Windows 上走 QueryWorkingSetEx),
+    比 memory_info() 贵一个数量级, 因此只用在 2 秒一次的父进程检测上;
+    0.05 秒的峰值采样线程仍只读 RSS。
     """
     if pid is None:
         return 0
     try:
-        return int(getattr(psutil.Process(pid).memory_full_info(), "swap", 0))
+        return _swapped_out_bytes(psutil.Process(pid).memory_full_info())
     except psutil.Error:
         return 0
+
+
+def _process_commit_bytes(pid: int | None) -> int:
+    """进程提交量 (commit charge) —— 只写日志, 不参与上限判定。
+
+    Windows 上才是有效信号 (Windows 内存耗尽的真凶通常是提交上限, 不是物理内存);
+    其它平台返回 0。psutil 的 pfullmem.pagefile 就是它。
+    """
+    if pid is None:
+        return 0
+    try:
+        return int(getattr(psutil.Process(pid).memory_full_info(), "pagefile", 0) or 0)
+    except psutil.Error:
+        return 0
+
+
+class _WindowsMemoryStatusEx(ctypes.Structure):
+    """GlobalMemoryStatusEx 的入参结构 (提交上限 = 物理 + 页面文件)。"""
+
+    _fields_ = [
+        ("dwLength", wintypes.DWORD),
+        ("dwMemoryLoad", wintypes.DWORD),
+        ("ullTotalPhys", ctypes.c_ulonglong),
+        ("ullAvailPhys", ctypes.c_ulonglong),
+        ("ullTotalPageFile", ctypes.c_ulonglong),
+        ("ullAvailPageFile", ctypes.c_ulonglong),
+        ("ullTotalVirtual", ctypes.c_ulonglong),
+        ("ullAvailVirtual", ctypes.c_ulonglong),
+        ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
+    ]
+
+
+def _windows_commit_available_bytes() -> int | None:
+    """Windows 提交余量 (GlobalMemoryStatusEx.ullAvailPageFile), 非 Windows 返回 None。
+
+    psutil 的 virtual_memory() 在 Windows 上只返回物理内存, 提交上限和提交余量
+    被直接丢弃; 页面文件将满时物理还宽裕, 但新的内存申请已经开始失败 ——
+    整机兜底只看物理可用内存会漏掉这一段。
+    """
+    if not sys.platform.startswith("win"):
+        return None
+    try:
+        status = _WindowsMemoryStatusEx()
+        status.dwLength = ctypes.sizeof(_WindowsMemoryStatusEx)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return None
+    except (AttributeError, OSError):
+        return None
+    return int(status.ullAvailPageFile)
 
 
 # ── 子进程死亡的现场取证 ─────────────────────────────────────────
@@ -110,11 +178,18 @@ def _gib(value: int | None) -> str:
 
 
 def _system_memory() -> tuple[int, int]:
-    """(可用内存, 总内存) —— 含 cgroup 祖先上限 (容器里比整机更紧)。"""
+    """(可用内存, 总内存) —— 含 cgroup 祖先上限 (容器里比整机更紧)。
+
+    Windows 上再与提交余量取小: 页面文件将满时物理内存还宽裕, 但分配已经在失败。
+    """
     from app.services.memory_budget import memory_budget
 
     budget = memory_budget()
-    return budget.available_bytes, budget.total_bytes
+    available = budget.available_bytes
+    commit_available = _windows_commit_available_bytes()
+    if commit_available is not None:
+        available = min(available, commit_available)
+    return available, budget.total_bytes
 
 
 def _cgroup_oom_kill_count() -> int | None:
@@ -517,17 +592,20 @@ def run_worker_task(
                 pid = getattr(process, "pid", None)
                 rss = _process_rss_bytes(pid)
                 swap = _process_swap_bytes(pid)
+                commit = _process_commit_bytes(pid)
                 # 真实占用 = 常驻 + 已换出。内存紧张时内核会把 worker 换到 swap,
                 # 只看 rss 会一直撞不到上限, 任务在换页抖动里空转。
+                # commit (Windows 提交量) 只进日志: 它含 DLL 映射和未触碰的零页,
+                # 拿它判定等于把上限换成虚拟内存上限。
                 footprint = rss + swap
                 last_rss_bytes = rss
                 last_swap_bytes = swap
                 if rss_limit_bytes > 0 and footprint > rss_limit_bytes:
                     logger.error(
-                        "backtest worker footprint %.2f GiB (rss %.2f + swap %.2f) "
+                        "backtest worker footprint %.2f GiB (rss %.2f + swap %.2f, commit %.2f) "
                         "exceeds limit %.2f GiB, terminating",
                         footprint / 1024**3, rss / 1024**3, swap / 1024**3,
-                        rss_limit_bytes / 1024**3,
+                        commit / 1024**3, rss_limit_bytes / 1024**3,
                     )
                     process.terminate()
                     process.join(timeout=5.0)
@@ -536,6 +614,8 @@ def run_worker_task(
                         if swap > 0
                         else ""
                     )
+                    if commit > 0:
+                        swap_note += f", 提交量 {commit / 1024**3:.1f}GiB"
                     raise BacktestWorkerError(
                         f"回测任务内存超过上限 {rss_limit_bytes / 1024**3:.1f}GiB"
                         f" (当前占用 {footprint / 1024**3:.1f}GiB{swap_note}), 已中止。"

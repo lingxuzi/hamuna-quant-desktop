@@ -417,6 +417,85 @@ def test_cancelled_checks_are_not_reported_as_passed():
     assert result["status"] == "cancelled"
 
 
+def test_windowed_audit_still_detects_future_leak_and_agrees_on_clean_strategy():
+    """窗口内对照: 干净策略必须 passed, 偷看未来的必须 failed。
+
+    窗口化只改重算范围, 不改判定口径; 窗口开头的预热缺口两侧相同, 逐值相消。
+    """
+    raw = _panel()
+    times = raw["date"].unique().sort().to_list()
+    assert len(times) > 8, "用例需要足够多的交易日才有能预热的 cutoff"
+
+    def clean(frame):
+        return frame.with_columns(pl.col("close").alias("_audit_close"))
+
+    def leaky(frame):
+        # 全期收盘均值: 依赖了 cutoff 之后的数据
+        return frame.with_columns(pl.col("close").mean().over("symbol").alias("_audit_close"))
+
+    kw = dict(start=times[0], end=times[-1], window_bars=2)
+    assert audit_frame(raw, clean(raw), clean, **kw)["status"] == "passed"
+    assert audit_frame(raw, leaky(raw), leaky, **kw)["status"] == "failed"
+
+
+def test_windowed_audit_falls_back_when_history_too_short():
+    """候选 cutoff 太少时退回整段重算, 不把检查降级成 insufficient。"""
+    raw = _panel()
+    times = raw["date"].unique().sort().to_list()
+    report = audit_frame(raw, raw, lambda frame: frame, start=times[0], end=times[-1],
+                         window_bars=10_000)
+    assert report["status"] == "passed"
+
+
+def test_compare_frames_matches_full_join_on_aligned_and_misaligned_keys():
+    from app.backtest.evidence import _compare_frames
+
+    d1, d2, d3 = date(2024, 1, 4), date(2024, 1, 5), date(2024, 1, 8)
+    base = pl.DataFrame({
+        "symbol": ["a", "a", "a", "b", "b", "b"],
+        "date": [d1, d2, d3] * 2,
+        "value": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        "flag": [True, False, True, False, True, False],
+    })
+
+    # 键逐行对齐 → 免 join 快路径: 只比 cutoff 内的行, 差异数与 full join 一致。
+    same_keys = base.with_columns(pl.col("value") + 1.0)
+    report = _compare_frames(base, same_keys, "date", d1, d2)
+    assert report["differences"] == 4  # cutoff 内 4 行 × 数值列
+    assert report["compared_values"] == 4 * 3  # 数值列 + 布尔列 + 存在性
+    assert {(e["symbol"], e["field"]) for e in report["examples"]} == {("a", "value"), ("b", "value")}
+    assert all(e["cutoff"] == str(d2) for e in report["examples"])
+
+    # 键不对齐 → 仍走 full join, 能发现消失的行而不只是两边都有的行。
+    dropped = base.filter(pl.col("symbol") != "b")
+    report = _compare_frames(base, dropped, "date", d1, d2)
+    assert report["differences"] == 2 * 3
+    assert any(e["field"] == "signal_presence" for e in report["examples"])
+
+    with pytest.raises(ValueError, match="重复"):
+        _compare_frames(base, base.with_columns(pl.lit("b").alias("symbol")), "date", d1, d2)
+
+
+def test_perturb_frame_keeps_dense_rank_formula():
+    from app.backtest.evidence import _perturb_frame
+
+    d1, d2, d3 = date(2024, 1, 4), date(2024, 1, 5), date(2024, 1, 8)
+    frame = pl.DataFrame({
+        "symbol": ["a", "a", "a"],
+        "date": [d1, d2, d3],
+        "value": [0.0, 2.0, 4.0],
+        "count": [1, 2, 3],
+    })
+    rank = frame["date"].rank("dense")
+    expected = frame.with_columns([
+        pl.when(pl.col("date") > d1).then(
+            pl.col(name) * (1.5 + rank * 0.03) + (pl.col(name) == 0)
+        ).otherwise(pl.col(name)).cast(dtype).alias(name)
+        for name, dtype in frame.schema.items() if dtype.is_numeric() and name != "date"
+    ])
+    assert _perturb_frame(frame, "date", d1).equals(expected)
+
+
 @pytest.mark.parametrize("leak", [False, True])
 def test_minute_replay_checks_intraday_future_and_tracks_minute_inputs(tmp_path, monkeypatch, leak):
     from types import SimpleNamespace

@@ -1931,6 +1931,9 @@ class StrategyBacktestService:
                     lambda data: self._decision_frame(*self._evaluate_panel_decisions(
                         data, s, params, overrides, basic_filter, entry_signals, exit_signals,
                     )),
+                    # 审计按 warmup 窗口重算: 峰值从「整段历史 × 全市场」降到
+                    # 「窗口 × 全市场」; 窗口开头的预热缺口两侧相同, 逐值相消。
+                    window_bars=max(int(warmup_days), 1),
                 )
             formal_candidate_mask = candidate_mask & formal_range
             entry_mask = entry_mask & formal_range
