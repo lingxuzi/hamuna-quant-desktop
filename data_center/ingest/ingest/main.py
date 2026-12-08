@@ -173,6 +173,16 @@ def task_premarket(client: ElTdxClient, data_dir: Path) -> dict | None:
 def task_us_overnight(client: ElTdxClient, data_dir: Path) -> bool:
     return us_overnight.run_once(data_dir)
 
+def task_data_health(client: ElTdxClient, data_dir: Path) -> dict:
+    """完整性轮询: 表落后就补派所属任务 (走后台通道, 不阻塞本任务)。"""
+    from ingest import healthcheck
+
+    return healthcheck.run_once(
+        data_dir,
+        dispatch=lambda name: start_job(name, client, data_dir),
+        disabled=autoctl.load_disabled(data_dir),
+    )
+
 
 # ── 扶摇派生的非行情数据 (财务 / 龙虎榜 / 竞价 / 概念行业) ──
 # 不共用 eltdx client; fuyao 是独立 HTTP 源, 未配 CENTER_FUYAO_KEY 时整体跳过。
@@ -281,6 +291,7 @@ TASKS = {
     "auction_benchmark": task_auction_benchmark,
     "board_membership": task_board_membership,
     "market_extra": task_market_extra,
+    "data_health": task_data_health,
 }
 
 
@@ -327,18 +338,21 @@ def loop(client: ElTdxClient, data_dir: Path) -> None:
         bootstrap(client, data_dir)
 
     auto = autoctl.AutoState(data_dir)  # mtime 缓存, 1s 循环免每次读盘
-    fired: dict[str, str] = {}  # 任务 → 上次触发的 "YYYY-MM-DD HH:MM"
+    # 任务 → 上次触发的去重键。cron 按日 (补跑宽限内只跑一次), interval 按分钟。
+    fired: dict[str, str] = {}
     logger.info("进入调度循环, %d 个任务", len(schedule.TASKS))
     while not _STOP:
         now = cn_now()
         key = now.strftime("%Y-%m-%d %H:%M")
+        day_key = key[:10]
         disabled = auto.disabled()
         for name in schedule.due_tasks(now):
             if name in disabled:
                 continue  # 控制台关了自动调度: 跳过, 但手动按钮照常可用
-            if fired.get(name) == key:
-                continue  # 同一分钟内只触发一次
-            fired[name] = key
+            seen = day_key if name in schedule.CRON_NAMES else key
+            if fired.get(name) == seen:
+                continue
+            fired[name] = seen
             # 有日程但要长跑的 (minute_history: 全量 97 天, 实测约 1 小时) 走后台
             # 通道, 不占 1s 循环 —— 否则循环卡死, 会漏掉后续的 cron (按分钟判定)。
             if name in _SCHEDULED_ASYNC:
@@ -367,14 +381,17 @@ _CHANNEL = {
 }
 _CHANNEL_CAP = {"eltdx": 1, "fuyao": 2, "http": 3}
 
-# 有日程但必须后台跑的任务: 全量分钟重修耗时随上游波动 (实测约 1 小时),
-# 同步跑会卡死 1s 调度循环。
+# 有日程但必须后台跑的任务: 耗时随上游波动, 同步跑会卡死 1s 调度循环。
+# 实测 minute_history 约 1 小时; financial 2026-12-08 跑了 85 分钟, 期间
+# premarket / us_overnight 全部停摆, 17:10 的 minute_history 也被挤掉。
 # 走 _dispatch 后台通道, 与手动同步共用同一套通道互斥/让位逻辑。
-_SCHEDULED_ASYNC = frozenset({"minute_history"})
+_SCHEDULED_ASYNC = frozenset({"minute_history", "financial"})
 
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
-_MANUAL_ALLOWED = frozenset(TASKS) - {"minute_intraday"}
+# 手动面排除: minute_intraday 是盘中瞬时任务; data_health 自己就是检查器,
+# 手动跑一遍没有意义 (而且它没有对应的 _CHANNEL 通道)。
+_MANUAL_ALLOWED = frozenset(TASKS) - {"minute_intraday", "data_health"}
 
 
 def _run_job(name: str, client: ElTdxClient, data_dir: Path) -> None:

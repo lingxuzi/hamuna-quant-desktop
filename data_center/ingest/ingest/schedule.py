@@ -68,6 +68,9 @@ TASKS: tuple[Task, ...] = (
     # 耗时随上游波动 (实测约 1 小时, 个别票超时会拖长), 卡在循环里会让同分钟的
     # 其它 cron 漏跑。控制台可一键关。
     Task("minute_history", "cron", at=dtime(17, 10)),
+    # 完整性轮询: 每 10 分钟比一次「表的最新分区 vs 应到交易日」, 落后就补派
+    # 所属任务 (见 healthcheck.py)。周末也跑 —— 它只看日期, 没缺口就什么都不做。
+    Task("data_health", "interval", every_s=600, weekday_only=False),
 )
 
 # 有日程自动跑的任务名。所有任务都排了日程 (minute_history 亦 17:10 盘后重修),
@@ -120,17 +123,31 @@ def _next_weekday_window(now: datetime, window: tuple[dtime, dtime] | None) -> d
     return datetime.combine(d, start, tzinfo=CN_TZ)
 
 
+# cron 的补跑宽限: 单线程循环里只要有同步任务跑超 1 分钟, 那个 cron 就整点错过了。
+# 实测 2026-12-08: financial 16:45 跑了 85 分钟, 17:10 的 minute_history 直接丢失,
+# 当天分钟历史空白。所以 cron 改成「时刻已到且未超宽限」即算到期, 由 main 按日去重
+# 保证一天只跑一次。宽限不能太大: 否则重启会一口气补跑几小时前的所有 cron。
+CRON_GRACE = timedelta(minutes=120)
+
+CRON_NAMES: frozenset[str] = frozenset(t.name for t in TASKS if t.kind == "cron")
+TASK_BY_NAME: dict[str, Task] = {t.name: t for t in TASKS}
+
 def due_tasks(now: datetime | None = None) -> list[str]:
-    """当前时刻应该跑的任务 (精度到秒, 由 main 的 1s 循环驱动)。"""
+    """当前时刻应该跑的任务 (精度到秒, 由 main 的 1s 循环驱动)。
+
+    cron 型是「到期且未过宽限」而不是「正好这一分钟」—— 循环被长任务阻塞时,
+    补跑比整天丢失更接近用户期待。去重由 main 的 fired 表按日做。
+    """
     n = now or cn_now()
     out: list[str] = []
     for task in TASKS:
         if task.kind == "cron":
             if n.weekday() >= 5 and task.weekday_only:
                 continue
-            if task.at is not None and n.hour == task.at.hour and n.minute == task.at.minute \
-                    and n.second < 30:  # 1s 循环里 30s 内只触发一次
-                out.append(task.name)
+            if task.at is not None:
+                t = datetime.combine(n.date(), task.at, tzinfo=CN_TZ)
+                if t <= n <= t + CRON_GRACE:
+                    out.append(task.name)
         else:
             if task.weekday_only and is_weekend(n.date()):
                 continue
@@ -138,6 +155,8 @@ def due_tasks(now: datetime | None = None) -> list[str]:
                 start, end = task.window
                 if not (start <= n.time() <= end):
                     continue
-            if n.second % max(task.every_s, 1) == 0:
+            # 按「当日秒序」取模, 不是只看秒字段 —— every_s=600 的检查器要真的
+            # 每 10 分钟一次, 只看 n.second 会退化成每分钟一次。
+            if (n.minute * 60 + n.second) % max(task.every_s, 1) == 0:
                 out.append(task.name)
     return out

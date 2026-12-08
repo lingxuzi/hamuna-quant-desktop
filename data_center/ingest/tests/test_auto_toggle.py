@@ -84,7 +84,7 @@ def test_loop_respects_disabled(tmp_path, monkeypatch, disabled, expect_call):
 
 
 def test_minute_history_fires_at_1710_weekday():
-    """分钟历史每日 17:10 (盘后) 触发; 周末与其它分钟不触发。"""
+    """分钟历史每日 17:10 (盘后) 触发; 未到点与周末不触发, 过了宽限也不再补。"""
     from datetime import datetime
 
     from ingest.clock import CN_TZ
@@ -96,9 +96,48 @@ def test_minute_history_fires_at_1710_weekday():
     # 2026-12-01 是周二 (工作日)
     assert "minute_history" in due_tasks(at(2026, 12, 1, 17, 10))
     assert "minute_history" not in due_tasks(at(2026, 12, 1, 17, 9))
-    assert "minute_history" not in due_tasks(at(2026, 12, 1, 17, 11))
+    # 循环被长任务阻塞 (实测 financial 跑 85 分钟) 时补跑, 不整天丢失
+    assert "minute_history" in due_tasks(at(2026, 12, 1, 17, 11))
+    assert "minute_history" in due_tasks(at(2026, 12, 1, 18, 10))
+    # 宽限外不再补: 半夜重启不该拉起盘后任务
+    assert "minute_history" not in due_tasks(at(2026, 12, 1, 19, 10))
+    assert "minute_history" not in due_tasks(at(2026, 12, 1, 21, 0))
     # 2026-12-05 是周六
     assert "minute_history" not in due_tasks(at(2026, 12, 5, 17, 10))
+
+def test_loop_runs_overdue_cron_once_per_day(monkeypatch, tmp_path):
+    """补跑不能变成每分钟重跑: cron 按日去重, interval 仍按分钟去重。"""
+    from datetime import datetime
+
+    from ingest.clock import CN_TZ
+
+    ran: list[str] = []
+    clock = iter([
+        datetime(2026, 12, 1, 17, 10, 5, tzinfo=CN_TZ),
+        datetime(2026, 12, 1, 17, 10, 6, tzinfo=CN_TZ),
+        datetime(2026, 12, 1, 17, 11, 6, tzinfo=CN_TZ),
+        datetime(2026, 12, 1, 17, 12, 6, tzinfo=CN_TZ),
+    ])
+    ticks = {"n": 0}
+
+    def fake_sleep(_s):
+        ticks["n"] += 1
+        if ticks["n"] >= 4:
+            ingest_main._STOP = True
+
+    monkeypatch.setattr(ingest_main, "_STOP", False)
+    monkeypatch.setattr(ingest_main, "needs_bootstrap", lambda d: False)
+    monkeypatch.setattr(ingest_main, "cn_now", lambda: next(clock))
+    # 模拟「循环被长任务阻塞后补跑」: 每次轮询都报同一个到期 cron
+    monkeypatch.setattr(ingest_main.schedule, "due_tasks",
+                        lambda now: ["daily_pipeline", "premarket"])
+    monkeypatch.setattr(ingest_main, "run_task", lambda n, c, d: ran.append(n))
+    monkeypatch.setattr(ingest_main.time, "sleep", fake_sleep)
+
+    ingest_main.loop(None, tmp_path)
+
+    assert ran.count("daily_pipeline") == 1, "cron 一天只触发一次"
+    assert ran.count("premarket") == 3, "interval 每过一个分钟键就要再跑"
 
 
 def test_loop_dispatches_minute_history_async(tmp_path, monkeypatch):
