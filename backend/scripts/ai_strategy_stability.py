@@ -148,6 +148,37 @@ DIRECTIONS: list[dict] = [
 ]
 
 
+def _minute_direction(data_dir) -> dict | None:
+    """分钟方向依赖「自定义信号」里真实存在的盘中信号 —— 名字不能瞎编。"""
+    from app.strategy import custom_signals
+
+    try:
+        signals = custom_signals.load_all(data_dir)
+    except Exception:  # noqa: BLE001 — 探针不因数据目录异常中断
+        return None
+    for sig in signals:
+        if sig.get("timeframe") != custom_signals.TIMEFRAME_INTRADAY:
+            continue
+        if sig.get("enabled") is False:
+            continue
+        column = custom_signals.intraday_column_name(sig["id"])
+        return {
+            "key": "intraday_signal",
+            "name": "盘中信号入场",
+            "description": (
+                f"1分钟K线: 盘中信号「{sig.get('name') or sig['id']}」触发当日买入, "
+                "不再自行判断价格与量比"
+            ),
+            "rules": (
+                f"只用自定义盘中信号 {column} 作为入场条件; "
+                "ENTRY_SIGNALS 声明它, filter_minute_history 只按它过滤并聚合"
+            ),
+            "basic_filter": {
+                "price_min": 3, "price_max": 200, "exclude_st": True,
+            },
+        }
+    return None
+
 _BACKEND_RE = re.compile(r"""EXECUTION_BACKEND\s*=\s*["']([\w_]+)["']""")
 
 
@@ -212,15 +243,22 @@ async def _probe_direction(direction: dict, repo) -> dict:
 
 
 async def main_async(args: argparse.Namespace) -> int:
-    directions = DIRECTIONS
+    store = DataStore(Path(args.data_dir)) if args.data_dir else DataStore()
+
+    directions = list(DIRECTIONS)
+    minute = _minute_direction(store.data_dir)
+    if minute is not None:
+        directions.append(minute)
     if args.only:
         wanted = set(args.only)
-        directions = [d for d in DIRECTIONS if d["key"] in wanted]
+        directions = [d for d in directions if d["key"] in wanted]
+        if wanted & {"intraday_signal"} and minute is None:
+            print("数据目录里没有可用的盘中信号 (timeframe=intraday), 跳过分钟方向",
+                  file=sys.stderr)
         if not directions:
             print(f"没有匹配的方向: {sorted(wanted)}", file=sys.stderr)
             return 2
 
-    store = DataStore()
     repo = KlineRepository(store)
 
     records = []
@@ -270,6 +308,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="AI 策略生成稳定性探针")
     parser.add_argument("--only", nargs="*", help="只跑指定方向 key")
     parser.add_argument("--json", help="把明细写到该路径")
+    parser.add_argument("--data-dir", help="覆盖数据目录 (默认 settings.data_dir)")
     args = parser.parse_args()
     raise SystemExit(asyncio.run(main_async(args)))
 

@@ -36,19 +36,21 @@ def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
 '''
 
 
-def test_request_models_accept_auto_and_history_backend():
+def test_request_models_only_accept_exportable_backends():
     assert BuildRequest(step=1).execution_backend == "auto"
     assert AIIterateRequest().execution_backend == "auto"
-    assert BuildRequest(step=1, execution_backend="python_history_legacy").execution_backend \
-        == "python_history_legacy"
+    for backend in ("auto_qmt", "polars_expr", "matrix_native", "minute_filter"):
+        assert BuildRequest(step=1, execution_backend=backend).execution_backend == backend
+    with pytest.raises(Exception):
+        BuildRequest(step=1, execution_backend="python_history_legacy")
 
 
 def test_auto_prompt_lets_model_choose_backend():
     prompt = build_step1("上穿策略", "5日线上穿100日线", "long", _CROSS_DAY_RULES,
                          execution_backend="auto")
-    # 自动选择时必须把判定规则交给模型, 而不是钉死一个后端
-    assert "python_history_legacy" in prompt
-    assert "自行选择" in prompt
+    # 自选范围被限定在可导出后端 (含分钟), 不再把历史后端交给模型
+    assert "只在 polars_expr、matrix_native、minute_filter 之间自选" in prompt
+    assert "python_history_legacy" in prompt  # 明确写成「不可用」
     assert "上穿" in prompt or "多日" in prompt
 
 
@@ -70,13 +72,14 @@ def test_step2_update_keeps_existing_code_backend():
     req_auto = BuildRequest(step=2, current_code=_CROSS_DAY_IN_POLARS)
     assert _build_execution_backend(req_auto) == "polars_expr"
 
+    # 老策略 (历史后端/分钟后端) 落到自选档: 生成链路不再产出不可导出的后端
     history_code = _CROSS_DAY_IN_POLARS.replace(
         'EXECUTION_BACKEND = "polars_expr"',
         'EXECUTION_BACKEND = "python_history_legacy"\nLOOKBACK_DAYS = 100',
     ).replace("def filter(", "def filter_history(")
     assert _build_execution_backend(
         BuildRequest(step=2, current_code=history_code)
-    ) == "python_history_legacy"
+    ) == "auto_qmt"
 
 
 def test_auto_qmt_prompt_limits_to_exportable_backends():
@@ -96,7 +99,7 @@ def test_auto_qmt_rejects_non_exportable_backend():
         'EXECUTION_BACKEND = "python_history_legacy"\nLOOKBACK_DAYS = 100',
     ).replace("def filter(", "def filter_history("))
     assert not result["valid"]
-    assert "matrix_native 或 polars_expr" in result["error"]
+    assert "matrix_native" in result["error"] and "minute_filter" in result["error"]
     assert gen.needs_structural_repair(result)
 
 
@@ -124,9 +127,9 @@ def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 '''
 
 
-def test_locked_polars_rejects_history_code():
-    """显式锁定 polars_expr 时不能偷偷产出 filter_history —— 否则保存后导不出 QMT。"""
-    assert AIStrategyGenerator(execution_backend="auto").validate_code(_VALID_HISTORY)["valid"]
+def test_generation_rejects_history_code():
+    """生成链路一律不产出 filter_history —— 保存后导不出 QMT。"""
+    assert not AIStrategyGenerator(execution_backend="auto").validate_code(_VALID_HISTORY)["valid"]
     locked = AIStrategyGenerator(execution_backend="polars_expr").validate_code(_VALID_HISTORY)
     assert not locked["valid"]
     assert "必须保持为 polars_expr" in locked["error"]
@@ -248,8 +251,8 @@ def test_auto_qmt_rejects_self_computed_filter():
     assert result["error"].startswith("生成结果导不出 QMT: ")
     assert "ma20" in result["error"]
     assert AIStrategyGenerator.needs_structural_repair(result)
-    # 普通 auto 没有导出承诺, 同一份代码必须放行
-    assert AIStrategyGenerator(execution_backend="auto").validate_code(
+    # 普通 auto 同样只产出可导出策略, 同一份代码也必须判失败
+    assert not AIStrategyGenerator(execution_backend="auto").validate_code(
         _SELF_COMPUTED_SAME_DAY
     )["valid"]
 
@@ -268,6 +271,52 @@ def test_auto_qmt_accepts_filter_made_of_declared_signals():
     assert AIStrategyGenerator(execution_backend="auto_qmt").validate_code(
         _DECLARED_SIGNAL_ONLY
     )["valid"]
+
+
+# MATRIX_STRATEGY 漏了括号: Protocol 的 isinstance 会放过类对象, 报错拖到回测才出现。
+_MATRIX_CLASS_NOT_INSTANCE = '''"""矩阵策略 (入口写成类名)"""
+import numpy as np
+from app.backtest.matrix import make_signal_matrix
+
+META = {"id": "ai_mx", "name": "矩阵", "params": [], "scoring": {}}
+EXECUTION_BACKEND = "matrix_native"
+
+class MyStrategy:
+    def required_fields(self):
+        return frozenset({"close"})
+
+    def required_warmup_bars(self, params):
+        return 60
+
+    def compute_signals(self, market, params):
+        return make_signal_matrix(market.shape, entry=(market.close > 0))
+
+MATRIX_STRATEGY = MyStrategy
+'''
+
+
+def test_matrix_entrypoint_must_be_instance():
+    """生成期就拦: MATRIX_STRATEGY = 类名 → 回炉加括号, 而不是等回测报 missing self。"""
+    gen = AIStrategyGenerator(execution_backend="matrix_native")
+    result = gen.validate_code(_MATRIX_CLASS_NOT_INSTANCE)
+    assert not result["valid"]
+    assert result["error"].startswith("MATRIX_STRATEGY 必须是实例")
+    assert AIStrategyGenerator.needs_structural_repair(result)
+    assert gen.validate_code(_MATRIX_CLASS_NOT_INSTANCE.replace(
+        "MATRIX_STRATEGY = MyStrategy", "MATRIX_STRATEGY = MyStrategy()",
+    ))["valid"]
+
+
+def test_engine_rejects_matrix_class_not_instance(tmp_path):
+    """保存期兜底: 老策略/绕过 API 落盘的文件也不能带着「类名」跑起来。"""
+    from app.strategy.engine import StrategyEngine
+
+    draft = tmp_path / "ai"
+    draft.mkdir()
+    (draft / "ai_mx.py").write_text(_MATRIX_CLASS_NOT_INSTANCE, encoding="utf-8")
+    engine = StrategyEngine(strategy_dirs=[draft])
+    assert not engine.has("ai_mx")
+    assert any("必须是实例" in item["error"] for item in engine.load_errors())
 
 
 @pytest.mark.asyncio

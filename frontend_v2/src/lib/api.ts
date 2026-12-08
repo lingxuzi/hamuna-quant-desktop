@@ -5257,7 +5257,7 @@ export const api = {
     direction?: string
     rules?: string
     /** auto_qmt = 受限自选, 只在 QMT 可导出的两档里挑 */
-    execution_backend?: 'auto' | 'auto_qmt' | 'polars_expr' | 'python_history_legacy' | 'matrix_native' | 'minute_filter'
+    execution_backend?: 'auto' | 'auto_qmt' | 'polars_expr' | 'matrix_native' | 'minute_filter'
     max_rounds?: number
   }) =>
     request<AiIterateResult>('/api/strategies/ai/iterate', {

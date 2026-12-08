@@ -60,6 +60,49 @@ def _loaded_strategy_id(engine: StrategyEngine, fallback: str) -> str:
     return ids[0] if len(ids) == 1 else fallback
 
 
+def export_generated(code: str, strategy_id: str, repo) -> dict[str, Any]:
+    """生成期导出试算 —— 「生成成功」必须等于「导得出去」。
+
+    与 build_qmt_script 的前置校验同口径 (同一套函数, 不另写一份判据):
+    后端支持导出 + 入场等价于声明信号: polars_expr 验 filter(), 分钟策略验
+    filter_minute_history() 在合成分钟帧上的真值表。
+    信号是否在仓库里有定义 (_signal_definitions) 依赖用户数据目录, 留给
+    真正的导出环节; 静态闸门 (_qmt_export_problem) 已按源码挡过一次。
+    """
+    from app.services.qmt_export import (
+        QmtExportError,
+        _effective_signal_columns,
+        _filter_equivalence_error,
+        _minute_filter_equivalence_error,
+        _supported,
+    )
+
+    try:
+        data_dir = getattr(getattr(repo, "store", None), "data_dir", None)
+        with _sandbox_engine(code, strategy_id, data_dir=data_dir) as engine:
+            loaded_id = _loaded_strategy_id(engine, strategy_id)
+            strategy = engine.get(loaded_id)
+            params = engine.resolve_params(strategy, None, {})
+            _supported(strategy)
+            if strategy.matrix_strategy is None:
+                entry = _effective_signal_columns(strategy.entry_signals, {}, "entry_signals")
+                # 分钟策略在 1 分钟轴上按 csgi_ 信号重算, 日线策略按信号列重算
+                check = (
+                    _minute_filter_equivalence_error
+                    if strategy.execution_backend == "minute_filter"
+                    else _filter_equivalence_error
+                )
+                error = check(strategy, params, entry)
+                if error:
+                    raise QmtExportError(error)
+    except QmtExportError as exc:
+        return {"ok": False, "error": str(exc)}
+    except Exception as exc:  # noqa: BLE001 — 校验器自身的问题不该挡住生成
+        logger.warning("ai_verify: 导出试算异常 (%s): %s", strategy_id, exc)
+        return {"ok": True, "skipped": f"export_check_error: {exc}"}
+    return {"ok": True}
+
+
 def smoke_generated(code: str, strategy_id: str, repo) -> dict[str, Any]:
     """按实盘口径跑一次生成结果; 引擎/数据不可用时按 fail-open 跳过。"""
     try:
@@ -78,44 +121,66 @@ async def verify_and_repair(
     repo,
     max_rounds: int = MAX_VERIFY_ROUNDS,
 ) -> dict[str, Any]:
-    """生成结果跑不通就带着报错找模型改; 返回最终 result (带 smoke 字段)。
+    """生成结果跑不通或导不出去就带着报错找模型改; 返回最终 result。
 
-    repo 为 None 时跳过实跑 (无行情环境不该挡住生成)。
+    依次验两关, 同一份回炉预算:
+    1. 实跑 (实盘口径 smoke) —— 跑得通;
+    2. 导出试算 —— 导得进 QMT (与 build_qmt_script 同判据)。
+    repo 为 None 时跳过实跑 (无行情环境不该挡住生成), 导出试算仍做。
     """
-    if not result.get("valid") or repo is None:
+    if not result.get("valid"):
         return result
     strategy_id = str((result.get("meta") or {}).get("id") or "ai_generated")
-    smoke = smoke_generated(result["code"], strategy_id, repo)
+    smoke = {"ok": True, "issues": [], "skipped": "no repo"} if repo is None \
+        else smoke_generated(result["code"], strategy_id, repo)
+    export = export_generated(result["code"], strategy_id, repo) if smoke.get("ok") else None
     result["smoke"] = smoke
+    if export is not None:
+        result["qmt_export"] = export
     result["verify_rounds"] = 0
 
     rounds = 0
     repair_error: str | None = None
-    while not smoke.get("ok") and rounds < max_rounds:
+    while rounds < max_rounds and (
+        not smoke.get("ok") or (export is not None and not export.get("ok"))
+    ):
         rounds += 1
-        issue = smoke_message(smoke)
-        logger.info("ai_verify: %s 实跑失败, 第 %d 轮让模型修: %s",
-                    strategy_id, rounds, issue)
-        # 每轮都拿「当前这一版代码 + 实跑报错」回炉; 上一轮改出来的代码可能连静态
+        if not smoke.get("ok"):
+            issue = f"实盘口径实跑失败: {smoke_message(smoke)}"
+            context = "实盘口径实跑"
+        else:
+            from app.strategy.ai_generator import _QMT_EXPORT_ERROR_PREFIX
+
+            issue = _QMT_EXPORT_ERROR_PREFIX + str((export or {}).get("error") or "")
+            context = "QMT 导出"
+        logger.info("ai_verify: %s 第 %d 轮让模型修: %s", strategy_id, rounds, issue)
+        # 每轮都拿「当前这一版代码 + 报错」回炉; 上一轮改出来的代码可能连静态
         # 校验都过不了, 那种结果直接丢掉, 继续用上一版好代码再问一次 —— 预算按轮数
         # 算, 不该被一次跑偏的回答提前耗光。
-        repaired = await generator.repair_code(
-            result["code"],
-            f"实盘口径实跑失败: {issue}",
-            context="实盘口径实跑",
-        )
+        repaired = await generator.repair_code(result["code"], issue, context=context)
         if not repaired.get("valid"):
             repair_error = repaired.get("error")
             continue
         result = repaired
         strategy_id = str((result.get("meta") or {}).get("id") or strategy_id)
-        smoke = smoke_generated(result["code"], strategy_id, repo)
+        smoke = {"ok": True, "issues": [], "skipped": "no repo"} if repo is None \
+            else smoke_generated(result["code"], strategy_id, repo)
+        export = export_generated(result["code"], strategy_id, repo) if smoke.get("ok") else None
         result["smoke"] = smoke
+        if export is not None:
+            result["qmt_export"] = export
     result["verify_rounds"] = rounds
     if repair_error:
         # 最后一轮模型回了段连静态校验都过不了的代码: 让调用方看到原因,
         # 而不是只剩一句「实跑失败」。
         result["repair_error"] = repair_error
+    if export is not None and not export.get("ok"):
+        # 回炉耗尽仍导不出去: 「生成成功」这个承诺不成立, 直接判失败,
+        # 不让用户拿一份导不出 QMT 的策略去点导出。
+        from app.strategy.ai_generator import _QMT_EXPORT_ERROR_PREFIX
+
+        result["valid"] = False
+        result["error"] = _QMT_EXPORT_ERROR_PREFIX + str(export.get("error") or "")
     # 回炉耗尽仍跑不通时 smoke.ok 仍是 False —— 前端据此提示, 保存闸
     # (save_strategy_code_core) 会重跑一次 smoke 并拒绝落盘。
     return result

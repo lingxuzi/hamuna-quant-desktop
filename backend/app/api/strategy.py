@@ -280,7 +280,8 @@ class AIIterateRequest(BaseModel):
     description: str = ""
     direction: str = "long"
     rules: str = ""
-    execution_backend: Literal["auto", "auto_qmt", "polars_expr", "python_history_legacy", "matrix_native", "minute_filter"] = "auto"
+    execution_backend: Literal["auto", "auto_qmt", "polars_expr", "matrix_native",
+                                "minute_filter"] = "auto"
     max_rounds: int = Field(default=4, ge=1, le=10)
 
 
@@ -626,7 +627,8 @@ class BuildRequest(BaseModel):
     direction: str = "long"
     rules: str = ""
     strategy_id: str = ""
-    execution_backend: Literal["auto", "auto_qmt", "polars_expr", "python_history_legacy", "matrix_native", "minute_filter"] = "auto"
+    execution_backend: Literal["auto", "auto_qmt", "polars_expr", "matrix_native",
+                                "minute_filter"] = "auto"
     # 用户「默认基础参数」(策略页设置): 生成代码的 META.basic_filter 优先采用
     basic_filter: dict[str, Any] | None = None
     # step2 字段
@@ -1166,13 +1168,19 @@ def _build_prompt(req: BuildRequest) -> str:
     raise ValueError(f"无效步骤: {req.step}")
 
 
+_EXPORTABLE_AI_BACKENDS = {"auto_qmt", "polars_expr", "matrix_native", "minute_filter"}
+
+
 def _build_execution_backend(req: BuildRequest) -> str:
     # step2 修改已有策略: 后端必须跟着现有代码走, 不让 AI 在修改时悄悄换后端。
     if req.step == 2 and (req.execution_backend in {"auto", "auto_qmt"}
                           or "execution_backend" not in req.model_fields_set):
         try:
             meta = AIStrategyGenerator._extract_meta(req.current_code)
-            return _strategy_execution_backend(ast.parse(req.current_code), meta)
+            current = _strategy_execution_backend(ast.parse(req.current_code), meta)
+            # 改动老的 filter_history / minute_filter 策略时, 原后端导不出 QMT:
+            # 生成链路只许可导出后端, 于是转成自动(QMT) 重写, 而不是 400 挡住。
+            return current if current in _EXPORTABLE_AI_BACKENDS else "auto_qmt"
         except (SyntaxError, ValueError):
             pass
     return req.execution_backend

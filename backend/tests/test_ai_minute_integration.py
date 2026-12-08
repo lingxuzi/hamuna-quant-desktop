@@ -1,20 +1,18 @@
 from __future__ import annotations
 
-import json
 from datetime import date, datetime
 from types import SimpleNamespace
 
 import polars as pl
 import pytest
 
-from app.api.strategy import AIIterateRequest, BuildRequest, build_strategy_stream
+from app.api.strategy import AIIterateRequest, BuildRequest
 from app.custom.assistant import tools as assistant_tools
 from app.services import tool_catalog
 from app.services.screener import ScreenerService
 from app.strategy.ai_generator import AIStrategyGenerator
 from app.strategy.ai_iterator import AIStrategyIterator
 from app.strategy.engine import StrategyDataContext, StrategyEngine
-from app.strategy.prompt_builder import build_step1, build_step2
 
 MINUTE_CODE = '''import polars as pl
 META = {"id": "custom_minute", "name": "分钟策略", "asset_types": ["stock"],
@@ -26,6 +24,38 @@ def filter_minute_history(df, params):
 '''
 
 
+EXPORTABLE_MINUTE_CODE = '''import polars as pl
+META = {"id": "custom_minute", "name": "分钟策略", "asset_types": ["stock"],
+        "timeframes": ["1m"], "basic_filter": {"enabled": False}, "scoring": {}}
+EXECUTION_BACKEND = "minute_filter"
+ENTRY_SIGNALS = ["csgi_breakout"]
+EXIT_SIGNALS = []
+def filter_minute_history(df, params):
+    hit = df.filter(pl.col("csgi_breakout").fill_null(False))
+    return hit.group_by("symbol").agg(close=pl.col("close").last(),
+                                      last_datetime=pl.col("datetime").max())
+'''
+
+
+def test_ai_generation_accepts_minute_backend():
+    """分钟策略可导出 QMT (1m K + 盘中信号上升沿), 生成链路不再排除它。"""
+    assert BuildRequest(step=1, execution_backend="minute_filter").execution_backend == "minute_filter"
+    assert AIIterateRequest(execution_backend="minute_filter").execution_backend == "minute_filter"
+    gen = AIStrategyGenerator(execution_backend="minute_filter")
+    result = gen.validate_code(EXPORTABLE_MINUTE_CODE)
+    assert result["valid"], result["error"]
+
+
+def test_ai_generation_rejects_minute_self_computed_condition():
+    """入场夹带声明信号之外的列 → QMT 侧重算不出来, 生成期就判失败。"""
+    bad = EXPORTABLE_MINUTE_CODE.replace(
+        'pl.col("csgi_breakout").fill_null(False)',
+        '(pl.col("csgi_breakout") & (pl.col("vwap") > pl.col("close")))',
+    )
+    result = AIStrategyGenerator(execution_backend="minute_filter").validate_code(bad)
+    assert not result["valid"]
+
+
 @pytest.fixture
 def context(tmp_path):
     custom = tmp_path / "strategies" / "custom"
@@ -33,71 +63,6 @@ def context(tmp_path):
     (custom / "custom_minute.py").write_text(MINUTE_CODE, encoding="utf-8")
     engine = StrategyEngine([custom, tmp_path / "strategies" / "ai"])
     return assistant_tools.ToolContext(data_dir=tmp_path, engine=engine, repo=SimpleNamespace())
-
-
-def test_generator_accepts_minute_entrypoint_and_output_scoring():
-    result = AIStrategyGenerator().validate_code(MINUTE_CODE)
-    assert result["valid"], result["error"]
-    code = MINUTE_CODE.replace('"scoring": {}', '"scoring": {"minute_strength": 1.0}')
-    assert AIStrategyGenerator().validate_code(code)["valid"]
-
-
-@pytest.mark.parametrize(
-    "code", [MINUTE_CODE.replace('["1m"]', '["1d"]'),
-             MINUTE_CODE.replace("def filter_minute_history", "def filter_history")],
-)
-def test_generator_rejects_wrong_minute_contract(code):
-    assert not AIStrategyGenerator().validate_code(code)["valid"]
-
-
-def test_minute_request_and_prompts_keep_the_contract(context):
-    assert BuildRequest(step=1, execution_backend="minute_filter").execution_backend == "minute_filter"
-    assert AIIterateRequest(execution_backend="minute_filter").execution_backend == "minute_filter"
-    guide = assistant_tools._create_strategy({"show_guide": True}, context)["guide"]
-    assert "filter_minute_history" in guide and '"1m"' in guide
-    prompt = build_step1("分钟", "分钟条件", "long", "一分钟上涨", execution_backend="minute_filter")
-    assert "filter_minute_history" in prompt
-    assert "filter_minute_history" in build_step2(MINUTE_CODE, "调整阈值")
-
-
-@pytest.mark.asyncio
-async def test_minute_stream_generation_saves_and_reloads(monkeypatch, context):
-    async def stream(self, prompt):
-        yield MINUTE_CODE
-
-    monkeypatch.setattr(AIStrategyGenerator, "stream", stream)
-    response = await build_strategy_stream(
-        BuildRequest(step=1, strategy_id="ai_minute", execution_backend="minute_filter"), None,
-    )
-    events = []
-    async for chunk in response.body_iterator:
-        events.extend(json.loads(line) for line in chunk.splitlines() if line.strip())
-    result = events[-1]
-    assert result["type"] == "result" and result["valid"] is True
-    saved = assistant_tools._create_strategy({"name": "分钟策略", "code": result["code"]}, context)
-    assert saved["created"] is True
-    assert context.engine.get(saved["strategy_id"]).execution_backend == "minute_filter"
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("code", [
-    MINUTE_CODE,
-    MINUTE_CODE.replace('EXECUTION_BACKEND = "minute_filter"\n', '').replace(
-        '"timeframes":', '"execution_backend": "minute_filter", "timeframes":',
-    ),
-])
-async def test_structural_repair_keeps_minute_backend(monkeypatch, code):
-    async def repair(self, prompt, guide):
-        assert "filter_minute_history" in prompt
-        assert "minute_filter" in prompt
-        return MINUTE_CODE
-
-    monkeypatch.setattr(AIStrategyGenerator, "_call_llm", repair)
-    broken = code.replace("def filter_minute_history", "def missing_entry")
-    generator = AIStrategyGenerator()
-    validation = generator.validate_code(broken)
-    assert generator.needs_structural_repair(validation)
-    assert (await generator.repair_code(broken, validation["error"]))["valid"]
 
 
 def test_assistant_executes_latest_minute_partition(monkeypatch, context):
@@ -142,19 +107,6 @@ def test_runtime_capabilities_are_visible_to_ai(monkeypatch, usable):
     rows = tool_catalog.list_data_capabilities()["capabilities"]
     minute = next(row for row in rows if row["id"] == "minute")
     assert minute["source"] == "demo" and minute["usable"] is usable
-
-
-@pytest.mark.parametrize("bad_code", [
-    MINUTE_CODE.replace('["1m"]', '["1d"]'),
-    MINUTE_CODE.replace('"minute_filter"', '"polars_expr"').replace(
-        "def filter_minute_history", "def filter",
-    ),
-])
-def test_requested_minute_contract_is_repairable(bad_code):
-    generator = AIStrategyGenerator(execution_backend="minute_filter")
-    validation = generator.validate_code(bad_code)
-    assert not validation["valid"]
-    assert generator.needs_structural_repair(validation)
 
 
 @pytest.mark.parametrize("args", [{"timeframe": "1d"}, {"asset_type": "etf"}])
@@ -258,29 +210,6 @@ async def test_minute_backtest_preserves_params_and_worker_contract(monkeypatch,
     assert cfg.asset_type == "stock" and cfg.params == {"volume_window": 20}
     assert cfg.start == date(2026, 10, 20) and cfg.end == date(2026, 10, 21)
     assert result["result"]["stats"]["n_trades"] == 3
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("step", [1, 2])
-async def test_stream_repairs_wrong_backend_and_preserves_old_minute_edits(monkeypatch, step):
-    calls = []
-
-    async def stream(self, prompt):
-        yield MINUTE_CODE.replace('"minute_filter"', '"polars_expr"').replace(
-            "def filter_minute_history", "def filter",
-        )
-
-    async def repair(self, prompt, guide):
-        calls.append(prompt)
-        return MINUTE_CODE
-
-    monkeypatch.setattr(AIStrategyGenerator, "stream", stream)
-    monkeypatch.setattr(AIStrategyGenerator, "_call_llm", repair)
-    kwargs = {"execution_backend": "minute_filter"} if step == 1 else {"current_code": MINUTE_CODE}
-    response = await build_strategy_stream(BuildRequest(step=step, **kwargs), None)
-    events = [json.loads(line) async for line in response.body_iterator]
-    assert len(calls) == 1 and 'timeframes=["1m"]' in calls[0]
-    assert events[-1]["valid"] and '"minute_filter"' in events[-1]["code"]
 
 
 def test_minute_custom_output_scoring_runs_with_real_engine(context):

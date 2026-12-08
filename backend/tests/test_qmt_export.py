@@ -196,7 +196,6 @@ def test_strip_annotations_handles_annotated_assign() -> None:
 
 @pytest.mark.parametrize("backend,strategy_id", [
     ("python_history_legacy", None),
-    ("minute_filter", None),
     ("composite", None),
 ])
 def test_unsupported_backend_raises(backend: str, strategy_id) -> None:

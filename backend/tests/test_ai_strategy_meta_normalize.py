@@ -237,7 +237,13 @@ MATRIX_STRATEGY = object()
 
 
 def test_validate_code_accepts_controlled_virtual_scoring_field():
+    # 生成链路只许可导出 QMT 的后端: 入场必须落在已注册信号上, 否则导出侧
+    # (_filter_equivalence_error) 会拒绝 —— 这里换成声明式信号, 只测评分字段。
     code = RAW_CODE.replace(
+        'ENTRY_SIGNALS = []', 'ENTRY_SIGNALS = ["signal_limit_up"]',
+    ).replace(
+        'return pl.lit(True)', 'return pl.col("signal_limit_up")',
+    ).replace(
         '"scoring": {},',
         '"scoring": {"ma20_bias": 0.6, "vol_ratio_5d": 0.4},',
     )

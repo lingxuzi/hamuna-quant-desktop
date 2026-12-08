@@ -23,7 +23,7 @@ META = {
     "scoring": {},
 }
 
-ENTRY_SIGNALS = []
+ENTRY_SIGNALS = ["signal_limit_up"]
 EXIT_SIGNALS = []
 STOP_LOSS = -0.05
 MAX_HOLD_DAYS = 20
@@ -35,7 +35,7 @@ RULES = """
 """
 
 def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
-    return pl.lit(True)
+    return pl.col("signal_limit_up")
 '''
 
 

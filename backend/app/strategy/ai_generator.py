@@ -25,8 +25,14 @@ logger = logging.getLogger(__name__)
 GUIDE_PATH = Path(__file__).resolve().parent / "prompts" / "strategy-guide-compact.md"
 
 # QMT 可导出的后端白名单 —— 与 app/services/qmt_export.py 的 _supported() 同源。
-# 受限自选 (auto_qmt) 只在这两档之间挑, 保证生成的策略都能导出 QMT 脚本。
-_QMT_EXPORTABLE_BACKENDS = frozenset({"polars_expr", "matrix_native"})
+# 受限自选 (auto_qmt) 只在这几档之间挑, 保证生成的策略都能导出 QMT 脚本。
+_QMT_EXPORTABLE_BACKENDS = frozenset({"polars_expr", "matrix_native", "minute_filter"})
+
+# 分钟策略导出只重算声明过的 csgi_ 盘中信号; 这些是 filter_minute_history
+# 聚合输出需要的载体列, 不算「自算条件」(不会让 QMT 侧比回测多买)。
+_MINUTE_PASSTHROUGH_COLUMNS = frozenset({
+    "symbol", "date", "datetime", "open", "high", "low", "close", "volume", "amount",
+})
 
 _SYSTEM_PREFIX = """你是A股量化策略设计专家。根据用户描述的需求，参考下方的《策略开发指南》生成一个完整的策略Python文件。
 
@@ -56,6 +62,12 @@ _FENCED_CODE_RE = re.compile(
 )
 _POLARS_ENTRYPOINT_ERROR = "找不到策略入口函数 filter() 或 filter_history()"
 _MATRIX_ENTRYPOINT_ERROR = "找不到 Matrix 策略入口 MATRIX_STRATEGY"
+# MatrixStrategy 是 runtime_checkable Protocol: isinstance 对「类对象」只查属性在不在,
+# 于是 MATRIX_STRATEGY = MyStrategy (漏了括号) 能通过引擎的 isinstance 检查, 直到
+# 调用 required_fields() 才炸 "missing 1 required positional argument: 'self'"。
+_MATRIX_INSTANCE_ERROR = (
+    "MATRIX_STRATEGY 必须是实例: 写成 MATRIX_STRATEGY = <类名>()，不能直接写类名"
+)
 _MINUTE_ENTRYPOINT_ERROR = "分钟策略必须只定义 filter_minute_history() 入口"
 _HISTORY_ENTRYPOINT_ERROR = (
     "python_history_legacy 策略必须定义 filter_history() 入口, 且不能同时定义 filter()"
@@ -251,7 +263,14 @@ def _strategy_entrypoint_error(code: str, meta: dict | None = None) -> str | Non
     tree = ast.parse(code)
     backend = _strategy_execution_backend(tree, meta)
     if backend == "matrix_native":
-        return None if _top_level_assignment(tree, "MATRIX_STRATEGY") else _MATRIX_ENTRYPOINT_ERROR
+        found = _top_level_assignment(tree, "MATRIX_STRATEGY")
+        if found is None:
+            return _MATRIX_ENTRYPOINT_ERROR
+        # 必须是调用 (实例化)。裸类名会让 Protocol 的 isinstance 误判通过,
+        # 报错拖到回测/导出时才出现, 那时用户已经以为生成成功了。
+        if not isinstance(found[1], ast.Call):
+            return _MATRIX_INSTANCE_ERROR
+        return None
     if backend == "minute_filter":
         if (meta or {}).get("timeframes") != ["1m"]:
             return '分钟策略 META.timeframes 必须为 ["1m"]'
@@ -287,7 +306,13 @@ def _qmt_export_problem(code: str, meta: dict | None = None) -> str | None:
 
     所以在这里提前拦: 生成期就判不过, 回炉走 matrix_native。
     """
-    if meta is not None and _strategy_execution_backend(ast.parse(code), meta) != "polars_expr":
+    backend = (
+        _strategy_execution_backend(ast.parse(code), meta)
+        if meta is not None else "polars_expr"
+    )
+    if backend == "minute_filter":
+        return _minute_export_problem(code)
+    if backend != "polars_expr":
         return None
     tree = ast.parse(code)
     found = _top_level_assignment(tree, "ENTRY_SIGNALS")
@@ -316,19 +341,90 @@ def _qmt_export_problem(code: str, meta: dict | None = None) -> str | None:
     )
 
 
+def _signal_list(tree: ast.Module, name: str) -> set[str] | None:
+    """顶层 NAME = [...] 字面量 → 集合; 非字面量返回 None (交给导出侧运行期校验)。"""
+    found = _top_level_assignment(tree, name)
+    if found is None:
+        return set()
+    try:
+        value = ast.literal_eval(found[1])
+    except (ValueError, SyntaxError):
+        return None
+    if not isinstance(value, (list, tuple)):
+        return None
+    return {str(item) for item in value}
+
+
+def _minute_export_problem(code: str) -> str | None:
+    """分钟策略的生成期闸门: 入场必须是声明过的 csgi_ 盘中信号。
+
+    QMT 侧没有 polars, 导出时丢掉 filter_minute_history(), 只用 ENTRY_SIGNALS /
+    EXIT_SIGNALS 里的盘中信号在 1 分钟 K 上重算并取上升沿。函数里任何
+    「特征阈值 / 价格比较」导出后都会消失 → 买得比回测多, 所以生成期就拦。
+    """
+    tree = ast.parse(code)
+    try:
+        meta = AIStrategyGenerator._extract_meta(code)
+    except ValueError:
+        meta = {}
+    if int(meta.get("daily_history_bars") or 0) > 0:
+        return _QMT_EXPORT_ERROR_PREFIX + (
+            "分钟策略不能用 daily_history_bars 依赖日线历史; "
+            "QMT 导出只重算 csgi_ 盘中信号, 日线上下文导出后不存在"
+        )
+    entry = _signal_list(tree, "ENTRY_SIGNALS")
+    exit_ = _signal_list(tree, "EXIT_SIGNALS")
+    if entry is None or exit_ is None:
+        return None
+    signals = entry | exit_
+    non_csgi = sorted(name for name in signals if not name.startswith("csgi_"))
+    if non_csgi:
+        return _QMT_EXPORT_ERROR_PREFIX + (
+            "分钟策略的信号必须是盘中信号 csgi_*: " + ", ".join(non_csgi)
+            + "; 请先在「自定义信号」里创建 timeframe=intraday 的信号再引用"
+        )
+    if not entry:
+        return _QMT_EXPORT_ERROR_PREFIX + (
+            "分钟策略必须把入场条件写成盘中信号 csgi_* 并列入 ENTRY_SIGNALS; "
+            "QMT 导出只重算这些声明, filter_minute_history 里的自算条件会丢失"
+        )
+    referenced, uninferable = collect_referenced_columns([code])
+    if uninferable:
+        return None
+    extra = sorted(referenced - signals - _MINUTE_PASSTHROUGH_COLUMNS)
+    if extra:
+        return _QMT_EXPORT_ERROR_PREFIX + (
+            "filter_minute_history() 引用了信号之外的列 " + ", ".join(extra)
+            + "; QMT 导出只重算 ENTRY_SIGNALS/EXIT_SIGNALS 里声明的盘中信号, "
+            "这些条件导出后不存在 (买得比回测多)。请把条件写成盘中信号"
+        )
+    if not (referenced & entry):
+        return _QMT_EXPORT_ERROR_PREFIX + (
+            "filter_minute_history() 没有使用 ENTRY_SIGNALS 里的任何信号; "
+            "入场必须由声明的盘中信号驱动"
+        )
+    return None
+
+
 class AIStrategyGenerator:
     """AI 策略生成器"""
 
     def __init__(self, *, execution_backend: str | None = None) -> None:
         self._guide_cache: str | None = None
-        # "auto" 与 None 同义: 不锁定后端, 由模型按规则自选。
-        # "auto_qmt": 仍由模型自选, 但只许在 QMT 可导出的后端里挑 (白名单见下)。
-        self._allowed_backends: frozenset[str] | None = None
-        if execution_backend == "auto_qmt":
+        # AI 生成的策略一律要求导得进 QMT —— 用户拿到的代码要能直接回测 → 导出 →
+        # 上 QMT 实盘。python_history_legacy 在 QMT 侧没有等价物, 生成出来只能
+        # 停在回测, 所以整条生成链路不再提供。白名单恒生效。
+        self._allowed_backends: frozenset[str] = _QMT_EXPORTABLE_BACKENDS
+        if execution_backend in (None, "", "auto", "auto_qmt"):
+            # 由模型在可导出后端里自选 (它们之间可以互相改写, 不失语义)。
             self._execution_backend = None
-            self._allowed_backends = _QMT_EXPORTABLE_BACKENDS
+        elif execution_backend in _QMT_EXPORTABLE_BACKENDS:
+            self._execution_backend = execution_backend
         else:
-            self._execution_backend = None if execution_backend == "auto" else execution_backend
+            raise ValueError(
+                "AI 策略生成只支持可导出 QMT 的后端 "
+                f"{sorted(_QMT_EXPORTABLE_BACKENDS)}, 收到 {execution_backend!r}"
+            )
 
     def _get_guide(self) -> str:
         if self._guide_cache is None:
@@ -405,10 +501,11 @@ class AIStrategyGenerator:
         if self._execution_backend is not None and backend != self._execution_backend:
             return {"code": code, "meta": meta, "valid": False,
                     "error": f"生成结果执行后端必须保持为 {self._execution_backend}"}
-        if self._allowed_backends is not None and backend not in self._allowed_backends:
+        if backend not in self._allowed_backends:
             return {"code": code, "meta": meta, "valid": False,
                     "error": "生成结果执行后端必须是 "
-                             + " 或 ".join(sorted(self._allowed_backends))}
+                             + " 或 ".join(sorted(self._allowed_backends))
+                             + " (只有这几档能导出 QMT, 生成的策略要能走到实盘)"}
         entrypoint_error = _strategy_entrypoint_error(code, meta)
         if entrypoint_error:
             return {
@@ -438,15 +535,14 @@ class AIStrategyGenerator:
                 "error": str(e),
             }
 
-        if self._allowed_backends is not None:
-            export_problem = _qmt_export_problem(code, meta)
-            if export_problem:
-                return {
-                    "code": code,
-                    "meta": meta,
-                    "valid": False,
-                    "error": export_problem,
-                }
+        export_problem = _qmt_export_problem(code, meta)
+        if export_problem:
+            return {
+                "code": code,
+                "meta": meta,
+                "valid": False,
+                "error": export_problem,
+            }
 
         return {
             "code": code,
@@ -461,6 +557,7 @@ class AIStrategyGenerator:
         return error.startswith("解析META失败:") or error in {
             _POLARS_ENTRYPOINT_ERROR,
             _MATRIX_ENTRYPOINT_ERROR,
+            _MATRIX_INSTANCE_ERROR,
             _MINUTE_ENTRYPOINT_ERROR,
             _HISTORY_ENTRYPOINT_ERROR,
         } or error.startswith((
@@ -509,7 +606,18 @@ class AIStrategyGenerator:
             raise ValueError("META.scoring 权重总和必须为 1.0")
 
         backend = _strategy_execution_backend(ast.parse(code), meta)
-        if backend in {"python_history_legacy", "minute_filter"}:
+        if backend == "python_history_legacy":
+            return
+        if backend == "minute_filter":
+            # 导出侧要在 QMT 里重算同一套分钟特征, 评分字段必须落在特征白名单内。
+            from app.strategy.intraday_features import INTRADAY_FEATURES
+
+            unknown = sorted(set(scoring) - set(INTRADAY_FEATURES))
+            if unknown:
+                raise ValueError(
+                    f"META.scoring 引用了分钟帧没有的字段: {unknown}; "
+                    "分钟评分只能用盘中特征列(" + ", ".join(INTRADAY_FEATURES) + ")"
+                )
             return
         allowed = _MATRIX_SCORING_FIELDS if backend == "matrix_native" else _POLARS_SCORING_FIELDS
         unknown = sorted(set(scoring) - set(allowed))
@@ -530,9 +638,10 @@ class AIStrategyGenerator:
             backend = _strategy_execution_backend(tree, meta)
         except SyntaxError:
             backend = "polars_expr"
-        if self._execution_backend in {"minute_filter", "matrix_native"}:
+        if self._execution_backend == "matrix_native":
             backend = self._execution_backend
-        qmt_only = self._allowed_backends is not None
+        # 生成链路恒为「只许可导出 QMT 的后端」(见 __init__), 所以下面这些
+        # polars_expr 修不了的错误一律落到矩阵实现。
         original_backend = backend
         # polars_expr 现在也能做跨日: 声明 LOOKBACK_DAYS 后引擎会喂历史窗口。
         # 只声明缺失 / 窗口不足时, 修法是补声明, 不是换后端。
@@ -550,14 +659,11 @@ class AIStrategyGenerator:
         # filter() 等价于 ENTRY_SIGNALS 的 OR, 任何自算的跨日条件都不满足。所以
         # 跨日/窗口类错误一律落到矩阵后端, 不能靠「补 LOOKBACK_DAYS」蒙混过去。
         # 窗口不足的报错不含「跨日算子」字样, 要单独认 (needs_lookback)。
-        if qmt_only and (
-            backend not in self._allowed_backends
-            or cross_day_blocked
-            or needs_lookback
-            or needs_bounded_window
-            or needs_over
-            or export_blocked
-        ):
+        # 换后端只解决「polars_expr 表达不了 / 表达出来导不出 QMT」的错:
+        # 跨日算子、缺 LOOKBACK_DAYS、导出闸门判不过。漏 .over 与无限记忆算子
+        # 换到矩阵还是同一个错 (矩阵里对应 valid_shift / valid_rolling_*),
+        # 挪后端只会让模型把同一个错误换个写法, 必须原地改表达式。
+        if backend not in self._allowed_backends or cross_day_blocked or needs_lookback or export_blocked:
             backend = "matrix_native"
         if backend == "matrix_native":
             verb = "保留" if original_backend == "matrix_native" else "改为"
@@ -578,8 +684,12 @@ class AIStrategyGenerator:
             )
         elif backend == "minute_filter":
             entrypoint_requirement = (
-                '保留 EXECUTION_BACKEND = "minute_filter" 和 timeframes=["1m"]，'
-                "只定义 filter_minute_history(df, params)，不得添加 filter() 或 filter_history()"
+                '保留 EXECUTION_BACKEND = "minute_filter" 和 META.timeframes=["1m"]，'
+                "只定义 filter_minute_history(df, params)。入场必须由盘中信号驱动: "
+                "把条件写成 csg_* 盘中信号对应的 csgi_* 列并列入 ENTRY_SIGNALS"
+                "（例: ENTRY_SIGNALS = [\"csgi_xxx\"]），函数里只做 "
+                "pl.col(\"csgi_xxx\") 过滤 + symbol/datetime/close 等聚合，"
+                "不要写价格、量比、涨跌幅这类自算条件（QMT 导出会丢掉它们）"
             )
         elif needs_bounded_window:
             entrypoint_requirement = (
@@ -599,18 +709,6 @@ class AIStrategyGenerator:
                 '保留 EXECUTION_BACKEND = "polars_expr" 与 filter()，'
                 "补上模块顶层 LOOKBACK_DAYS = <用到的最大滚动窗口>；"
                 '所有跨日算子必须带 .over("symbol")'
-            )
-        elif cross_day_blocked:
-            entrypoint_requirement = (
-                '改为 EXECUTION_BACKEND = "python_history_legacy"，删除 filter()，'
-                "只定义 filter_history(df, params) -> pl.DataFrame，声明 "
-                "LOOKBACK_DAYS（≥ 用到的最大滚动窗口）与 REQUIRED_FEATURES；"
-                "所有跨日算子必须带 .over(\"symbol\")"
-            )
-        elif backend == "python_history_legacy":
-            entrypoint_requirement = (
-                '保留 EXECUTION_BACKEND = "python_history_legacy"，只定义 '
-                "filter_history(df, params) -> pl.DataFrame，删除 filter()"
             )
         else:
             entrypoint_requirement = (

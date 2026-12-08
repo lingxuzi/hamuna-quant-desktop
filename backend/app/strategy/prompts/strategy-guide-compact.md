@@ -4,21 +4,22 @@
 
 ## 必须遵守
 
-1. Polars/历史/分钟策略限用 `polars/datetime/math`；矩阵策略限用 `numpy/app.backtest.matrix`。
+1. polars 策略限用 `polars/datetime/math`；矩阵策略限用 `numpy/app.backtest.matrix`。
 2. AI 策略位于 `data/strategies/ai/`，`META.id` 用指定的 `ai_` ID。
 3. 禁止文件读写和 `open/exec/eval/__import__/getattr/…` 等危险调用；含 `__x__` 的名字/字符串(含拼接)与 `pl.os/np.lib` 等模块句柄一律禁用。
 4. `META.params` 只放可调项：必填 `id/label/type/default`；数值项加 `min/max/step`，select 加 `options`。
-5. `META.scoring` 使用真实数值字段或 `ma20_bias`；分钟策略可用函数返回的数值列，非空时权重和为 1.0。
+5. `META.scoring` 使用真实数值字段或 `ma20_bias`；非空时权重和为 1.0。
 6. `ENTRY_SIGNALS/EXIT_SIGNALS` 只选相关信号，无匹配项可为空。
 7. `RULES` 用中文列出至少 3 条核心逻辑。
 8. 优先 Polars 向量化；只用真实存在的方法（`rolling_mean/_sum/_std/_min/_max/_median`、`ewm_mean`；无 `rolling_count`）。
 9. `META` 须为顶层字面量字典（可用 `META: dict = {...}`），禁止改名或动态构造。
-10. 后端按规则自选：只有当日快照条件 → `polars_expr`；含上穿/下穿/金叉/死叉、
-    连续 N 日、N 日新高、前高前低、最近 N 天内出现过等多日比较 → 仍是 `polars_expr`
-    + 顶层 `LOOKBACK_DAYS = <最大滚动窗口>`（跨日算子带 `.over("symbol")`）；
-    要物化辅助列或按行丢行（返回 DataFrame）时才用 `python_history_legacy`。
-    若限定 QMT 可导出后端：`polars_expr` 仅在 `filter()` 只由 `ENTRY_SIGNALS` 的已注册信号
-    组合时可用（QMT 侧无 polars，自算条件导出后整段丢失）；其余一律 `matrix_native`。
+10. 执行后端只能是 `polars_expr`、`matrix_native` 或 `minute_filter`（生成的策略必须导得进 QMT）：
+    `polars_expr` 仅当 `filter()` 完全由 `ENTRY_SIGNALS` 的已注册信号组合而成
+    （例：`ENTRY_SIGNALS = ["signal_limit_up"]`，`filter()` 返回 `pl.col("signal_limit_up")`）；
+    自算条件（比均线/量比/涨跌幅、上穿下穿、连续 N 日、N 日新高、涨停后第 X 日、
+    前高前低、最近 N 天内出现过等）一律 `matrix_native` + `MATRIX_STRATEGY`。
+    分钟/分时需求用 `minute_filter`（见下方 minute_filter 小节）。
+    不得出现 `filter_history`。
 
 ## 文件结构
 
@@ -56,35 +57,6 @@ def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
 `filter()` 不会先跑 `with_columns`，不能引用自造辅助列。默认只拿到「当日一行一标的」；
 声明 `LOOKBACK_DAYS = N` 后输入变成「N 个交易日 × 全市场」，跨日算子才可用且必须带
 `.over("symbol")`（不带会串票，静默算错）。`signal_*` 已含跨日语义，可直接引用。
-
-## 何时用 filter_history
-
-只有 `filter()` 表达不了的才用它（返回 DataFrame：输出辅助列、按行剔除/去重）。
-仅仅「多日比较」不再是换后端的理由。
-
-历史窗口策略要声明：
-
-```python
-LOOKBACK_DAYS = 8
-EXECUTION_BACKEND = "python_history_legacy"
-
-def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
-    if df.is_empty() or "date" not in df.columns:
-        return df
-    hist = df.sort(["symbol", "date"]).with_columns([
-        pl.col("close").shift(1).over("symbol").alias("_prev_close"),
-    ])
-    return hist.filter(pl.col("close") > pl.col("_prev_close"))
-```
-
-使用 `filter_history()` 时必须同时声明其读取的最终公开字段，例如：
-
-```python
-REQUIRED_FEATURES = {"ma20", "momentum_20d"}
-```
-
-`filter_history()` 必须返回所有匹配行，不要只过滤最新日期；回测需要全区间命中。
-返回的帧不要 `select` 裁剪列：引擎要在返回帧上做基础过滤。
 
 enriched 只内置 ma5/10/20/30/60，没有 MA100 等其它均线：窗口内自行计算，
 `pl.col("close").rolling_mean(100).over("symbol")`（跨日算子必须带 `.over("symbol")`）。
@@ -133,32 +105,31 @@ np.isfinite(market.close)`（没有 `"valid"` 特征），可交易看 `market.t
 
 ## minute_filter 分钟策略
 
-仅支持 A 股。输入是当日分钟 K 窗口，列为 `symbol/datetime/open/high/low/close/volume/amount`，
-按 `symbol/datetime` 排序；datetime 是北京时间墙钟，volume 为手，amount 为元，价格沿用仓库复权口径。
+`META.timeframes` 必须是 `["1m"]`，只定义 `filter_minute_history(df, params)`。
+输入是当日分钟 K（`symbol/datetime/open/high/low/close/volume/amount`），引擎已注入
+盘中信号列 `csgi_*`（当日条件上升沿）。导出 QMT 时函数不随脚本运行：入场只按
+`ENTRY_SIGNALS` 里声明的 `csgi_*` 重算，所以：
+
+- `ENTRY_SIGNALS` 必须非空且全是 `csgi_*`（「自定义信号」里 timeframe=intraday 的信号）；
+- 函数里只用 `pl.col("csgi_xxx")` 过滤和 `symbol/datetime/close` 等聚合列，
+  不得写价格、量比、涨跌幅等自算条件（导出后会丢，买得比回测多）；
+- `META.scoring` 只能用盘中特征：`price/vwap/pct_vs_prev_close/pct_from_open/
+  vol_ratio_1m_today/vol_ratio_3m_today/vol_ratio_5m_today/day_high_dist/
+  day_low_dist/open_30m_high_dist/open_30m_low_dist`；
+- 不得声明 `daily_history_bars`（日线上下文导出后不存在）。
 
 ```python
-import polars as pl
-
-META = {
-    "id": "ai_minute_example", "name": "分钟示例", "asset_types": ["stock"],
-    "timeframes": ["1m"], "params": [], "scoring": {}, "basic_filter": {"enabled": False},
-}
 EXECUTION_BACKEND = "minute_filter"
-ENTRY_SIGNALS = []
+ENTRY_SIGNALS = ["csgi_xxx"]
 EXIT_SIGNALS = []
 
 def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
-    return df.sort(["symbol", "datetime"]).group_by("symbol").agg(
-        close=pl.col("close").last(), last_datetime=pl.col("datetime").last(),
+    hit = df.filter(pl.col("csgi_xxx").fill_null(False))
+    return hit.group_by("symbol").agg(
+        close=pl.col("close").last(),
+        last_datetime=pl.col("datetime").max(),
     )
 ```
-
-- 返回每标的一行，含 symbol、close、last_datetime；条件公式在函数内计算。
-- 单分钟涨幅用本分钟收盘/上一分钟收盘-1；前20分钟均量用 volume.shift(1).rolling_mean(20)，分组后计算，不含当前根。
-- 窗口按标的、交易日、上下午会话分组；不足根数、零基准或缺口时不触发。
-- 实盘需按北京时间过滤当前分钟；回测只能用触发时刻及以前的数据。
-- 日线指标不在分钟帧中。需要日线条件时声明 META.daily_history_bars（1..250），入口增加关键字参数 daily=None；由引擎注入日线窗口。
-- 分钟 scoring 可引用函数返回的数值列，权重仍须和为1；不要用分钟帧没有的日线评分字段。
 
 ## 日线常用字段
 
@@ -194,8 +165,8 @@ def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
   `signal_limit_down` 跌停、`signal_limit_down_recovery` 跌停翘板、
   `signal_broken_limit_up` 炸板
 
-没有现成信号就在 filter_history 里算, 别用「缺列回退 True」兜底 (会静默买全市场)。
-涨跌停策略优先用 `consecutive_limit_ups >= 1`。
+信号列只用于 `polars_expr` 的 `filter()`；矩阵策略自己算，别用「缺列回退 True」
+兜底 (会静默买全市场)。涨跌停策略优先用 `consecutive_limit_ups >= 1`。
 
 ## 不可直接引用的数据
 

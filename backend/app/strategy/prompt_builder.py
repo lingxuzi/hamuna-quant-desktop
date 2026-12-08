@@ -21,20 +21,13 @@ def _load_doc(name: str) -> str:
 
 DIRECTION_CN = {"long": "做多", "short": "做空", "monitor": "监控"}
 
-_BACKEND_AUTO_RULE = """执行后端：由你根据规则自行选择（不要向用户索要）——
-- 规则只涉及当日快照（价、量、当日指标、signal_* 信号列）→ polars_expr + filter()
-- 规则含「上穿/下穿/金叉/死叉、连续 N 日、N 日新高、涨停后第 X 日、前高/前低、
-  最近 N 天内出现过」等多日比较 → 仍用 polars_expr + filter()，并在模块顶层声明
-  LOOKBACK_DAYS = <最大滚动窗口>；所有跨日算子必须带 .over("symbol")
-- 只有需要物化自造辅助列、或按行级逻辑丢行/去重时才用
-  python_history_legacy + filter_history()
-- 用户明确点名分钟或矩阵口径时才用 minute_filter / matrix_native"""
-
 # 受限自选: 只在 QMT 可导出的后端里挑。判据不是「当天还是多日」, 而是
 # 「filter() 能不能被 QMT 侧重算出来」—— QMT 没有 polars, 导出只重算
 # ENTRY_SIGNALS 里声明的已注册信号, 自算条件全部丢失 (买得比回测多)。
 # 所以 python_history_legacy / 自算 polars_expr 都不能用, 多日与自算一律走矩阵。
-_BACKEND_AUTO_QMT_RULE = """执行后端：只在 polars_expr 与 matrix_native 之间自选（不得使用其它后端）——
+_BACKEND_AUTO_QMT_RULE = """执行后端：只在 polars_expr、matrix_native、minute_filter 之间自选（不得使用其它后端）——
+- 用户要求分钟/分时/盘中条件 → minute_filter：只定义 filter_minute_history()，
+  ENTRY_SIGNALS 全是 csgi_* 盘中信号，函数里只用这些信号过滤 + 聚合（见指南）
 - polars_expr 只在「filter() 完全由 ENTRY_SIGNALS 里已注册的信号列组合而成」时可用
   （例：ENTRY_SIGNALS = ["signal_limit_up"]，filter() 返回 pl.col("signal_limit_up")）
 - 其它一切情况（自己比较均线/量比/涨跌幅，或含「上穿/下穿/金叉/死叉、连续 N 日、
@@ -48,10 +41,10 @@ _BACKEND_FIXED_RULE = "执行后端：{backend}（必须严格使用，不得自
 
 
 def _backend_rule(execution_backend: str) -> str:
-    if execution_backend == "auto_qmt":
+    # "auto" 与 "auto_qmt" 同义: 生成链路只许可导出 QMT 的后端 (见
+    # AIStrategyGenerator.__init__), 让模型自选也就是在这几档里选。
+    if execution_backend in {"auto", "auto_qmt"}:
         return _BACKEND_AUTO_QMT_RULE
-    if execution_backend == "auto":
-        return _BACKEND_AUTO_RULE
     return _BACKEND_FIXED_RULE.format(backend=execution_backend)
 
 
@@ -94,7 +87,7 @@ def build_step1(
 
 输出要求：
 1. 严格遵循系统提示中的策略文件结构和安全限制。
-2. 执行后端与入口函数必须一致：matrix_native 只定义 MATRIX_STRATEGY，polars_expr 只定义 filter()，python_history_legacy 只定义 filter_history() 并声明 LOOKBACK_DAYS 与 REQUIRED_FEATURES，minute_filter 只定义 filter_minute_history(df, params) 且 timeframes 必须为 ["1m"]。
+2. 执行后端与入口函数必须一致：matrix_native 只定义 MATRIX_STRATEGY，polars_expr 只定义 filter()，minute_filter 只定义 filter_minute_history()；不得出现 filter_history。
 3. META 必须声明 asset_types 和 timeframes，并生成完整执行与交易元数据。
 4. 只输出 Python 代码。"""
 

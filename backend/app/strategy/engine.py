@@ -610,8 +610,13 @@ class StrategyEngine:
 
             if matrix_strategy is None:
                 raise ValueError("matrix_native strategy must declare MATRIX_STRATEGY")
-            if not isinstance(matrix_strategy, MatrixStrategy):
-                raise TypeError("MATRIX_STRATEGY must implement MatrixStrategy")
+            # Protocol 是 runtime_checkable: isinstance 对类对象只查属性存在性,
+            # 「MATRIX_STRATEGY = 类名」(漏括号) 会通过上面这行, 直到第一次调用
+            # required_fields() 才炸 "missing 1 required positional argument: 'self'"。
+            if isinstance(matrix_strategy, type) or not isinstance(matrix_strategy, MatrixStrategy):
+                raise TypeError(
+                    "MATRIX_STRATEGY 必须是实例: 写成 MATRIX_STRATEGY = 类名()"
+                )
             if filter_fn is not None or filter_history_fn is not None:
                 raise ValueError("matrix_native strategy must not declare filter or filter_history")
         elif execution_backend == "polars_expr":

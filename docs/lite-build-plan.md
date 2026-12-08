@@ -110,7 +110,7 @@ full 档。lite 档不写快照，否则每次 full 加端点都要同步改 lit
 
 ### 3.3 策略编辑器：只保留可导出 QMT 的形式
 
-QMT 导出只支持 `matrix_native` 和 `polars_expr`（见 `services/qmt_export.py:23-31`）。
+QMT 导出只支持 `matrix_native`、`polars_expr` 和 `minute_filter`（见 `services/qmt_export.py`）。
 lite 的策略编辑器必须**把执行后端锁死在这两种**：
 
 - 新建策略时 `execution_backend` 只给 `polars_expr` / `matrix_native` 两个选项

@@ -28,7 +28,6 @@ _UNSUPPORTED_BACKENDS = {
     # 它引用的 FactorRankResearchMatrixStrategy 由 qmt_shim 同名复刻提供。
     "python_history_legacy": "旧式 filter_history 策略依赖仓库的指标管线，无矩阵等价物",
     "composite": "叠加策略引用其他策略，请分别导出各子策略",
-    "minute_filter": "分钟形态策略依赖当日分钟 K 分区，请用仓库内回测",
 }
 
 _ALLOWED_IMPORT_ROOTS = {"numpy"}
@@ -135,20 +134,35 @@ def _effective_signal_columns(default: list[str], overrides: dict, key: str) -> 
     value = overrides.get(key)
     names = [str(v) for v in value if v] if isinstance(value, list) else list(default or [])
     return [
-        n if n.startswith(("signal_", "csg_")) else "signal_" + n
+        n if n.startswith(("signal_", "csg_", "csgi_")) else "signal_" + n
         for n in names
     ]
 
 
 def _signal_definitions(data_dir: Path, columns: list[str]) -> list[dict]:
-    """把 signal_* 列名解析成仓库里的信号定义（含条件表）。"""
+    """把 signal_* / csgi_* 列名解析成仓库里的信号定义（含条件表）。
+
+    日线信号按 (symbol, date) 逐日求值；csgi_ 盘中信号在 1 分钟轴上求值，
+    语义是「当日条件的上升沿」，所以定义里带 ``edge: True``，由 QMT 侧
+    signal_column 在条件组合之后取 false→true 的那根 bar。
+    """
     from app.strategy import custom_signals
 
-    by_column = {
+    loaded = custom_signals.load_all(data_dir)
+    daily_by_column = {
         custom_signals.resolve_column(sig): sig
-        for sig in custom_signals.load_all(data_dir)
+        for sig in loaded
+        if sig.get("timeframe") != custom_signals.TIMEFRAME_INTRADAY
     }
-    missing = [c for c in columns if c not in by_column]
+    intraday_by_column = {
+        custom_signals.intraday_column_name(sig["id"]): sig
+        for sig in loaded
+        if sig.get("timeframe") == custom_signals.TIMEFRAME_INTRADAY
+    }
+    missing = [
+        c for c in columns
+        if c not in daily_by_column and c not in intraday_by_column
+    ]
     if missing:
         raise QmtExportError(
             "找不到信号定义: %s; 导出需要信号以 {id, conditions} 形式存在 "
@@ -159,26 +173,119 @@ def _signal_definitions(data_dir: Path, columns: list[str]) -> list[dict]:
     # ('field', 'ma60') / ('const', 20.0), QMT 侧不必再带一份解析器。
     parsed: list[dict] = []
     for column in columns:
-        sig = by_column[column]
+        intraday = column in intraday_by_column
+        sig = intraday_by_column[column] if intraday else daily_by_column[column]
         conditions = []
         for cond in sig["conditions"]:
             left = cond["left"]
-            if left in custom_signals._string_ext_fields():
+            if not intraday and left in custom_signals._string_ext_fields():
                 raise QmtExportError(
                     "信号 %s 引用了字符串扩展字段 %s, QMT 侧没有该数据"
                     % (sig["id"], left)
                 )
-            kind, value = custom_signals._parse_right(cond["right"])
+            if intraday:
+                kind, value = custom_signals._parse_right_intraday(cond["right"])
+            else:
+                kind, value = custom_signals._parse_right(cond["right"])
+            op = cond["op"]
+            if op in ("cross_up", "cross_down"):
+                # 上穿 = 当前满足 且 上一根不满足; 拆成两条 AND 条件。
+                conditions.append({
+                    "left": left, "op": ">" if op == "cross_up" else "<",
+                    "right": (kind, value), "leftDays": 0, "rightDays": 0,
+                })
+                conditions.append({
+                    "left": left, "op": "<=" if op == "cross_up" else ">=",
+                    "right": (kind, value), "leftDays": 1, "rightDays": 1,
+                })
+                continue
             conditions.append({
                 "left": left,
-                "op": cond["op"],
+                "op": op,
                 "right": (kind, value),
                 "leftDays": int(cond.get("leftDays") or 0),
                 "rightDays": int(cond.get("rightDays") or 0),
             })
-        parsed.append({"id": sig["id"], "conditions": conditions})
+        parsed.append({
+            "id": sig["id"],
+            "conditions": conditions,
+            "edge": intraday,
+        })
     return parsed
 
+def _minute_filter_equivalence_error(strategy, params: dict, entry_columns: list[str]) -> str | None:
+    """证明 filter_minute_history() 的入场等价于「声明盘中信号的 OR」。
+
+    QMT 导出不运行这个函数，只按 ENTRY_SIGNALS 的 csgi_ 信号在 1 分钟 K 上
+    重算。函数里若夹带了价格/量比等自算条件，导出后会买得比回测多。
+    这里用合成分钟帧truth-table 验证：每个标的只在该标的任一信号为真时出现。
+    """
+    fn = getattr(strategy, "filter_minute_history_fn", None)
+    if fn is None:
+        return None
+    from app.strategy.intraday_features import INTRADAY_FEATURES
+
+    scoring = strategy.meta.get("scoring") or {}
+    unknown = sorted(set(map(str, scoring)) - set(INTRADAY_FEATURES))
+    if unknown:
+        return (
+            "META.scoring 引用了分钟帧没有的字段: " + ", ".join(unknown)
+            + "; QMT 侧只有盘中特征列, 评分会算不出来"
+        )
+    import polars as pl
+
+    if not entry_columns:
+        return "分钟策略必须在 ENTRY_SIGNALS 声明 csgi_ 盘中信号"
+    if len(entry_columns) > 6:
+        return "ENTRY_SIGNALS 超过 6 个盘中信号，导出真值表校验成本过高"
+    rows = 1 << len(entry_columns)
+    symbols = ["S%02d" % index for index in range(rows)]
+    data: dict[str, list] = {
+        "symbol": [], "datetime": [], "date": [],
+        "open": [], "high": [], "low": [], "close": [], "volume": [], "amount": [],
+    }
+    for column in entry_columns:
+        data[column] = []
+    import datetime as dt
+
+    base = dt.datetime(2026, 1, 5, 10, 0)
+    for index, symbol in enumerate(symbols):
+        for offset in (0, 1):
+            data["symbol"].append(symbol)
+            data["datetime"].append(base + dt.timedelta(minutes=offset))
+            data["date"].append(base.date())
+            data["open"].append(10.0)
+            data["high"].append(10.1)
+            data["low"].append(9.9)
+            data["close"].append(10.0)
+            data["volume"].append(100.0)
+            data["amount"].append(100000.0)
+            for bit, column in enumerate(entry_columns):
+                # 第一根全 False, 第二根按真值表置位 —— 模拟「最后一根触发」。
+                data[column].append(bool(offset and (index >> bit) & 1))
+    frame = pl.DataFrame(data)
+    try:
+        out = fn(frame, params)
+    except Exception as exc:  # noqa: BLE001 — 求值失败即无法证明
+        return "filter_minute_history() 在导出校验时无法求值: %s" % exc
+    if not isinstance(out, pl.DataFrame) or "symbol" not in out.columns:
+        return "filter_minute_history() 必须返回含 symbol 列的 DataFrame"
+    actual = set(str(value) for value in out["symbol"].to_list())
+    expected = {symbol for index, symbol in enumerate(symbols) if index}
+    if actual != expected:
+        extra = sorted(actual - expected)
+        missing = sorted(expected - actual)
+        detail = []
+        if extra:
+            detail.append("多出 %d 只（函数里有信号之外的条件）" % len(extra))
+        if missing:
+            detail.append("漏掉 %d 只（信号没有被正确使用）" % len(missing))
+        return (
+            "filter_minute_history() 与 ENTRY_SIGNALS 的 OR 不一致: "
+            + "，".join(detail)
+            + "。导出只按声明的盘中信号下单，会与回测不同"
+        )
+    return None
 
 def _filter_equivalence_error(strategy, params: dict, entry_columns: list[str]) -> str | None:
     """证明策略的 ``filter()`` 等价于「声明入场信号的 OR」，否则返回错误。
@@ -759,6 +866,16 @@ class _State(object):
         self.held_since = {}
         # 持仓期内的最大浮盈 (每只票一个), 移动止损与回撤止盈都按它算回撤
         self.peak = {}
+        # 分钟回测: 当日已累积的 1 分钟 K (code -> DataFrame) 与所属交易日
+        self.minute_raw = {}
+        self.minute_date = None
+        # 昨收缓存: 盘中每分钟都要当涨跌幅基准, 按 end_time 失效
+        self.prev_close = {}
+        self.prev_close_key = None
+        # 分钟模式: 当日信号 → 次日待执行 (回测/实盘同口径 open_t+1)
+        self.pending_buy = set()
+        self.pending_sell = set()
+        self.minute_exec_date = None
 
 _STATE = _State()
 
@@ -768,6 +885,13 @@ def init(C):
     if C.do_back_test:
         return
     import datetime as dt
+    if MINUTE_MODE:
+        # 分钟模式: 实盘每 1 分钟重算一次当日分钟特征并择机下单。
+        # 用新版 schedule_run (run_time 已是旧接口, qmt-lint 会拦);
+        # 起始时间取今日 09:31, 已过点会立即触发第一根再按分钟重复。
+        C.schedule_run(_on_minute, time.strftime("%Y%m%d") + "093100",
+                       -1, dt.timedelta(minutes=1), "qmt-minute")
+        return
     # CONFIG["trade_time"] 是 strftime 模板, schedule_run 需要具体日期串
     # (yyyymmddHHMMSS) 或 datetime; 直接传模板会 strptime 失败。
     time_point = time.strftime(CONFIG["trade_time"])
@@ -780,6 +904,9 @@ def after_init(C):
     """一次性初始化: 取板块 + 回测预计算。板块函数仅在此与 handlebar 可用。"""
     _STATE.codes = _tradable_codes(C)
     if not C.do_back_test:
+        return
+    if MINUTE_MODE:
+        # 分钟回测逐 bar 取当根 1 分钟 K, 不预取当日数据 (否则用了未来信息)
         return
     market = _build_market(C, _STATE.codes, -1, "")
     if market is None:
@@ -794,6 +921,9 @@ def after_init(C):
 
 def handlebar(C):
     """回测逐 K 线：只走当根日期，同一天多次回调只交易一次。"""
+    if MINUTE_MODE:
+        _handle_minute_bar(C)
+        return
     if not C.do_back_test or _STATE.market is None:
         return
     digits = "".join(ch for ch in str(C.get_bar_timetag(C.barpos))
@@ -837,6 +967,342 @@ def _on_open(C):
     row = _signal_row(market, CONFIG.get("entry_fill", "open_t+1"))
     _trade(C, market, entry[row], exit_[row],
            _live_price_row(C, market), int(market.trading_dates[row]))
+
+# ── 分钟模式 (period="1m") ────────────────────────────────────────
+def _fetch_minute(C, codes, count, end_time):
+    data = _xt("get_market_data_ex", MINUTE_FIELDS, codes, period="1m",
+               end_time=end_time, count=count, dividend_type="none",
+               fill_data=False)
+    if data is not None:
+        return data
+    return C.get_market_data_ex(MINUTE_FIELDS, codes, period="1m",
+                                end_time=end_time, count=count,
+                                dividend_type="none", fill_data=False,
+                                subscribe=False)
+
+def _prev_close(C, codes, end_time):
+    """昨收: 优先用日线 preClose, 缺失时取倒数第二根日线收盘。
+
+    盘中每分钟都要用, 按 end_time 缓存一份 —— 否则一天几百次日线请求。
+    """
+    # 昨收盘中不变: 按交易日缓存, 否则分钟回测每根 bar 都拉一次全市场日线
+    key = (end_time or "")[:8] or time.strftime("%Y%m%d")
+    if _STATE.prev_close_key == key and _STATE.prev_close:
+        return _STATE.prev_close
+    daily = _fetch(C, codes, 2, end_time, "none")
+    result = {}
+    for code in codes:
+        frame = (daily or {}).get(code)
+        value = None
+        if frame is not None and len(frame) > 0:
+            if "preClose" in frame.columns:
+                try:
+                    value = float(frame["preClose"].iloc[-1])
+                except (TypeError, ValueError):
+                    value = None
+            if (value is None or not np.isfinite(value) or value <= 0) \
+                    and "close" in frame.columns and len(frame) >= 2:
+                try:
+                    value = float(frame["close"].iloc[-2])
+                except (TypeError, ValueError):
+                    value = None
+        result[code] = value if value and np.isfinite(value) and value > 0 else np.nan
+    _STATE.prev_close = result
+    _STATE.prev_close_key = key
+    return result
+
+def _rolling_ratio(values, n, start, end):
+    """[start,end) 内的 N 根量和 / 前 N 根量和 (今日基准)。窗口不满为 NaN。
+
+    与 polars rolling_sum(n).over(session) 同口径: 窗口内缺值 → NaN,
+    前 N 根也没凑齐 → NaN。对拍见 tests/test_qmt_minute_export.py。
+    """
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    out = np.full(values.shape, np.nan, dtype=np.float32)
+    seg = values[start:end]
+    if seg.size < n * 2:
+        return out
+    win = np.full(seg.shape, np.nan, dtype=np.float64)
+    win[n - 1:] = sliding_window_view(seg, n).sum(axis=1, dtype=np.float64)
+    prev = np.full(seg.shape, np.nan, dtype=np.float64)
+    prev[2 * n - 1:] = win[n - 1:-n]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ratio = np.where(prev > 0, win / prev, np.nan)
+    out[start:end] = ratio.astype(np.float32)
+    return out
+
+def _first_valid(values):
+    """每列第一个有限值 (缺失为 NaN)。"""
+    out = np.full(values.shape[1], np.nan, dtype=np.float32)
+    for column in range(values.shape[1]):
+        index = np.flatnonzero(np.isfinite(values[:, column]))
+        if index.size:
+            out[column] = values[index[0], column]
+    return out
+
+def _cum_extreme(values, maximum=True):
+    out = np.full(values.shape, np.nan, dtype=np.float32)
+    for column in range(values.shape[1]):
+        series = values[:, column]
+        index = np.flatnonzero(np.isfinite(series))
+        if not index.size:
+            continue
+        out[index, column] = (
+            np.maximum.accumulate(series[index]) if maximum
+            else np.minimum.accumulate(series[index])
+        )
+    return out
+
+def _intraday_fields(market, minute_index, prev_close_map):
+    """按 app/strategy/intraday_features.py 同口径算盘中特征 (T, N)。"""
+    close = market.close
+    open_ = market.open
+    high = market.high
+    low = market.low
+    volume = market.volume
+    amount = np.asarray(market.amount, dtype=np.float32)
+    finite = np.isfinite(close)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cum_vol = np.cumsum(np.where(finite, volume, 0.0), axis=0)
+        cum_amt = np.cumsum(np.where(np.isfinite(amount), amount, 0.0), axis=0)
+        vwap = np.where(cum_vol > 0, cum_amt / (cum_vol * 100.0), np.nan)
+        prev = np.array(
+            [prev_close_map.get(code, np.nan) for code in market.symbols],
+            dtype=np.float32)
+        pct_prev = np.where(prev > 0, close / prev[None, :] - 1.0, np.nan)
+        day_open = _first_valid(open_)
+        pct_open = np.where(day_open[None, :] > 0, close / day_open[None, :] - 1.0, np.nan)
+        cum_high = _cum_extreme(high, True)
+        cum_low = _cum_extreme(low, False)
+        high_dist = np.where(cum_high > 0, close / cum_high - 1.0, np.nan)
+        low_dist = np.where(cum_low > 0, close / cum_low - 1.0, np.nan)
+
+    hours = np.array([getattr(stamp, "hour", 0) for stamp in minute_index])
+    afternoon = np.flatnonzero(hours >= 13)
+    split = int(afternoon[0]) if afternoon.size else len(hours)
+    vol_ratios = {}
+    for n, name in ((1, "vol_ratio_1m_today"), (3, "vol_ratio_3m_today"),
+                    (5, "vol_ratio_5m_today")):
+        merged = np.full(market.shape, np.nan, dtype=np.float32)
+        for column in range(market.shape[1]):
+            series = np.where(np.isfinite(volume[:, column]), volume[:, column], np.nan)
+            morning = _rolling_ratio(series, n, 0, split)
+            afternoon_ratio = _rolling_ratio(series, n, split, len(series))
+            merged[:, column] = morning
+            merged[:, column] = np.where(
+                np.isfinite(afternoon_ratio), afternoon_ratio, merged[:, column])
+        vol_ratios[name] = merged
+
+    open_high = np.full(market.shape, np.nan, dtype=np.float32)
+    open_low = np.full(market.shape, np.nan, dtype=np.float32)
+    if split >= 30:
+        base_h = _cum_extreme(high[:30], True)[29]
+        base_l = _cum_extreme(low[:30], False)[29]
+        open_high[29:, :] = base_h[None, :]
+        open_low[29:, :] = base_l[None, :]
+    with np.errstate(invalid="ignore"):
+        open_high_dist = np.where(open_high > 0, close / open_high - 1.0, np.nan)
+        open_low_dist = np.where(open_low > 0, close / open_low - 1.0, np.nan)
+
+    return {
+        "price": close.astype(np.float32),
+        "vwap": vwap.astype(np.float32),
+        "pct_vs_prev_close": pct_prev.astype(np.float32),
+        "pct_from_open": pct_open.astype(np.float32),
+        "vol_ratio_1m_today": vol_ratios["vol_ratio_1m_today"],
+        "vol_ratio_3m_today": vol_ratios["vol_ratio_3m_today"],
+        "vol_ratio_5m_today": vol_ratios["vol_ratio_5m_today"],
+        "day_high_dist": high_dist.astype(np.float32),
+        "day_low_dist": low_dist.astype(np.float32),
+        "open_30m_high_dist": open_high_dist.astype(np.float32),
+        "open_30m_low_dist": open_low_dist.astype(np.float32),
+    }
+
+def _build_minute_market(C, raw, codes, end_time):
+    """分钟 K 字典 → MarketDataMatrix; fields 全是盘中特征。
+
+    end_time 用于取昨收涨跌幅基准; 非当日的 bar 一律剔除 (实时接口按
+    count 回退时会带上前几天的数据)。
+    """
+    import pandas as pd
+
+    usable = [
+        code for code in codes
+        if raw.get(code) is not None and len(raw.get(code)) > 0
+        and "close" in raw.get(code).columns
+    ]
+    if not usable:
+        return None
+    index = pd.DataFrame(raw[usable[0]]).index
+    for code in usable[1:]:
+        index = index.union(pd.DataFrame(raw[code]).index)
+    index = index.sort_values()
+    try:
+        today = end_time[:8] or time.strftime("%Y%m%d")
+        index = index[index.strftime("%Y%m%d") == today]
+    except (AttributeError, TypeError):
+        pass  # 索引不是 datetime 时不过滤, 交给下游按 NaN 忽略
+    if len(index) == 0:
+        return None
+    symbols = usable
+
+    def align(field):
+        result = np.full((len(index), len(symbols)), np.nan, dtype=np.float32)
+        for column, code in enumerate(symbols):
+            frame = raw.get(code)
+            if frame is None or field not in frame.columns:
+                continue
+            rows = index.get_indexer(frame.index)
+            keep = rows >= 0
+            result[rows[keep], column] = frame[field].astype(float).values[keep]
+        return result
+
+    open_ = align("open")
+    high = align("high")
+    low = align("low")
+    close = align("close")
+    volume = align("volume")
+    amount = align("amount")
+    valid = np.isfinite(close) & (close > 0)
+    volume = np.where(valid, volume, np.nan).astype(np.float32)
+    names, float_shares, total_shares = _stock_meta(C, symbols)
+    market = MarketDataMatrix(
+        open_, high, low, close, volume, valid, None, None, {},
+        symbols, names, list(index),
+    )
+    market.amount = amount
+    fields = _intraday_fields(market, index, _prev_close(C, symbols, end_time))
+    # basic_filter 的金额 / 市值门槛走这几列; 缺列会让 bound 被静默跳过。
+    fields["amount"] = amount.astype(np.float32)
+    fields["float_shares"] = np.broadcast_to(
+        np.asarray(float_shares, dtype=np.float32), market.shape)
+    fields["total_shares"] = np.broadcast_to(
+        np.asarray(total_shares, dtype=np.float32), market.shape)
+    market.fields = fields
+    return market
+
+def _minute_signals(market):
+    """当日信号 → 次日待执行买卖单; 信号定义都带 edge (当日上升沿)。
+
+    与仓库回测同口径: 分钟策略按「当日命中」筛出标的, 次日开盘成交
+    (entry_fill=open_t+1)。所以这里按整日取 any, 不是最后一根 bar。
+    """
+    entry_mask = declared_signal_mask(market, SIGNAL_DEFS_ENTRY)
+    basic = dict(BASIC_FILTER or {})
+    if not basic.get("enabled", True):
+        basic = {}
+    mask = build_basic_filter_mask(market, basic) if basic else None
+    if mask is None:
+        mask = np.ones(market.shape, dtype=bool)
+    entry_mask = entry_mask & mask
+    entry = entry_mask.any(axis=0)
+    if SIGNAL_DEFS_EXIT:
+        exit_ = declared_signal_mask(market, SIGNAL_DEFS_EXIT).any(axis=0)
+    else:
+        exit_ = np.zeros(market.shape[1], dtype=bool)
+    score = build_matrix_score(
+        market, entry_mask, SCORING, ORDER_BY, DESCENDING,
+        fallback=np.zeros(market.shape, dtype=np.float32),
+        directions=SCORING_DIRECTIONS,
+    )[-1]
+    return entry, exit_, score
+
+def _set_pending(market, entry, exit_):
+    """当日命中写入次日待执行集合。"""
+    _STATE.pending_buy = {
+        code for code, hit in zip(market.symbols, entry) if hit}
+    _STATE.pending_sell = {
+        code for code, hit in zip(market.symbols, exit_) if hit}
+
+def _execute_pending(C, market, today):
+    """次日开盘: 按待执行信号买卖, 风控与换仓交给 _trade。"""
+    if not (_STATE.pending_buy or _STATE.pending_sell):
+        return
+    if _STATE.minute_exec_date == str(today):
+        return
+    _STATE.minute_exec_date = str(today)
+    entry = np.array(
+        [code in _STATE.pending_buy for code in market.symbols], dtype=bool)
+    exit_ = np.array(
+        [code in _STATE.pending_sell for code in market.symbols], dtype=bool)
+    _trade(C, market, entry, exit_, market.close[-1], int(today))
+    _STATE.pending_buy = set()
+    _STATE.pending_sell = set()
+
+def _in_session(now=None):
+    import datetime as dt
+    now = now or dt.datetime.now()
+    minutes = now.hour * 60 + now.minute
+    return ((9 * 60 + 30) <= minutes < (11 * 60 + 30)) or \
+        ((13 * 60) <= minutes < (15 * 60))
+
+def _on_minute(C):
+    """实盘每 1 分钟: 早盘执行昨日信号, 尾盘(14:57)结算当日信号。"""
+    import datetime as dt
+
+    now = dt.datetime.now()
+    today = time.strftime("%Y%m%d")
+    if _STATE.minute_date != today:
+        _STATE.minute_date = today
+    raw = _fetch_minute(C, _STATE.codes, 240, "")
+    if not raw:
+        return
+    market = _build_minute_market(C, raw, _STATE.codes, "")
+    if market is None:
+        return
+    if _in_session(now):
+        _execute_pending(C, market, int(today))
+    if now.hour * 60 + now.minute >= 14 * 60 + 57:
+        # 收盘前最后一轮口径: 当日已完成 bar 的命中, 次日开盘执行
+        entry, exit_, _ = _minute_signals(market)
+        _set_pending(market, entry, exit_)
+
+def _finalize_minute_day(C, day):
+    """回测换日: 上一交易日的分钟帧已完整, 结算成次日待执行集合。"""
+    if not _STATE.minute_raw:
+        return
+    market = _build_minute_market(C, _STATE.minute_raw, _STATE.codes, day)
+    if market is None:
+        return
+    entry, exit_, _ = _minute_signals(market)
+    _set_pending(market, entry, exit_)
+
+def _handle_minute_bar(C):
+    """分钟回测: 逐 bar 累积当日 1 分钟 K, 不使用当日未来数据。
+
+    换日时上一日已完整 → 结算信号; 当日第一根 bar 执行上一日的待执行单
+    (与回测 open_t+1 同口径)。
+    """
+    if not C.do_back_test:
+        return
+    tag = "".join(ch for ch in str(C.get_bar_timetag(C.barpos)) if ch.isdigit())
+    if not tag:
+        return
+    day = tag[:8]
+    if _STATE.minute_date is None:
+        _STATE.minute_date = day
+    elif day != _STATE.minute_date:
+        _finalize_minute_day(C, _STATE.minute_date)
+        _STATE.minute_raw = {}
+        _STATE.minute_date = day
+    import pandas as pd
+
+    raw = _fetch_minute(C, _STATE.codes, 1, tag)
+    for code, frame in (raw or {}).items():
+        if frame is None or len(frame) == 0:
+            continue
+        old = _STATE.minute_raw.get(code)
+        _STATE.minute_raw[code] = (
+            pd.DataFrame(frame) if old is None
+            else pd.concat([old, pd.DataFrame(frame)]).groupby(level=0).last()
+        )
+    if not _STATE.minute_raw:
+        return
+    market = _build_minute_market(C, _STATE.minute_raw, _STATE.codes, tag)
+    if market is None:
+        return
+    _execute_pending(C, market, int(day))
 '''
 
 
@@ -858,7 +1324,16 @@ def _header(strategy, strategy_id: str, meta: dict) -> str:
         "5. 行情走 xtquant 原生接口 (xtdata) 取，不走 ContextInfo —— 后者在"
         "部分客户端是 pybind11 绑定，返回值转不成 Python 对象",
     ]
-    if strategy.matrix_strategy is None:
+    if strategy.execution_backend == "minute_filter":
+        lines.append(
+            "6. 分钟策略的 filter_minute_history() 不随导出运行，买卖点只按 "
+            "ENTRY_SIGNALS/EXIT_SIGNALS 的 csgi_ 盘中信号在 1 分钟 K 上重算"
+            "（导出期已校验两者等价）")
+        lines.append(
+            "7. 分钟策略逐 bar 累积当日 1 分钟 K，信号在当日结束后确定、"
+            "次日开盘按第一根 1m bar 价格成交（与回测 open_t+1 同口径）；"
+            "max_hold_days 在分钟模式不生效（分钟轴没有交易日序列）")
+    elif strategy.matrix_strategy is None:
         # 表达式策略没有可执行的 filter(), 入场/出场由 ENTRY/EXIT_SIGNALS 重算
         lines.append(
             "6. 表达式策略的 filter() 不随导出运行，买卖点只按 "
@@ -927,6 +1402,9 @@ def _constants(strategy, config: dict, params: dict, *, signals=None) -> str:
         "SIGNAL_DEFS_ENTRY = %r" % (_literal(entry_defs),),
         "SIGNAL_DEFS_EXIT = %r" % (_literal(exit_defs),),
         "HAS_MATRIX_STRATEGY = %r" % (signals is None),
+        "MINUTE_MODE = %r" % (
+            getattr(strategy, "execution_backend", "") == "minute_filter"),
+        "MINUTE_FIELDS = %r" % (["open", "high", "low", "close", "volume", "amount"],),
     ]
     return "\n".join(blocks)
 
@@ -962,6 +1440,15 @@ def _supported(strategy) -> None:
         return
     if backend == "polars_expr" and getattr(strategy, "filter_history_fn", None) is None:
         return  # 声明式信号直通, 见 _filter_equivalence_error
+    if backend == "minute_filter" and getattr(
+            strategy, "filter_minute_history_fn", None) is not None:
+        if int(getattr(strategy, "minute_daily_bars", 0) or 0) > 0:
+            # 导出侧只重算 csgi_ 盘中信号, 复现不了 filter_minute_history(daily=...)
+            raise QmtExportError(
+                "%s 的分钟策略声明了 daily_history_bars, 需要日线历史上下文; "
+                "QMT 导出只按盘中信号重算, 无法保证与回测一致, 因此不导出"
+                % strategy.meta.get("id", "?"))
+        return  # 入场只按 ENTRY_SIGNALS 的 csgi_ 盘中信号重算, 见 _minute_filter_equivalence_error
     if backend in _UNSUPPORTED_BACKENDS:
         raise QmtExportError(
             "%s 策略暂不支持导出为 QMT 脚本：%s"
@@ -1023,7 +1510,10 @@ def build_qmt_script(
     if strategy.matrix_strategy is None:
         entry_columns = _effective_signal_columns(strategy.entry_signals, overrides, "entry_signals")
         exit_columns = _effective_signal_columns(strategy.exit_signals, overrides, "exit_signals")
-        error = _filter_equivalence_error(strategy, params, entry_columns)
+        if strategy.execution_backend == "minute_filter":
+            error = _minute_filter_equivalence_error(strategy, params, entry_columns)
+        else:
+            error = _filter_equivalence_error(strategy, params, entry_columns)
         if error:
             raise QmtExportError("%s 无法导出: %s" % (strategy_id, error))
         declared_signals = (

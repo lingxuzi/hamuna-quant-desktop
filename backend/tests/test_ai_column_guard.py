@@ -95,33 +95,36 @@ def test_prepare_strategy_code_rejects_missing_column():
         _prepare_strategy_code(req)
 
 
-def test_valid_polars_strategy_passes():
-    result = AIStrategyGenerator().validate_code(VALID_POLARS_CODE)
+# 后端白名单 (只许可导出 QMT 的后端) 在 validate_code 更早一步就拦了历史后端,
+# 这里测的是列/窗口守卫本身, 直接调守卫, 不让无关规则遮住断言目标。
+def _source_problems(code: str) -> str:
+    gen = AIStrategyGenerator()
+    try:
+        gen._validate_source_columns(code, gen._extract_meta(code))
+    except ValueError as exc:
+        return str(exc)
+    return ""
 
-    assert result["valid"], result["error"]
+
+def test_valid_polars_strategy_passes():
+    assert _source_problems(VALID_POLARS_CODE) == ""
 
 
 def test_valid_history_strategy_passes():
-    result = AIStrategyGenerator().validate_code(VALID_HISTORY_CODE)
-
-    assert result["valid"], result["error"]
+    assert _source_problems(VALID_HISTORY_CODE) == ""
 
 
 def test_history_strategy_without_lookback_is_rejected():
-    code = VALID_HISTORY_CODE.replace("LOOKBACK_DAYS = 100\n", "")
-    result = AIStrategyGenerator().validate_code(code)
+    error = _source_problems(VALID_HISTORY_CODE.replace("LOOKBACK_DAYS = 100\n", ""))
 
-    assert not result["valid"]
-    assert "LOOKBACK_DAYS" in result["error"]
+    assert "LOOKBACK_DAYS" in error
 
 
 def test_history_strategy_without_over_symbol_is_rejected():
     # 多标的 × 多日面板上不带 .over("symbol") 会跨标的串数据 → 静默算错, 必须拦。
-    code = VALID_HISTORY_CODE.replace('.over("symbol")', "")
-    result = AIStrategyGenerator().validate_code(code)
+    error = _source_problems(VALID_HISTORY_CODE.replace('.over("symbol")', ""))
 
-    assert not result["valid"]
-    assert "over" in result["error"]
+    assert "over" in error
 
 
 def test_history_strategy_with_group_by_is_not_rejected():

@@ -715,6 +715,12 @@ def signal_column(market, definition):
         combined = term if combined is None else (combined & term)
     if combined is None:
         return np.zeros(market.shape, dtype=bool)
+    if definition.get("edge"):
+        # 盘中信号语义 = 当日条件的上升沿 (与 intraday_features.apply_intraday_edges
+        # 同口径): 第一条 bar 不触发, 只在 false→true 的那根 bar 输出 True。
+        previous = np.zeros_like(combined)
+        previous[1:] = combined[:-1]
+        combined = combined & ~previous
     return combined
 
 

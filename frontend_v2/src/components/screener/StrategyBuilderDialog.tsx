@@ -95,12 +95,12 @@ const DIRECTIONS = [
   { value: 'monitor', label: '监控' },
 ]
 
-// auto_qmt = 受限自选: 只在 QMT 可导出的 polars_expr / matrix_native 之间挑。
-type ExecutionBackend = 'auto' | 'auto_qmt' | 'polars_expr' | 'python_history_legacy' | 'matrix_native' | 'minute_filter'
+// AI 生成的策略必须导得进 QMT —— 这三种后端都有 QMT 等价物。
+// auto_qmt = 受限自选: 在这三档之间由模型决定。
+type ExecutionBackend = 'auto_qmt' | 'polars_expr' | 'matrix_native' | 'minute_filter'
 
 /** 执行后端档位。两处按钮组共用这一份, 免得两处漏改一个档。 */
 const BACKEND_OPTIONS: { value: ExecutionBackend; label: string }[] = [
-  { value: 'auto', label: '自动选择' },
   { value: 'auto_qmt', label: '自动(QMT)' },
   { value: 'polars_expr', label: 'Polars 表达式' },
   { value: 'matrix_native', label: '矩阵原生' },
@@ -216,6 +216,8 @@ import polars as pl
 META = {
     "id": "custom_minute_strategy",
     "name": "一分钟策略",
+    "description": "盘中信号触发后买入",
+    "tags": ["自定义", "分钟"],
     "asset_types": ["stock"],
     "timeframes": ["1m"],
     "basic_filter": {
@@ -223,14 +225,24 @@ ${renderBasicFilterPy(bf)}
     },
     "params": [],
     "scoring": {},
+    "order_by": "score",
+    "descending": True,
+    "limit": 100,
 }
+
 EXECUTION_BACKEND = "minute_filter"
-ENTRY_SIGNALS = []
+# 改成「自定义信号」里 timeframe=intraday 的信号 id
+ENTRY_SIGNALS = ["csgi_my_signal"]
 EXIT_SIGNALS = []
+STOP_LOSS = -0.05
+MAX_HOLD_DAYS = 1
 
 def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
-    # 输入为北京时间的当日分钟K，请在此添加分钟筛选规则。
-    return df.head(0).select("symbol", "close", pl.col("datetime").alias("last_datetime"))
+    hit = df.filter(pl.col("csgi_my_signal").fill_null(False))
+    return hit.group_by("symbol").agg(
+        close=pl.col("close").last(),
+        last_datetime=pl.col("datetime").max(),
+    )
 `
 }
 
@@ -251,14 +263,16 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
   const CUSTOM_TEMPLATE = useMemo(() => buildCustomTemplate(defaultBF), [defaultBF])
   const MATRIX_TEMPLATE = useMemo(() => MATRIX_TEMPLATE_FN(defaultBF), [defaultBF])
   const MINUTE_TEMPLATE = useMemo(() => buildMinuteTemplate(defaultBF), [defaultBF])
-  const templates: Partial<Record<ExecutionBackend, string>> = { polars_expr: CUSTOM_TEMPLATE, matrix_native: MATRIX_TEMPLATE, minute_filter: MINUTE_TEMPLATE }
+  const templates: Partial<Record<ExecutionBackend, string>> = {
+    polars_expr: CUSTOM_TEMPLATE, matrix_native: MATRIX_TEMPLATE, minute_filter: MINUTE_TEMPLATE,
+  }
   const [step, setStep] = useState(1)
   const [tab, setTab] = useState<'ai' | 'custom'>('ai')
   const [customCopied, setCustomCopied] = useState(false)
   const [name, setName] = useState('')
   const [description, setDescription] = useState('')
   const [direction, setDirection] = useState('long')
-  const [executionBackend, setExecutionBackend] = useState<ExecutionBackend>('auto')
+  const [executionBackend, setExecutionBackend] = useState<ExecutionBackend>('auto_qmt')
   const [rules, setRules] = useState('')
   const [code, setCode] = useState('')
   const [instruction, setInstruction] = useState('')
@@ -286,7 +300,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
 
   const resetDraftState = useCallback(() => {
     setStep(1); setTab('ai'); setName(''); setDescription(''); setDirection('long')
-    setExecutionBackend('auto'); setRules(''); setCode(''); setInstruction('')
+    setExecutionBackend('auto_qmt'); setRules(''); setCode(''); setInstruction('')
     setPreviewTab('params'); setStrategyId(''); setSource('ai'); setValidated(false); setTestPassed(null); setError('')
     setIterateEnabled(false); setIterateRounds([]); setIterateDraftId('')
     iterateSavedCodeRef.current = ''
@@ -314,12 +328,16 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
       setStep(d.step ?? 1); setName(d.name ?? ''); setDescription(d.description ?? '')
       setDirection(d.direction ?? 'long')
       const restoredCode = String(d.code ?? '')
+      // 老草稿里可能有已下线的后端 (auto / minute_filter / python_history_legacy):
+      // 回落到自动(QMT), 让下一次生成吐可导出 QMT 的版本。
+      const restored = String((d as any).executionBackend ?? '')
+      const inferred: ExecutionBackend = restoredCode.includes('matrix_native') ? 'matrix_native'
+        : restoredCode.includes('minute_filter') ? 'minute_filter'
+        : restoredCode.includes('polars_expr') ? 'polars_expr' : 'auto_qmt'
       setExecutionBackend(
-        (d as any).executionBackend
-        ?? (restoredCode.includes('minute_filter') ? 'minute_filter'
-          : restoredCode.includes('matrix_native') ? 'matrix_native'
-          : restoredCode.includes('python_history_legacy') ? 'python_history_legacy'
-          : 'auto'),
+        restored === 'auto_qmt' || restored === 'polars_expr' || restored === 'matrix_native'
+          || restored === 'minute_filter'
+          ? restored : inferred,
       )
       setRules(d.rules ?? ''); setCode(d.code ?? ''); setStrategyId(d.strategyId ?? '')
       setSource(restoredSource)
@@ -393,7 +411,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
         : tone === 'amber' ? 'border-border bg-base text-muted hover:border-amber-400/30' : 'border-border bg-base text-muted'
       return (
         <button key={o.value} type="button" aria-pressed={on} onClick={() => selectExecutionBackend(o.value)}
-          className={'ctl ctl-sm ctl-btn px-1.5' + (o.value === 'minute_filter' ? ' focus-visible:ring-2 focus-visible:ring-accent' : '') + ' ' + state}>
+          className={'ctl ctl-sm ctl-btn px-1.5 ' + state}>
           {o.label}
         </button>
       )
@@ -687,9 +705,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
                 <div>
                   <span className="text-[10px] text-muted/50 uppercase tracking-wider mb-1.5 block">策略规则</span>
                   <textarea value={rules} onChange={e => setRules(e.target.value)}
-                    placeholder={executionBackend === 'minute_filter'
-                      ? '例如：单分钟涨幅≥2%，且分钟成交量≥前20分钟均量的3倍（不含当前根）'
-                      : "描述你的策略逻辑，AI 会自动提取参数。例如：\n前一交易日满足 xx 且跌幅不低于 x%，今日出现 yy 形态，成交量较前一日放大 z 倍以上，且 close > maN ..."}
+                    placeholder={"描述你的策略逻辑，AI 会自动提取参数。例如：\n前一交易日满足 xx 且跌幅不低于 x%，今日出现 yy 形态，成交量较前一日放大 z 倍以上，且 close > maN ..."}
                     className="ctl-textarea ctl-textarea-lg w-full h-28 resize-none bg-base border-0 ring-1 ring-border/30 placeholder:text-muted/30 focus:ring-2 focus:ring-accent/30" />
                 </div>
                 <div className="flex w-full items-center justify-between rounded-lg border border-border/30 bg-surface/30 px-3 py-2">
