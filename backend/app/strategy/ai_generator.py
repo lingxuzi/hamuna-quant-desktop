@@ -479,11 +479,26 @@ class AIStrategyGenerator:
             backend = self._execution_backend
         qmt_only = self._allowed_backends is not None
         original_backend = backend
-        # 跨日需求被塞进 polars_expr 时, 唯一可行的修法是换后端, 不能要求「保留原后端」。
-        # 否则这一轮修复必然二次撞墙, 该类需求永远生成失败。
+        # polars_expr 现在也能做跨日: 声明 LOOKBACK_DAYS 后引擎会喂历史窗口。
+        # 只声明缺失 / 窗口不足时, 修法是补声明, 不是换后端。
+        needs_lookback = backend == "polars_expr" and "LOOKBACK_DAYS" in error
+        # 无限记忆算子 (cum_*/ewm_*) 换后端也没用: filter_history 在回测与实盘
+        # 拿到的窗口起点同样不同。唯一修法是换成有界窗口。
+        needs_bounded_window = backend == "polars_expr" and "无限记忆算子" in error
+        # 漏了 .over("symbol"): 补一句就行, 换后端只会把同一个错误换个地方犯。
+        needs_over = backend == "polars_expr" and "按标的切窗" in error
         cross_day_blocked = backend == "polars_expr" and "跨日算子" in error
-        if qmt_only and (backend not in self._allowed_backends or cross_day_blocked):
-            # 受限自选只有两档: 跨日逻辑唯一能落的 QMT 后端就是矩阵。
+        # 受限自选 (auto_qmt) 里 polars_expr 的 filter() 导不出 QMT —— 导出要求
+        # filter() 等价于 ENTRY_SIGNALS 的 OR, 任何自算的跨日条件都不满足。所以
+        # 跨日/窗口类错误一律落到矩阵后端, 不能靠「补 LOOKBACK_DAYS」蒙混过去。
+        # 窗口不足的报错不含「跨日算子」字样, 要单独认 (needs_lookback)。
+        if qmt_only and (
+            backend not in self._allowed_backends
+            or cross_day_blocked
+            or needs_lookback
+            or needs_bounded_window
+            or needs_over
+        ):
             backend = "matrix_native"
         if backend == "matrix_native":
             verb = "保留" if original_backend == "matrix_native" else "改为"
@@ -495,6 +510,25 @@ class AIStrategyGenerator:
             entrypoint_requirement = (
                 '保留 EXECUTION_BACKEND = "minute_filter" 和 timeframes=["1m"]，'
                 "只定义 filter_minute_history(df, params)，不得添加 filter() 或 filter_history()"
+            )
+        elif needs_bounded_window:
+            entrypoint_requirement = (
+                '保留 EXECUTION_BACKEND = "polars_expr" 与 filter()，'
+                "把 cum_sum/cum_*/ewm_* 改成 rolling_mean/rolling_sum 等有界窗口"
+                '（带 .over("symbol")），并声明 LOOKBACK_DAYS = <窗口大小>'
+            )
+        elif needs_over:
+            # 必须先于 cross_day_blocked: 切窗报错里也含「跨日算子」字样,
+            # 否则会被误判成「该换后端」, 把一句 .over 修成一次无谓的后端迁移。
+            entrypoint_requirement = (
+                '保留 EXECUTION_BACKEND = "polars_expr" 与 filter()，'
+                '给所有跨日算子补上 .over("symbol") 按标的切窗'
+            )
+        elif needs_lookback:
+            entrypoint_requirement = (
+                '保留 EXECUTION_BACKEND = "polars_expr" 与 filter()，'
+                "补上模块顶层 LOOKBACK_DAYS = <用到的最大滚动窗口>；"
+                '所有跨日算子必须带 .over("symbol")'
             )
         elif cross_day_blocked:
             entrypoint_requirement = (

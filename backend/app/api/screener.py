@@ -76,7 +76,11 @@ def _coverage_warnings(
     """
     try:
         required: int | None = None
-        rhb = getattr(engine, "required_history_bars", None)
+        # 用「声明窗口」而不是实际加载窗口: polars_expr 的加载窗口含停牌放宽倍数
+        # (×2), 拿它比会要求用户多回填一倍历史才能消掉警告。
+        rhb = getattr(engine, "declared_history_bars", None) or getattr(
+            engine, "required_history_bars", None
+        )
         if engine is not None and strategy_ids and callable(rhb):
             required = rhb(strategy_ids, params_map=params_map, overrides_map=overrides_map)
         cw = getattr(svc, "coverage_warnings", None)

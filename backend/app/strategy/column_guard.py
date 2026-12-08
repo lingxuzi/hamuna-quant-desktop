@@ -28,12 +28,19 @@ _SIGNAL_PREFIXES = ("csg_", "csgi_")
 # (回测照跑不报错)。现改为查已注册信号表, 不存在就报错让模型重写。
 _BUILTIN_SIGNAL_PREFIX = "signal_"
 
-# polars_expr 的 filter() 只拿到「当日一行一标的」快照: 跨日算子取不到值,
-# 而回测路径喂整段面板 → 两条路径口径不一致。此类算子一律禁用。
+# 跨日算子: 值依赖前面的行。默认 filter() 只拿到「当日一行一标的」快照时取不到值,
+# 而回测路径喂整段面板 → 两条路径口径不一致。
 _WINDOW_OPS = frozenset({
     "shift", "diff", "pct_change",
     "cum_sum", "cum_prod", "cum_max", "cum_min",
     "ewm_mean", "ewm_sum",
+})
+# 无限记忆算子: 值取决于窗口从哪天开始。声明 LOOKBACK_DAYS 能覆盖 shift/rolling_*
+# (依赖深度可声明), 但覆盖不了 cum_*/ewm_* —— 41 天窗口与 117 天面板必然算出
+# 不同的数, 且不报错。polars_expr 里永远禁用。
+_UNBOUNDED_WINDOW_OPS = frozenset({
+    "cum_sum", "cum_prod", "cum_max", "cum_min", "cum_count",
+    "ewm_mean", "ewm_sum", "ewm_std", "ewm_var",
 })
 _ROLLING_OPS = frozenset({
     "rolling_mean", "rolling_sum", "rolling_std", "rolling_var",
@@ -103,6 +110,17 @@ def _window_ops(tree: ast.AST) -> set[str]:
     return ops
 
 
+def _unbounded_window_ops(tree: ast.AST) -> set[str]:
+    """无限记忆算子 (cum_* / ewm_*): 值取决于窗口起点, 任何固定窗口都对不上回测。"""
+    return {
+        node.func.attr
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr in _UNBOUNDED_WINDOW_OPS
+    }
+
+
 def _ungrouped_window_ops(tree: ast.AST) -> set[str]:
     """跨日算子未按标的切窗: 多标的帧上会把上一个标的的值串到下一个标的。
 
@@ -153,24 +171,39 @@ def _param_bound(meta: dict, name: str) -> int | None:
 
 
 def _required_window(tree: ast.AST, meta: dict) -> int | None:
-    """filter_history 内用到的最大滚动窗口 (交易日); 不可证明时返回 None。"""
+    """用到的最大历史依赖深度 (交易日); 不可证明时返回 None。
+
+    滚动窗口需要 window 行; shift(n)/diff(n)/pct_change(n) 需要 n+1 行。
+    """
     sizes: list[int] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
             continue
-        if node.func.attr not in _ROLLING_OPS:
+        op = node.func.attr
+        if op in _ROLLING_OPS:
+            size_node = node.args[0] if node.args else next(
+                (kw.value for kw in node.keywords if kw.arg == "window_size"), None
+            )
+            offset = 0
+        elif op in _WINDOW_OPS and op not in _UNBOUNDED_WINDOW_OPS:
+            # shift/diff/pct_change(n) 需要 n+1 行。cum_*/ewm_* 的依赖深度不可声明
+            # (见 _UNBOUNDED_WINDOW_OPS), 不能当成 1 天来要求窗口。
+            size_node = node.args[0] if node.args else None
+            offset = 1
+        else:
             continue
-        size_node = node.args[0] if node.args else next(
-            (kw.value for kw in node.keywords if kw.arg == "window_size"), None
-        )
         if size_node is None:
-            return None
+            if op in _ROLLING_OPS:
+                return None
+            # shift()/diff()/pct_change() 无参时 polars 默认 n=1 → 需要 2 行。
+            sizes.append(1 + offset)
+            continue
         size = _int_value(size_node)
         if size is None and isinstance(size_node, ast.Name):
             size = _param_bound(meta, size_node.id)
         if size is None:
             return None
-        sizes.append(size)
+        sizes.append(size + offset)
     return max(sizes) if sizes else None
 
 
@@ -248,13 +281,40 @@ def check_strategy_source(code: str, backend: str, meta: dict | None = None) -> 
         )
 
     if backend == "polars_expr":
-        ops = sorted(_window_ops(tree))
-        if ops:
+        # filter() 的输入帧是「N 个交易日 × 全市场」: 声明 LOOKBACK_DAYS 后引擎
+        # 会喂历史窗口 (与回测同一口径), 跨日算子才可用; 没声明就只有当日一行。
+        unbounded = sorted(_unbounded_window_ops(tree))
+        if unbounded:
             problems.append(
-                "polars_expr 的 filter() 每日每标的只有一行, 不能用跨日算子 "
-                + ", ".join(ops)
-                + "; 需要多日判断请改用 python_history_legacy + filter_history()"
+                "polars_expr 不能用无限记忆算子 " + ", ".join(unbounded)
+                + " — 取值取决于窗口从哪天开始, 有限窗口与回测全量 panel 必然不一致; "
+                "改用 rolling_mean/rolling_sum 等有界窗口, 或用 python_history_legacy"
             )
+        ops = sorted(_window_ops(tree))
+        declared = _declared_lookback(tree, meta) or 0
+        if ops and declared <= 1:
+            problems.append(
+                "polars_expr 的 filter() 未声明 LOOKBACK_DAYS, 输入只有当日一行, "
+                "不能用跨日算子 " + ", ".join(ops)
+                + "; 请声明 LOOKBACK_DAYS = <最大滚动窗口> (跨日算子须带 "
+                '.over("symbol"))'
+            )
+        elif ops:
+            ungrouped = sorted(_ungrouped_window_ops(tree))
+            if ungrouped:
+                problems.append(
+                    "filter() 拿到的是多标的 × 多日窗口, 跨日算子 "
+                    + ", ".join(ungrouped)
+                    + ' 必须带 .over("symbol") 按标的切窗, 否则会把上一个标的的数据'
+                    "串到下一个标的 (不报错, 但结果全错)"
+                )
+            required = _required_window(tree, meta)
+            if required and declared < required:
+                problems.append(
+                    f"filter() 需要至少 {required} 个交易日的历史窗口, "
+                    f"但只声明了 LOOKBACK_DAYS={declared}; "
+                    f"请声明 LOOKBACK_DAYS = {required} 或更大"
+                )
 
     if backend == "python_history_legacy":
         ungrouped = sorted(_ungrouped_window_ops(tree))

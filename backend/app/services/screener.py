@@ -323,7 +323,11 @@ class ScreenerService:
         )
 
         warmup = 60
-        start = target_date - timedelta(days=min((lookback_days + warmup) * 2, 180))
+        # 只截「自然日 → 交易日」的换算余量, 不设硬上限: 窗口由策略声明的
+        # LOOKBACK_DAYS 决定, 封顶 180 自然日会让声明 120 天以上的策略静默少拿
+        # 一半历史 (rolling 值全 null 或与回测不一致)。实测 400 自然日 ≈ 266
+        # 交易日 / 138 万行, 扫描 0.2s, 不必为性能封顶。
+        start = target_date - timedelta(days=(lookback_days + warmup) * 2)
 
         enriched_dir = self.repo.store.data_dir / self._enriched_dirname
         # 同 _compute_enriched_full: turnover_rate 存储列随行透传 (#187)

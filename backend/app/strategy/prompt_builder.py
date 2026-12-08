@@ -24,7 +24,10 @@ DIRECTION_CN = {"long": "做多", "short": "做空", "monitor": "监控"}
 _BACKEND_AUTO_RULE = """执行后端：由你根据规则自行选择（不要向用户索要）——
 - 规则只涉及当日快照（价、量、当日指标、signal_* 信号列）→ polars_expr + filter()
 - 规则含「上穿/下穿/金叉/死叉、连续 N 日、N 日新高、涨停后第 X 日、前高/前低、
-  最近 N 天内出现过」等任何需要多日比较的条件 → python_history_legacy + filter_history()
+  最近 N 天内出现过」等多日比较 → 仍用 polars_expr + filter()，并在模块顶层声明
+  LOOKBACK_DAYS = <最大滚动窗口>；所有跨日算子必须带 .over("symbol")
+- 只有需要物化自造辅助列、或按行级逻辑丢行/去重时才用
+  python_history_legacy + filter_history()
 - 用户明确点名分钟或矩阵口径时才用 minute_filter / matrix_native"""
 
 # 受限自选: 只在 QMT 可导出的后端里挑。跨日规则必须落到 matrix_native ——

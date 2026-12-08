@@ -79,7 +79,7 @@ RULES = """
 def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
     """策略核心过滤逻辑。
 
-    df:     Stage 1 基础过滤后的 enriched 数据
+    df:     当日切片; 声明 LOOKBACK_DAYS 后是「N 个交易日 × 全市场」窗口
     params: META.params 中定义的参数值 (用户可在前端覆盖)
 
     返回:   Polars 布尔表达式 (pl.Expr)
@@ -91,18 +91,25 @@ def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
     )
 ```
 
-### 历史窗口策略（filter_history）
+需要跨日比较时在模块顶层加 `LOOKBACK_DAYS = <最大滚动窗口>`，跨日算子带
+`.over("symbol")`；引擎只保留 `date == as_of` 的命中行，与回测口径一致。
 
-普通 `filter()` 只接收当前日期的单日数据。当策略需要以下逻辑时，必须使用 `filter_history()`：
+### 跨日策略：优先仍是 filter() + LOOKBACK_DAYS
+
+普通 `filter()` 默认只接收当前日期的单日数据。声明 `LOOKBACK_DAYS = N` 后输入变成
+「N 个交易日 × 全市场」，因此以下逻辑可以直接用 `filter()` 做（跨日算子必须带
+`.over("symbol")`）：
 
 - "最近 N 天内出现过某个事件"（如涨停、金叉）
 - "某个事件发生后的第 X 天"（如涨停后放量下跌）
-- "前高 / 前低 / 上次某事件的价格"等需要回溯历史的自定义字段
-- 任何需要多日数据才能计算的时序逻辑
+- "前高 / 前低 / 上次某事件的价格"等需要回溯历史的判断
 
-**不需要** `filter_history()` 的场景：只用当日指标列做比较（如 close > ma60、rsi_14 < 30）。
+`filter_history()` 只用于 `filter()` 表达不了的场景：要物化自造辅助列给后续环节用，
+或需要按行级逻辑丢行/去重（它返回 DataFrame 而不是 Expr）。
 
-策略必须显式声明唯一执行后端：普通表达式使用 `EXECUTION_BACKEND = "polars_expr"`，历史窗口使用 `EXECUTION_BACKEND = "python_history_legacy"`；不要同时定义 `filter()` 和 `filter_history()`。`META` 同时声明 `asset_types` 与 `timeframes`。
+策略必须显式声明唯一执行后端：`filter()` 用 `EXECUTION_BACKEND = "polars_expr"`，
+`filter_history()` 用 `EXECUTION_BACKEND = "python_history_legacy"`；不要同时定义
+两者。`META` 同时声明 `asset_types` 与 `timeframes`。
 
 ```python
 LOOKBACK_DAYS = 8  # 回看交易日数，根据策略需要设置

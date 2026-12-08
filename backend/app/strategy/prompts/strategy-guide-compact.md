@@ -14,8 +14,9 @@
 8. 优先 Polars 向量化；只用真实存在的方法（`rolling_mean/_sum/_std/_min/_max/_median`、`ewm_mean`；无 `rolling_count`）。
 9. `META` 须为顶层字面量字典（可用 `META: dict = {...}`），禁止改名或动态构造。
 10. 后端按规则自选：只有当日快照条件 → `polars_expr`；含上穿/下穿/金叉/死叉、
-    连续 N 日、N 日新高、前高前低、最近 N 天内出现过等任何多日比较 → `python_history_legacy`。
-    跨日条件写进 `filter()` 必然失败。
+    连续 N 日、N 日新高、前高前低、最近 N 天内出现过等多日比较 → 仍是 `polars_expr`
+    + 顶层 `LOOKBACK_DAYS = <最大滚动窗口>`（跨日算子带 `.over("symbol")`）；
+    要物化辅助列或按行丢行（返回 DataFrame）时才用 `python_history_legacy`。
     若限定 QMT 可导出后端：多日比较改用 `matrix_native` + `valid_shift`，不生成 `filter_history()`。
 
 ## 文件结构
@@ -51,16 +52,14 @@ def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
     return pl.lit(True)
 ```
 
-`filter()` 只拿到「当日一行一标的」的快照：不会先跑 `with_columns`，所以不能引用自造辅助列；
-当日没有历史，`shift/rolling_*/diff/cum_*` 等跨日算子取不到值，一律禁用。
-信号列（`signal_*`）本身已含跨日语义，`polars_expr` 里可直接用
-`pl.col("signal_ma_golden_5_20").fill_null(False)` 过滤，不必自己算上穿。
+`filter()` 不会先跑 `with_columns`，不能引用自造辅助列。默认只拿到「当日一行一标的」；
+声明 `LOOKBACK_DAYS = N` 后输入变成「N 个交易日 × 全市场」，跨日算子才可用且必须带
+`.over("symbol")`（不带会串票，静默算错）。`signal_*` 已含跨日语义，可直接引用。
 
 ## 何时使用 filter_history
 
-普通 `filter()` 只判断当日数据。规则涉及以下场景时必须用 `filter_history(df, params) -> pl.DataFrame`：
-最近 N 天内出现过某事件；涨停后第 X 天、上次涨停价、前高前低；连续 N 天阴跌/阳线等
-时序逻辑；以及任何需要多日数据才能判断的条件。
+只有 `filter()` 表达不了的才用它（返回 DataFrame，能丢行、能物化新列）：要输出自造
+辅助列，或按行级逻辑剔除/去重。仅仅「多日比较」不再是换后端的理由。
 
 历史窗口策略要声明：
 

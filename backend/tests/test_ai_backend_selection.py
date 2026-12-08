@@ -155,6 +155,69 @@ async def test_repair_prompt_allows_switching_backend_on_cross_day_error(monkeyp
 
 
 @pytest.mark.asyncio
+async def test_repair_prompt_fixes_missing_over_before_switching_backend(monkeypatch):
+    """漏 .over 的报错里也含「跨日算子」, 不能误判成该换后端。"""
+    gen = AIStrategyGenerator(execution_backend="polars_expr")
+    captured: dict[str, str] = {}
+
+    async def fake_call(prompt: str, guide: str) -> str:
+        captured["prompt"] = prompt
+        return "```python\nprint('stub')\n```"
+
+    monkeypatch.setattr(gen, "_call_llm", fake_call)
+    error = (
+        "策略静态校验失败: filter() 拿到的是多标的 × 多日窗口, 跨日算子 shift "
+        "必须带 .over(\"symbol\") 按标的切窗"
+    )
+    await gen.repair_code(_CROSS_DAY_IN_POLARS, error)
+
+    prompt = captured["prompt"]
+    assert ".over" in prompt
+    assert "python_history_legacy" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_auto_qmt_repair_moves_lookback_error_to_matrix(monkeypatch):
+    """受限自选里 polars_expr 的 filter() 导不出 QMT: 补 LOOKBACK_DAYS 也救不了, 必须换矩阵。"""
+    gen = AIStrategyGenerator(execution_backend="auto_qmt")
+    captured: dict[str, str] = {}
+
+    async def fake_call(prompt: str, guide: str) -> str:
+        captured["prompt"] = prompt
+        return "```python\nprint('stub')\n```"
+
+    monkeypatch.setattr(gen, "_call_llm", fake_call)
+    error = "策略静态校验失败: polars_expr 的 filter() 未声明 LOOKBACK_DAYS, 输入只有当日一行"
+    await gen.repair_code(_CROSS_DAY_IN_POLARS, error)
+
+    prompt = captured["prompt"]
+    assert "matrix_native" in prompt
+    assert "补上模块顶层 LOOKBACK_DAYS" not in prompt
+
+
+@pytest.mark.asyncio
+async def test_repair_prompt_asks_bounded_window_for_cumulative_ops(monkeypatch):
+    """cum_*/ewm_* 在 polars_expr 被禁: 换后端也救不了, 修复提示必须要求改有界窗口。"""
+    gen = AIStrategyGenerator(execution_backend="polars_expr")
+    captured: dict[str, str] = {}
+
+    async def fake_call(prompt: str, guide: str) -> str:
+        captured["prompt"] = prompt
+        return "```python\nprint('stub')\n```"
+
+    monkeypatch.setattr(gen, "_call_llm", fake_call)
+    error = (
+        "策略静态校验失败: polars_expr 不能用无限记忆算子 cum_sum — 取值取决于"
+        "窗口从哪天开始, 有限窗口与回测全量 panel 必然不一致"
+    )
+    await gen.repair_code(_CROSS_DAY_IN_POLARS, error)
+
+    prompt = captured["prompt"]
+    assert "rolling_mean" in prompt
+    assert "python_history_legacy" not in prompt
+
+
+@pytest.mark.asyncio
 async def test_repair_prompt_keeps_backend_when_error_is_unrelated(monkeypatch):
     """非跨日错误仍然保留原后端, 不制造无谓改动。"""
     gen = AIStrategyGenerator(execution_backend="polars_expr")

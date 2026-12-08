@@ -56,6 +56,11 @@ MAX_COMPOSITE_CHILDREN = 8
 
 _MISSING_COLUMN_RE = re.compile(r'unable to find column "([^"]+)"')
 
+# polars_expr 声明 LOOKBACK_DAYS=N 时实际加载的窗口 = N × 该倍数。
+# 停牌/次新股在全局 N 个交易日里行数不足 N, rolling_* 会 null 掉而回测不会;
+# 实测 2024 上半年 5272 只 / N=40: 1x 缺 82 只, 2x 只剩 9 只 (确实上市不足 N 天)。
+_POLARS_WINDOW_MULTIPLIER = 2
+
 
 def strategy_runtime_error(strategy_id: str, exc: Exception) -> ValueError:
     """把策略执行期的 polars 异常翻译成可读中文错误。
@@ -819,6 +824,32 @@ class StrategyEngine:
         params_map: dict[str, dict] | None = None,
         overrides_map: dict[str, dict] | None = None,
     ) -> int:
+        """实际要加载的历史窗口 (交易日)。与 declared_history_bars 的差别只有
+        polars_expr 的停牌放宽倍数 —— 数据充足性提示应该比的是声明窗口, 不是它。"""
+        return self._history_bars(
+            strategy_ids, params_map=params_map, overrides_map=overrides_map, widen=True
+        )
+
+    def declared_history_bars(
+        self,
+        strategy_ids: list[str],
+        *,
+        params_map: dict[str, dict] | None = None,
+        overrides_map: dict[str, dict] | None = None,
+    ) -> int:
+        """策略自己声明的历史窗口, 不含停牌放宽倍数。"""
+        return self._history_bars(
+            strategy_ids, params_map=params_map, overrides_map=overrides_map, widen=False
+        )
+
+    def _history_bars(
+        self,
+        strategy_ids: list[str],
+        *,
+        params_map: dict[str, dict] | None = None,
+        overrides_map: dict[str, dict] | None = None,
+        widen: bool,
+    ) -> int:
         params_map = params_map or {}
         overrides_map = overrides_map or {}
         required = 1
@@ -852,24 +883,49 @@ class StrategyEngine:
                 child_ids = [c.strategy_id for c in strategy.composite.children]
                 required = max(
                     required,
-                    self.required_history_bars(child_ids, params_map=params_map),
+                    self._history_bars(
+                        child_ids,
+                        params_map=params_map,
+                        overrides_map=overrides_map,
+                        widen=widen,
+                    ),
                 )
-            elif strategy.filter_history_fn:
-                # lookback_days 优先取自解析后的参数(默认值/保存覆盖/本次调用),
-                # 静态 LOOKBACK_DAYS 兜底。策略可能只把窗口声明为参数
-                # (如 AI 生成策略), 此时 strategy.lookback_days 回退到 1,
-                # 不解析参数会低估历史需求 → build_strategy_context 跳过加载 → 运行时报错。
+            elif strategy.filter_history_fn or strategy.execution_backend == "polars_expr":
+                # 声明了历史窗口的策略都要窗口: filter_history 是显式的;
+                # polars_expr 声明 LOOKBACK_DAYS 时同样要 —— 否则 filter() 只拿到
+                # 当日切片, 跨日算子静默全 null, 与回测 (喂多日 panel) 口径分叉。
+                # 只认 polars_expr: minute_filter 的 context.history 是分钟K。
                 params = self.resolve_params(
                     strategy,
                     params_map.get(strategy_id),
                     overrides_map.get(strategy_id),
                 )
-                lookback = int(strategy.lookback_days)
-                param_lookback = params.get("lookback_days")
-                if isinstance(param_lookback, (int, float)) and param_lookback > 0:
-                    lookback = max(lookback, int(param_lookback))
+                lookback = self.declared_window_bars(strategy, params)
+                if (
+                    widen
+                    and lookback > 1
+                    and strategy.execution_backend == "polars_expr"
+                    and strategy.filter_history_fn is None
+                ):
+                    # 停牌股在全局 N 个交易日里行数不足 N, rolling_* 会 null 掉;
+                    # 回测喂的是更长的 panel, 这些票有值。窗口按倍数放宽到实测无差异
+                    # (2024 上半年 5272 只 / N=40: 1x 缺 82 只, 2x 缺 9 只 = 从不足 N 行)。
+                    lookback *= _POLARS_WINDOW_MULTIPLIER
                 required = max(required, lookback)
         return required
+
+    @staticmethod
+    def declared_window_bars(strategy: StrategyDef, params: dict) -> int:
+        """策略声明的历史窗口 (交易日)。1 = 只需要当日数据。
+
+        lookback_days 优先取解析后的参数 (AI 策略常只把窗口写成参数), 静态
+        LOOKBACK_DAYS 兜底 —— 只看 strategy.lookback_days 会低估历史需求。
+        """
+        lookback = int(strategy.lookback_days)
+        param_lookback = (params or {}).get("lookback_days")
+        if isinstance(param_lookback, (int, float)) and param_lookback > 0:
+            lookback = max(lookback, int(param_lookback))
+        return max(1, lookback)
 
     def prepare_realtime_matrix(
         self,
@@ -1178,9 +1234,31 @@ class StrategyEngine:
 
         # Stage 2: 策略过滤
         if s.filter_fn:
+            # 声明了 LOOKBACK_DAYS 的 polars_expr 策略在历史窗口上求值, 而不是当日
+            # 切片 —— rolling_*/shift/over 才有值, 与回测 (喂多日 panel) 同一口径。
+            # 掩码必须先算完整窗口再取 as_of 行: 先截当日会截断 shift 需要的历史行。
+            # 命中结果按 symbol 回落到已过基础过滤/pool 的当日 df, 保持 Stage 1 语义。
+            filter_src = df
+            if (
+                history is not None
+                and not history.is_empty()
+                and "date" in history.columns
+                and self.declared_window_bars(s, params) > 1
+            ):
+                filter_src = history
             try:
-                expr = s.filter_fn(df, params)
-                df = df.filter(expr)
+                expr = s.filter_fn(filter_src, params)
+                if filter_src is not df:
+                    allowed = (
+                        filter_src.filter(expr.fill_null(False))
+                        .filter(pl.col("date") == as_of)["symbol"]
+                        .cast(pl.Utf8)
+                        .unique()
+                        .to_list()
+                    )
+                    df = df.filter(pl.col("symbol").cast(pl.Utf8).is_in(allowed))
+                else:
+                    df = df.filter(expr)
             except Exception as exc:  # 统一翻译成可读错误 (API 层只捕 ValueError)
                 raise strategy_runtime_error(strategy_id, exc) from exc
 
