@@ -196,6 +196,81 @@ async def test_auto_qmt_repair_moves_lookback_error_to_matrix(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_auto_qmt_repair_moves_export_error_to_matrix(monkeypatch):
+    """导出闸门判不过时 (filter 引用了信号之外的列) 必须换矩阵实现。"""
+    gen = AIStrategyGenerator(execution_backend="auto_qmt")
+    captured: dict[str, str] = {}
+
+    async def fake_call(prompt: str, guide: str) -> str:
+        captured["prompt"] = prompt
+        return "```python\nprint('stub')\n```"
+
+    monkeypatch.setattr(gen, "_call_llm", fake_call)
+    error = (
+        "生成结果导不出 QMT: filter() 引用了信号之外的列 close, ma20; "
+        "QMT 导出只重算 ENTRY_SIGNALS 里声明的已注册信号"
+    )
+    await gen.repair_code(_CROSS_DAY_IN_POLARS, error)
+
+    prompt = captured["prompt"]
+    assert "matrix_native" in prompt and "MATRIX_STRATEGY" in prompt
+    # 骨架必须写出来, 否则模型只会把 EXECUTION_BACKEND 改掉、留着 polars 代码
+    assert "compute_signals" in prompt
+    assert "补上模块顶层 LOOKBACK_DAYS" not in prompt
+
+
+# 当日自算条件: 静态校验完全合法, 但 QMT 侧算不出来 —— 导出时才炸。
+_SELF_COMPUTED_SAME_DAY = '''"""均线多头+放量"""
+import polars as pl
+
+META = {
+    "id": "ai_sd",
+    "name": "均线多头放量",
+    "params": [],
+    "scoring": {},
+}
+
+EXECUTION_BACKEND = "polars_expr"
+ENTRY_SIGNALS = []
+EXIT_SIGNALS = []
+
+def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
+    return (pl.col("ma5") > pl.col("ma20")) & (pl.col("vol_ratio_5d") > 1.5)
+'''
+
+
+def test_auto_qmt_rejects_self_computed_filter():
+    """auto_qmt 承诺「生成即可导出」: 自算 filter 必须在生成期就判失败。"""
+    result = AIStrategyGenerator(execution_backend="auto_qmt").validate_code(
+        _SELF_COMPUTED_SAME_DAY
+    )
+    assert not result["valid"]
+    assert result["error"].startswith("生成结果导不出 QMT: ")
+    assert "ma20" in result["error"]
+    assert AIStrategyGenerator.needs_structural_repair(result)
+    # 普通 auto 没有导出承诺, 同一份代码必须放行
+    assert AIStrategyGenerator(execution_backend="auto").validate_code(
+        _SELF_COMPUTED_SAME_DAY
+    )["valid"]
+
+
+_DECLARED_SIGNAL_ONLY = _SELF_COMPUTED_SAME_DAY.replace(
+    'ENTRY_SIGNALS = []',
+    'ENTRY_SIGNALS = ["signal_limit_up"]',
+).replace(
+    'return (pl.col("ma5") > pl.col("ma20")) & (pl.col("vol_ratio_5d") > 1.5)',
+    'return pl.col("signal_limit_up")',
+)
+
+
+def test_auto_qmt_accepts_filter_made_of_declared_signals():
+    """只由 ENTRY_SIGNALS 组合而成的 filter() 才是 QMT 可重算的形态。"""
+    assert AIStrategyGenerator(execution_backend="auto_qmt").validate_code(
+        _DECLARED_SIGNAL_ONLY
+    )["valid"]
+
+
+@pytest.mark.asyncio
 async def test_repair_prompt_asks_bounded_window_for_cumulative_ops(monkeypatch):
     """cum_*/ewm_* 在 polars_expr 被禁: 换后端也救不了, 修复提示必须要求改有界窗口。"""
     gen = AIStrategyGenerator(execution_backend="polars_expr")

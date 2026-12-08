@@ -30,13 +30,17 @@ _BACKEND_AUTO_RULE = """执行后端：由你根据规则自行选择（不要�
   python_history_legacy + filter_history()
 - 用户明确点名分钟或矩阵口径时才用 minute_filter / matrix_native"""
 
-# 受限自选: 只在 QMT 可导出的后端里挑。跨日规则必须落到 matrix_native ——
-# python_history_legacy 无矩阵等价物, 导出的 QMT 脚本跑不动。
+# 受限自选: 只在 QMT 可导出的后端里挑。判据不是「当天还是多日」, 而是
+# 「filter() 能不能被 QMT 侧重算出来」—— QMT 没有 polars, 导出只重算
+# ENTRY_SIGNALS 里声明的已注册信号, 自算条件全部丢失 (买得比回测多)。
+# 所以 python_history_legacy / 自算 polars_expr 都不能用, 多日与自算一律走矩阵。
 _BACKEND_AUTO_QMT_RULE = """执行后端：只在 polars_expr 与 matrix_native 之间自选（不得使用其它后端）——
-- 规则只涉及当日快照（价、量、当日指标、signal_* 信号列）→ polars_expr + filter()
-- 规则含「上穿/下穿/金叉/死叉、连续 N 日、N 日新高、涨停后第 X 日、前高/前低、
-  最近 N 天内出现过」等任何需要多日比较的条件 → matrix_native + MATRIX_STRATEGY，
-  跨日用 `from app.backtest.matrix import valid_shift as shift` 按有效观测平移
+- polars_expr 只在「filter() 完全由 ENTRY_SIGNALS 里已注册的信号列组合而成」时可用
+  （例：ENTRY_SIGNALS = ["signal_limit_up"]，filter() 返回 pl.col("signal_limit_up")）
+- 其它一切情况（自己比较均线/量比/涨跌幅，或含「上穿/下穿/金叉/死叉、连续 N 日、
+  N 日新高、涨停后第 X 日、前高/前低、最近 N 天内出现过」等多日比较）
+  → matrix_native + MATRIX_STRATEGY，跨日用
+  `from app.backtest.matrix import valid_shift as shift` 按有效观测平移
 - 本要求优先于系统指南中「多日条件用 python_history_legacy」的通用规则：
   python_history_legacy 不可用，不要生成 filter_history()"""
 

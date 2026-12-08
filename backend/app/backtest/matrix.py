@@ -4107,7 +4107,14 @@ def matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
         or (name.startswith("momentum_") and name.endswith("d"))
     )
     if not supported:
-        raise ValueError(f"unsupported matrix feature: {name}")
+        # 报错要自带正确写法: 这条消息会原样回给 AI 修复轮, 只说「不支持」会让
+        # 模型继续猜 (matrix_feature(market, "valid") / market.data 这类)。
+        raise ValueError(
+            f"unsupported matrix feature: {name}; 行情数组直接取属性 "
+            "market.close/open/high/low/volume (没有 market.data 属性), "
+            "有效掩码用 valid = np.isfinite(market.close) (没有 valid 特征), "
+            "可交易用 market.tradable"
+        )
     with _activate_valid_bar_index(market.valid_bars):
         return _cached_matrix_operation(
             "matrix_feature",

@@ -1,6 +1,6 @@
 # AI 策略生成精简指南
 
-只生成一个完整 Python 策略文件，直接输出代码，不要输出 Markdown 解释。
+只生成一个完整 Python 策略文件，直接输出代码，不要 Markdown 解释。
 
 ## 必须遵守
 
@@ -17,7 +17,8 @@
     连续 N 日、N 日新高、前高前低、最近 N 天内出现过等多日比较 → 仍是 `polars_expr`
     + 顶层 `LOOKBACK_DAYS = <最大滚动窗口>`（跨日算子带 `.over("symbol")`）；
     要物化辅助列或按行丢行（返回 DataFrame）时才用 `python_history_legacy`。
-    若限定 QMT 可导出后端：多日比较改用 `matrix_native` + `valid_shift`，不生成 `filter_history()`。
+    若限定 QMT 可导出后端：`polars_expr` 仅在 `filter()` 只由 `ENTRY_SIGNALS` 的已注册信号
+    组合时可用（QMT 侧无 polars，自算条件导出后整段丢失）；其余一律 `matrix_native`。
 
 ## 文件结构
 
@@ -56,10 +57,10 @@ def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
 声明 `LOOKBACK_DAYS = N` 后输入变成「N 个交易日 × 全市场」，跨日算子才可用且必须带
 `.over("symbol")`（不带会串票，静默算错）。`signal_*` 已含跨日语义，可直接引用。
 
-## 何时使用 filter_history
+## 何时用 filter_history
 
-只有 `filter()` 表达不了的才用它（返回 DataFrame，能丢行、能物化新列）：要输出自造
-辅助列，或按行级逻辑剔除/去重。仅仅「多日比较」不再是换后端的理由。
+只有 `filter()` 表达不了的才用它（返回 DataFrame：输出辅助列、按行剔除/去重）。
+仅仅「多日比较」不再是换后端的理由。
 
 历史窗口策略要声明：
 
@@ -91,14 +92,13 @@ enriched 只内置 ma5/10/20/30/60，没有 MA100 等其它均线：窗口内自
 
 ## matrix_native 文件结构
 
-当请求明确指定 `matrix_native` 时，不得生成 `filter()` 或 `filter_history()`：
+使用 `matrix_native` 时，不得生成 `filter()` 或 `filter_history()`：
 
 ```python
 import numpy as np
 from app.backtest.matrix import (
     MarketDataMatrix, SignalMatrix, make_signal_matrix, matrix_feature,
-    valid_shift as shift,  # 跨日比较按有效观测平移, 停牌行不占位
-    valid_rolling_mean,    # 自定义窗口均线; 手搓 cumsum 会差一行
+    valid_shift as shift, valid_rolling_mean,
 )
 
 META = {
@@ -123,13 +123,13 @@ class ExampleMatrixStrategy:
 MATRIX_STRATEGY = ExampleMatrixStrategy()
 ```
 
-自定义窗口均线/极值一律用 `valid_rolling_mean(close, valid, N)`（另有
-`valid_rolling_max/min/std/sum`）；手搓 `np.cumsum` 差分必然差一行，报
-`operands could not be broadcast together`。内置 `ma5..ma60` 用 `matrix_feature`。
-
-**date 参数先转换再比较**（JSON 值是字符串）：
-`anchor = params.get("anchor_date", "2024-01-01")`，字符串时 `date.fromisoformat(anchor)`
-再与日期列比较；直接拿字符串比会永远不命中。
+只有 OHLCV 是属性 `market.close/open/high/low/volume`（没有 `.data`），其它 enriched
+列一律 `matrix_feature(market, "change_pct")`；有效掩码 `valid =
+np.isfinite(market.close)`（没有 `"valid"` 特征），可交易看 `market.tradable`。
+自定义窗口均线/极值用 `valid_rolling_mean/max/min/std/sum(values, valid, N)`；手搓
+`np.cumsum` 差分必差一行。`valid_shift` 返回 float32（无效位 NaN），布尔序列平移后
+要 `shift(b, 1) > 0.5` 再取反，直接 `~` 会报 ufunc invert 不支持。params 里的日期是
+字符串：`date.fromisoformat(...)` 后再比较，直接比字符串永不命中。
 
 ## minute_filter 分钟策略
 
@@ -159,7 +159,6 @@ def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 - 实盘需按北京时间过滤当前分钟；回测只能用触发时刻及以前的数据。
 - 日线指标不在分钟帧中。需要日线条件时声明 META.daily_history_bars（1..250），入口增加关键字参数 daily=None；由引擎注入日线窗口。
 - 分钟 scoring 可引用函数返回的数值列，权重仍须和为1；不要用分钟帧没有的日线评分字段。
-- 保存/运行成功不等于已开始监听：持续分钟提醒尚未接入监控中心。
 
 ## 日线常用字段
 

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from app.indicators.pipeline import ENRICHED_COLUMNS
 from app.strategy.column_guard import check_strategy_source
+from app.strategy.feature_deps import collect_referenced_columns
 from app.strategy.scoring import VIRTUAL_SCORING_DEPENDENCIES
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,7 @@ _HISTORY_ENTRYPOINT_ERROR = (
     "python_history_legacy 策略必须定义 filter_history() 入口, 且不能同时定义 filter()"
 )
 _SOURCE_CHECK_ERROR_PREFIX = "策略静态校验失败: "
+_QMT_EXPORT_ERROR_PREFIX = "生成结果导不出 QMT: "
 
 _POLARS_SCORING_FIELDS = frozenset(
     name
@@ -274,6 +276,46 @@ def _strategy_entrypoint_error(code: str, meta: dict | None = None) -> str | Non
     return None
 
 
+def _qmt_export_problem(code: str, meta: dict | None = None) -> str | None:
+    """auto_qmt 的生成期闸门: polars_expr 的 filter() 必须只吃 ENTRY_SIGNALS 里的信号。
+
+    QMT 侧没有 polars, 导出时丢掉 filter()、只重算声明过的已注册信号
+    (app/services/qmt_export.py 的 _filter_equivalence_error)。任何自算条件
+    (close > ma20、量比阈值、多日比较) 导出后都会消失 → 脚本买得比回测多。
+    这类策略只有在**导出那一步**才报错, 生成阶段的静态校验完全看不出来:
+    用户看到的是「生成成功、回测成功、导出失败」。
+
+    所以在这里提前拦: 生成期就判不过, 回炉走 matrix_native。
+    """
+    if meta is not None and _strategy_execution_backend(ast.parse(code), meta) != "polars_expr":
+        return None
+    tree = ast.parse(code)
+    found = _top_level_assignment(tree, "ENTRY_SIGNALS")
+    signals: set[str] = set()
+    if found is not None:
+        try:
+            value = ast.literal_eval(found[1])
+        except (ValueError, SyntaxError):
+            return None  # 非字面量: 交给导出侧的运行期真值表校验, 这里不猜
+        if isinstance(value, (list, tuple)):
+            signals = {str(item) for item in value}
+    referenced, uninferable = collect_referenced_columns([code])
+    if uninferable:
+        return None  # 动态列名无法静态证明, 同样交给导出侧
+    extra = sorted(referenced - signals)
+    if not extra and signals:
+        return None
+    detail = (
+        "filter() 引用了信号之外的列 " + ", ".join(extra) if extra
+        else "filter() 没引用任何信号, 而 ENTRY_SIGNALS 为空"
+    )
+    return _QMT_EXPORT_ERROR_PREFIX + (
+        detail + "; QMT 导出只重算 ENTRY_SIGNALS 里声明的已注册信号, "
+        "自算条件在 QMT 侧不存在 (导出后会买得比回测多)。"
+        "改用 matrix_native + MATRIX_STRATEGY 实现同样的条件"
+    )
+
+
 class AIStrategyGenerator:
     """AI 策略生成器"""
 
@@ -396,6 +438,16 @@ class AIStrategyGenerator:
                 "error": str(e),
             }
 
+        if self._allowed_backends is not None:
+            export_problem = _qmt_export_problem(code, meta)
+            if export_problem:
+                return {
+                    "code": code,
+                    "meta": meta,
+                    "valid": False,
+                    "error": export_problem,
+                }
+
         return {
             "code": code,
             "meta": meta,
@@ -413,6 +465,9 @@ class AIStrategyGenerator:
             _HISTORY_ENTRYPOINT_ERROR,
         } or error.startswith((
             "META.params", "META.scoring", "生成结果执行后端", "分钟策略 META.timeframes",
+            # auto_qmt 的导出闸门: 自算条件的 polars_expr 在 QMT 侧跑不起来,
+            # 让模型改走 matrix_native, 而不是等用户点导出时才失败。
+            _QMT_EXPORT_ERROR_PREFIX,
             # 语法错误多半是输出被截断, 让模型重写一次完整文件比直接报错强。
             "Python 语法错误",
             _SOURCE_CHECK_ERROR_PREFIX,
@@ -488,6 +543,9 @@ class AIStrategyGenerator:
         # 漏了 .over("symbol"): 补一句就行, 换后端只会把同一个错误换个地方犯。
         needs_over = backend == "polars_expr" and "按标的切窗" in error
         cross_day_blocked = backend == "polars_expr" and "跨日算子" in error
+        # 导出闸门判不过: filter() 里有 QMT 侧算不出来的自算条件。补声明、补 .over
+        # 都救不了, 只能换成矩阵实现。
+        export_blocked = backend == "polars_expr" and _QMT_EXPORT_ERROR_PREFIX in error
         # 受限自选 (auto_qmt) 里 polars_expr 的 filter() 导不出 QMT —— 导出要求
         # filter() 等价于 ENTRY_SIGNALS 的 OR, 任何自算的跨日条件都不满足。所以
         # 跨日/窗口类错误一律落到矩阵后端, 不能靠「补 LOOKBACK_DAYS」蒙混过去。
@@ -498,13 +556,25 @@ class AIStrategyGenerator:
             or needs_lookback
             or needs_bounded_window
             or needs_over
+            or export_blocked
         ):
             backend = "matrix_native"
         if backend == "matrix_native":
             verb = "保留" if original_backend == "matrix_native" else "改为"
+            # 只写「定义 MATRIX_STRATEGY」时, 模型常把 polars 版代码原样留着、
+            # 只把常量改成 matrix_native, 于是撞「找不到 Matrix 策略入口」。
+            # 把最小骨架直接给出来, 比让它从指南里自己拼一遍可靠。
             entrypoint_requirement = (
-                f'{verb} EXECUTION_BACKEND = "matrix_native"，定义 MATRIX_STRATEGY，'
-                "不得添加 filter() 或 filter_history()"
+                f'{verb} EXECUTION_BACKEND = "matrix_native"，并重写为矩阵实现：'
+                "删除 filter()/filter_history()，导入 "
+                "`from app.backtest.matrix import make_signal_matrix, matrix_feature, "
+                "valid_shift`，定义一个类（required_fields / required_warmup_bars / "
+                "compute_signals 三个方法），最后一行写 "
+                "`MATRIX_STRATEGY = <该类>()`。矩阵轴序是 (交易日 × 标的)；只有 OHLCV 是"
+                "属性 market.close/open/high/low/volume（没有 market.data），其它列一律 "
+                'matrix_feature(market, "change_pct")；有效掩码写 '
+                "valid = np.isfinite(market.close)（没有 valid 特征）；valid_shift 返回 "
+                "float32，布尔序列平移后要 shift(b, 1) > 0.5 再取反（直接 ~ 会报 ufunc invert）"
             )
         elif backend == "minute_filter":
             entrypoint_requirement = (
