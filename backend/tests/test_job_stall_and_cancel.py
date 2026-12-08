@@ -298,3 +298,22 @@ def test_run_with_capacity_runs_when_slot_free(monkeypatch, tmp_path):
     assert pipeline_jobs.run_with_capacity(jid, lambda: "ok") == "ok"
     # succeed() 由调用方(API task)负责; run_with_capacity 只负责 start
     assert store.get(jid)["status"] == "running"
+
+def test_new_job_preempts_matrix_prewarm(monkeypatch, tmp_path):
+    """新建用户任务时抢占矩阵预热: 否则下一轮同步排在 5 年矩阵预热后面「排队中」。"""
+    from app.services import matrix_prewarm_owner
+
+    calls: list[str] = []
+    monkeypatch.setattr(
+        matrix_prewarm_owner.shared_prewarm_owner,
+        "cancel_current",
+        lambda: calls.append("preempt") or True,
+    )
+    store = JobStore(store_dir=tmp_path / "jobs")
+    jid, is_new = store.create(timeout_s=60)
+    assert is_new
+    assert calls == ["preempt"]
+
+    reused_id, is_new = store.create(timeout_s=60)
+    assert not is_new and reused_id == jid
+    assert calls == ["preempt"]  # 复用已有任务不重复抢占

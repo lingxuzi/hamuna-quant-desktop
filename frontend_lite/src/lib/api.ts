@@ -432,12 +432,18 @@ export interface TableStats {
   trading_days: number
 }
 
+/** 分钟K 的上游定稿日期。分钟盘后入库, 日K 当日就有 —— 不能共用日K当参照。 */
+export interface MinuteStats extends TableStats {
+  /** 上游已发布的最新日期；取不到时为 null（退回按日K参照） */
+  source_latest?: string | null
+}
+
 export interface DataStatus {
   daily: TableStats | null
   enriched: TableStats | null
   index_daily: TableStats | null
   etf_daily: TableStats | null
-  minute: TableStats | null
+  minute: MinuteStats | null
   adj_factor: TableStats | null
   /** instruments 没有 date 列，用 as_of 做最新时间 */
   instruments: (Omit<TableStats, 'latest_date'> & { latest_as_of: string | null; named: number }) | null

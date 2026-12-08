@@ -69,7 +69,7 @@ from app.frontend_static import FrontendStaticFiles, frontend_file_response
 from app.jobs import daily_pipeline
 from app.services.daily_health import DailyIntegrityError
 from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError
-from app.services.matrix_prewarm_owner import MatrixCachePrewarmOwner
+from app.services.matrix_prewarm_owner import shared_prewarm_owner as matrix_prewarm_owner
 from app.services.mining_process_lock import MiningProcessLock, MiningProcessLockError
 from app.services.quote_service import QuoteService
 from app.services.shared_work import WorkBusyError
@@ -478,8 +478,6 @@ async def _application_lifespan(app: FastAPI):
     app.state.strategy_engine = strategy_engine
     logger.info("strategy engine loaded: %d strategies", len(strategy_engine.list_strategies()))
 
-    matrix_prewarm_owner = MatrixCachePrewarmOwner()
-
     def _schedule_matrix_cache_prewarm() -> None:
         if (
             not settings.backtest_matrix_disk_cache_enabled
@@ -601,10 +599,23 @@ async def _application_lifespan(app: FastAPI):
         current_extension_context(data_dir=store.data_dir, repository=repo),
         extension_registry,
     )
+
+    # 冷启动自动同步: 盘上没有日K (新装 / 清空 data/) 时不等用户点「补齐」,
+    # 直接排一遍全量管道 + 财务。有数据则什么都不做 (见 services/cold_start_sync)。
+    from app.services import cold_start_sync
+
+    cold_start_sync.launch(
+        app, repo, capset,
+        getattr(app.state, "quote_service", None),
+        getattr(app.state, "financial_scheduler", None),
+    )
     try:
         yield
     finally:
         repo._on_refresh_done = None  # noqa: SLF001
+        cst = getattr(app.state, "cold_start_task", None)
+        if cst is not None and not cst.done():
+            cst.cancel()
         wd = getattr(app.state, "watchdog", None)
         if wd:
             await wd.stop()

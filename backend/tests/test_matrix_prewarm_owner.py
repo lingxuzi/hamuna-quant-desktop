@@ -73,3 +73,34 @@ def test_shutdown_join_is_bounded_for_uncooperative_target() -> None:
 
     release.set()
     assert owner.shutdown(timeout=1)
+
+def test_cancel_current_preempts_running_prewarm_and_allows_reschedule() -> None:
+    """用户任务创建时抢占预热: 本轮在检查点退出, 之后仍能再排一轮。"""
+    owner = MatrixCachePrewarmOwner()
+    started = threading.Event()
+    preempted = threading.Event()
+
+    def target() -> None:
+        started.set()
+        if owner.cancel_event.wait(2):
+            preempted.set()
+
+    assert owner.schedule(target)
+    assert started.wait(1)
+    assert owner.cancel_current()
+    assert preempted.wait(1)
+
+    # 抢占不是 shutdown: 新一轮能排进去, 且拿到的是全新的 cancel_event
+    # (沿用置位的旧事件会让新一轮一进来就自取消)。
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline and owner.schedule(lambda: None) is False:
+        time.sleep(0.005)
+    assert not owner.cancel_event.is_set()
+    assert owner.shutdown(timeout=1)
+
+
+def test_cancel_current_is_noop_without_running_work() -> None:
+    owner = MatrixCachePrewarmOwner()
+    assert owner.cancel_current() is False
+    assert owner.shutdown(timeout=1)
+    assert owner.cancel_current() is False

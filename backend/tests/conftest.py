@@ -21,6 +21,13 @@ def _default_center_url(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(settings, "center_url", "http://center.test")
 
 
+@pytest.fixture(autouse=True)
+def _disable_cold_start(monkeypatch: pytest.MonkeyPatch) -> None:
+    """测试默认关掉冷启动自动同步 —— 临时数据目录都没有日K, 每个 lifespan 用例
+    都会触发一次真实的 5 年全量管道 (打桩不全时还会打真网络)。专测冷启动的用例
+    自行 monkeypatch.setattr(settings, "cold_start_auto_sync", True)。"""
+    monkeypatch.setattr(settings, "cold_start_auto_sync", False)
+
 @pytest.fixture
 def seeded_data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """每个测试独享的、已种入内置策略与信号的数据目录 (并接管 settings.data_dir)。"""

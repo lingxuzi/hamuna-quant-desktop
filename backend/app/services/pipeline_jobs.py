@@ -94,6 +94,12 @@ def _register_cancel_flag(job_id: str) -> None:
             _CANCEL_FLAGS.pop(oldest)
 
 
+def _preempt_matrix_prewarm() -> None:
+    """抢占在跑的矩阵缓存预热, 把独占重任务槽让给用户任务(见 create())。"""
+    from app.services.matrix_prewarm_owner import shared_prewarm_owner
+
+    shared_prewarm_owner.cancel_current()
+
 def _default_store_dir() -> Path:
     from app.config import settings
     return settings.data_dir / "job_store"
@@ -266,6 +272,12 @@ class JobStore:
             self._delete_oldest()
             self._write_file(job)
         _register_cancel_flag(job_id)
+        # 用户任务优先于矩阵预热: 预热读 5 年全市场矩阵, 独占整个重任务槽
+        # (capacity 全量)。它由上一次同步结束时的 refresh 回调排进队列, 天然
+        # 抢在「下一轮同步」前面 —— 前端看到的就是排队中长时间不动。
+        # 预热是随时可重来的背景工作, 这里直接抢占; 它在下一个 cancel 检查点
+        # 退出并放槽, 下一轮 refresh 会重新排一次。
+        _preempt_matrix_prewarm()
         return job_id, True
 
     def start(self, job_id: str) -> None:

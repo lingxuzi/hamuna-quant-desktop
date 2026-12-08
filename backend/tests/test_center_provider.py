@@ -464,7 +464,7 @@ def test_available_dates_cached_per_dataset(provider, monkeypatch):
     p = provider
     calls = {"n": 0}
 
-    def _fetch(dataset):
+    def _fetch(dataset, **_kw):
         calls["n"] += 1
         return {"2026-08-17"}
 

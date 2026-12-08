@@ -51,3 +51,41 @@ def test_enriched_aggregate_reports_real_row_count(tmp_path):
     assert stats is not None
     assert stats["rows"] == 2, "日K增强 行数不能写死 0"
     assert stats["trading_days"] == 1
+
+def test_minute_aggregate_carries_source_latest(tmp_path, monkeypatch):
+    """分钟行要带上游定稿日期: 参考日不能是日K最新日 (分钟盘后入库)。"""
+    part = tmp_path / "kline_minute" / "date=2026-12-07"
+    part.mkdir(parents=True)
+    pl.DataFrame({"symbol": ["000001.SZ", "600000.SH"]}).write_parquet(part / "part.parquet")
+    monkeypatch.setattr(data_api, "_minute_source_latest", lambda: "2026-12-07")
+
+    stats = data_api._safe_aggregate_minute(KlineRepository(DataStore(tmp_path)))
+
+    assert stats is not None
+    assert stats["latest_date"] == "2026-12-07"
+    assert stats["source_latest"] == "2026-12-07"
+
+
+def test_minute_source_latest_reads_provider_index(monkeypatch):
+    from app.data_providers import custom as custom_sources
+
+    seen: list[tuple[str, float | None]] = []
+
+    class _Provider:
+        def available_dates(self, dataset, timeout=None):
+            seen.append((dataset, timeout))
+            return {"2026-12-04", "2026-12-07"}
+
+    monkeypatch.setattr(custom_sources, "get_provider", lambda _n: _Provider())
+    assert data_api._minute_source_latest() == "2026-12-07"
+    assert seen == [("minute", 3.0)], "状态页必须给短超时, 不能等中心 120s"
+
+
+def test_minute_source_latest_none_when_unavailable(monkeypatch):
+    from app.data_providers import custom as custom_sources
+
+    def _raise(_name):
+        raise ValueError("provider not configured")
+
+    monkeypatch.setattr(custom_sources, "get_provider", _raise)
+    assert data_api._minute_source_latest() is None

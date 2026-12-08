@@ -407,6 +407,11 @@ def cancel_job(job_id: str) -> dict:
 
 @router.get("/jobs")
 def list_jobs(limit: int = 20) -> dict:
+    # 列表是页面无活跃任务时唯一的轮询源, 也必须回收: 只靠单 job 轮询与
+    # /run 触发 reap 时, 一个卡在排队/停滞的任务在没人盯 id 的会话里永远
+    # 不被回收, 而 create() 又会把新请求复用到它身上(reused), 用户点补齐
+    # 毫无反应, 只能等阈值或重启进程。
+    job_store.reap_stale()
     return {
         "active_id": job_store.active_id(),
         "jobs": job_store.list_recent(limit=limit),

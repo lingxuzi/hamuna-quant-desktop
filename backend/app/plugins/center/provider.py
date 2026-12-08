@@ -156,7 +156,16 @@ class CenterProvider:
             headers["Authorization"] = f"Bearer {token}"
         return headers
 
-    def _available_dates(self, dataset: str) -> set[str] | None:
+    def available_dates(self, dataset: str, timeout: float | None = None) -> set[str] | None:
+        """中心该数据集已发布的分区日期; 拿不到返回 None。
+
+        数据状态页用它判断「本地是否真的落后上游」: 分钟K 是盘后定稿入库,
+        日K 当日盘中就有 —— 两个数据集新鲜度不能共用日K日期当参照。
+        timeout 供调用方给短超时 (状态页不该等一个挂掉的中心 120s)。
+        """
+        return self._available_dates(dataset, timeout=timeout)
+
+    def _available_dates(self, dataset: str, *, timeout: float | None = None) -> set[str] | None:
         """中心现有分区日期清单 (`/v1/files/index`); 拿不到返回 None。
 
         整文件回补前先问一次「你到底有哪些天」: 中心没有的日期逐日发 HEAD+GET
@@ -176,13 +185,15 @@ class CenterProvider:
                 return hit[1]
             # 取数在锁内: 回补是 32 线程并发, 锁外取数会让冷启动打出 32 发
             # 同样的清单请求。
-            dates = self._fetch_available_dates(dataset)
+            dates = self._fetch_available_dates(dataset, timeout=timeout)
             self._dates_cache[dataset] = (now, dates)
         return dates
 
-    def _fetch_available_dates(self, dataset: str) -> set[str] | None:
+    def _fetch_available_dates(
+        self, dataset: str, *, timeout: float | None = None,
+    ) -> set[str] | None:
         try:
-            resp = self._request("/v1/files/index", {"dataset": dataset})
+            resp = self._request("/v1/files/index", {"dataset": dataset}, timeout=timeout)
             if resp.status_code != 200:
                 return None
             body = resp.json()
@@ -196,7 +207,9 @@ class CenterProvider:
             return None
         return {str(d) for d in dates}
 
-    def _request(self, path: str, params: dict) -> httpx.Response:
+    def _request(
+        self, path: str, params: dict, *, timeout: float | None = None,
+    ) -> httpx.Response:
         """发一次 GET, 只对 /v1/minute 的并发闸 503 做退避重试, 返回原始响应。
 
         中心对「重分钟请求」有并发闸 (concurrency.go): 满载时快速回 503 + Retry-After。
@@ -211,9 +224,12 @@ class CenterProvider:
         headers = self._headers()
         retry_busy = path == "/v1/minute"
         tries = _BUSY_MAX_RETRY if retry_busy else 1
+        extra = {"timeout": timeout} if timeout is not None else {}
         for attempt in range(tries):
             try:
-                resp = self._http().get(base + path, params=params, headers=headers)
+                resp = self._http().get(
+                    base + path, params=params, headers=headers, **extra,
+                )
             except httpx.HTTPError as e:
                 raise ProviderRequestError(f"中心请求失败 {path}: {e}") from e
             if resp.status_code != 503 or attempt == tries - 1:

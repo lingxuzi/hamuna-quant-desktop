@@ -28,6 +28,7 @@ def _clear_cache(monkeypatch):
     ps._dates_cache.clear()
     ps._node_map.clear()
     ps._slow_until.clear()
+    ps._speed_cache.clear()
     monkeypatch.setattr(ps, "_http_get", lambda *a, **k: _Resp(404, {}))
     monkeypatch.setattr(ps, "_http_head", lambda *a, **k: _Resp(404, {}))
     yield
@@ -36,6 +37,7 @@ def _clear_cache(monkeypatch):
     ps._dates_cache.clear()
     ps._node_map.clear()
     ps._slow_until.clear()
+    ps._speed_cache.clear()
 
 
 class _Resp:
@@ -559,3 +561,101 @@ def test_http_client_shared_across_threads():
     for t in threads:
         t.join()
     assert len({id(c) for c in seen}) == 1
+
+# ── 吞吐测速 ───────────────────────────────────────────────────────────
+
+class _CountingStream(_Stream):
+    """记录实际被读走的字节数, 用来证明「读够 1MB 就断开」。"""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self.read = 0
+
+    def iter_bytes(self, n=1 << 20):
+        for chunk in super().iter_bytes(n):
+            self.read += len(chunk)
+            yield chunk
+
+def test_measure_speed_ranges_first_probe_bytes_only(monkeypatch):
+    """测速只拉 1MB: 服务端不认 Range 回整包时, 读够也要立刻断开。"""
+    seen: dict = {}
+    stream = _CountingStream(body=b"x" * (4 * 1024 * 1024))
+
+    def _stream(url, **kw):
+        seen.update(kw)
+        return stream
+
+    monkeypatch.setattr(ps, "_http_stream", _stream)
+    monkeypatch.setattr(ps, "_node_dates", lambda b, d: {"2026-11-30", "2026-12-01"})
+
+    assert ps._measure_speed("http://10.144.1.10:3018", "daily") > 0
+    assert seen["headers"]["Range"] == "bytes=0-1048575"
+    # 取清单里最新的一天, 不是随便一天
+    assert seen["params"] == {"dataset": "daily", "date": "2026-12-01"}
+    assert stream.read == ps._SPEED_PROBE_BYTES
+
+def test_measure_speed_zero_when_no_dates(monkeypatch):
+    monkeypatch.setattr(ps, "_node_dates", lambda b, d: None)
+    monkeypatch.setattr(ps, "_http_stream", lambda *a, **k: _Stream(body=b"x"))
+    assert ps._measure_speed("http://10.144.1.10:3018", "daily") == 0.0
+
+def test_measure_speed_zero_on_http_error(monkeypatch):
+    def boom(*a, **k):
+        raise httpx.ConnectError("down")
+
+    monkeypatch.setattr(ps, "_node_dates", lambda b, d: {"2026-12-01"})
+    monkeypatch.setattr(ps, "_http_stream", boom)
+    assert ps._measure_speed("http://10.144.1.10:3018", "daily") == 0.0
+
+def test_ranking_weights_throughput_over_pure_latency(monkeypatch):
+    """40ms 但只有 20KB/s 的节点不该排在 200ms / 10MB/s 的前面。
+
+    按典型 16MB 分区折算: 前者 ~800s, 后者 ~1.8s —— 延迟差距可忽略。
+    """
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.0.2")
+    monkeypatch.setattr(ps, "_candidates", lambda: NODES[:2])
+    slow_link = "http://10.144.1.10:3018"
+    monkeypatch.setattr(ps, "_latency", lambda b, *a: 0.04 if b == slow_link else 0.2)
+    monkeypatch.setattr(
+        ps, "_measure_speed", lambda b, *a: 0.02 if b == slow_link else 10.0
+    )
+    assert ps._ranked(NODES[:2], "daily") == ["http://10.144.1.11:3018", slow_link]
+
+def test_ranking_falls_back_to_latency_when_speed_unknown(monkeypatch):
+    """吞吐测不出 (老节点/没分区) 时退回纯延迟排序, 不能把节点全判死。"""
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.0.2")
+    monkeypatch.setattr(ps, "_candidates", lambda: NODES[:2])
+    monkeypatch.setattr(ps, "_latency", lambda b, *a: 0.05 if b.endswith(".10:3018") else 0.5)
+    monkeypatch.setattr(ps, "_measure_speed", lambda b, *a: 0.0)
+    assert ps._ranked(NODES[:2], "daily") == ["http://10.144.1.10:3018",
+                                              "http://10.144.1.11:3018"]
+
+def test_speeds_cached_within_ttl(monkeypatch):
+    calls: list[str] = []
+
+    def _measure(base, dataset):
+        calls.append(base)
+        return 1.0
+
+    monkeypatch.setattr(ps, "_measure_speed", _measure)
+    bases = ["http://10.144.1.10:3018", "http://10.144.1.11:3018"]
+    assert ps._speeds(bases, "daily") == {b: 1.0 for b in bases}
+    assert ps._speeds(bases, "daily") == {b: 1.0 for b in bases}
+    assert calls == bases
+
+def test_ranking_estimates_unknown_speed_at_median(monkeypatch):
+    """测不出吞吐的老节点按已测中位数估速, 不该被涓流节点挤到后面。"""
+    monkeypatch.setattr(ps, "mesh_ip", lambda: "10.144.0.2")
+    monkeypatch.setattr(ps, "_candidates", lambda: NODES)
+    trickle = "http://10.144.1.10:3018"
+    fast = "http://10.144.1.11:3018"
+    monkeypatch.setattr(ps, "_latency", lambda b, *a: {
+        trickle: 0.04, fast: 0.2,
+    }.get(b, 0.3))
+    # .12 没有清单 → _measure_speed 返回 0 (未知); 已测值是 0.001 与 10 MB/s。
+    monkeypatch.setattr(ps, "_measure_speed", lambda b, *a: {
+        trickle: 0.001, fast: 10.0,
+    }.get(b, 0.0))
+    ranked = ps._ranked(NODES, "daily")
+    assert ranked[0] == fast
+    assert ranked[-1] == trickle

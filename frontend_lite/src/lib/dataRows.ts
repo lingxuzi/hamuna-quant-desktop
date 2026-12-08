@@ -157,9 +157,11 @@ export function buildRows(st: DataStatus): DatasetRow[] {
     r: { earliest_date: string | null; latest_date: string | null; trading_days: number; symbols_covered: number } | null,
     k: string,
     wantTarget = true,
+    /** 参照日。默认按日K最新日；分钟这类上游节奏不同的数据集传自己的上游日期 */
+    refDate: string | null = ref,
   ) => {
     if (!r) return { earliest: null, latest: null, partitions: null, symbols: null, files: sfx(k), fill: 0, warn: true }
-    const fill = coverage(r.earliest_date, r.latest_date, ref, wantTarget ? target : null)
+    const fill = coverage(r.earliest_date, r.latest_date, refDate, wantTarget ? target : null)
     return {
       earliest: r.earliest_date,
       latest: r.latest_date,
@@ -174,8 +176,16 @@ export function buildRows(st: DataStatus): DatasetRow[] {
   return [
     { key: 'daily', name: '日K', note: '', ...day(st.daily, 'daily') },
     { key: 'enriched', name: '日K · 增强', note: '', ...day(st.enriched, 'enriched') },
-    // 分钟上游硬上限只有约 91 个交易日，拿不到 10 年 —— 拿 10 年当标准会永远红灯
-    { key: 'minute', name: '分钟K', note: '', ...day(st.minute, 'minute', false) },
+    // 分钟上游硬上限只有约 91 个交易日，拿不到 10 年 —— 拿 10 年当标准会永远红灯。
+    // 新鲜度也不能比日K: 分钟盘后定稿才入库, 日K 当日盘中就有。按日K最新日算,
+    // 会在「上游还没定稿今天」时永远显示待补齐 —— 点了也补不出数据。
+    // source_latest 拿不到时退回日K参照（旧口径）。
+    {
+      key: 'minute',
+      name: '分钟K',
+      note: '',
+      ...day(st.minute, 'minute', false, st.minute?.source_latest ?? ref),
+    },
     { key: 'etf', name: 'ETF 日K', note: '—', ...day(st.etf_daily, 'etf_daily') },
     {
       key: 'index',

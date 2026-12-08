@@ -156,3 +156,35 @@ import type { DataStatus } from './api.ts'
 }
 
 console.log('dataRows: 全部通过')
+
+// 分钟行的参照日是上游定稿日期，不是日K最新日：分钟盘后入库，日K 当日盘中就有。
+// 用日K当参照会在「上游还没定稿今天」时永远显示待补齐 —— 点了也补不出数据。
+{
+  const base = {
+    daily: { rows: 1, earliest_date: '2016-12-01', latest_date: '2026-12-08', symbols_covered: 10, trading_days: 5 },
+    enriched: null, index_daily: null, etf_daily: null, adj_factor: null,
+    instruments: null, financials: null, storage: null,
+    next_pipeline_run: null, last_pipeline_run: null,
+    checked_at: '2026-12-08T12:00:00Z',
+  }
+  const mint = (latest: string, source: string | null) => ({
+    rows: 0, earliest_date: '2026-08-01', latest_date: latest,
+    symbols_covered: 7000, trading_days: 90, source_latest: source,
+  })
+
+  // 本地追平上游（即便落后日K一天）→ 完整，不该再亮补齐
+  const done = buildRows({ ...base, minute: mint('2026-12-07', '2026-12-07') } as unknown as DataStatus)
+  const doneRow = done.find((r) => r.key === 'minute')!
+  assert.equal(doneRow.fill, 100)
+  assert.ok(!doneRow.warn, '已追平上游的分钟K不该标待补齐')
+
+  // 上游已定稿到 12-08，本地停在 12-07 → 真落后，点补齐有意义
+  const behind = buildRows({ ...base, minute: mint('2026-12-07', '2026-12-08') } as unknown as DataStatus)
+  const behindRow = behind.find((r) => r.key === 'minute')!
+  assert.ok(behindRow.warn, '落后上游一档必须标待补齐')
+
+  // 上游日期拿不到（自定义源/中心不可达）→ 退回日K参照的旧口径
+  const unknown = buildRows({ ...base, minute: mint('2026-12-07', null) } as unknown as DataStatus)
+  const unknownRow = unknown.find((r) => r.key === 'minute')!
+  assert.ok(unknownRow.warn, '无上游日期时按日K参照：落后一天仍然待补齐')
+}

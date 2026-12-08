@@ -212,6 +212,10 @@ class Settings(BaseSettings):
     # lite 只影响「注册哪些 router」与前端 dist, 不改任何数据/落盘口径。
     profile: str = "full"
 
+    # 冷启动自动同步: 盘上还没有日K (新装 / 清空 data/) 时, 启动后自动跑一遍
+    # 全量管道, 用户不用先去数据页点「补齐」。有数据就不跑, 不看进程是否重启过。
+    cold_start_auto_sync: bool = True
+
     @model_validator(mode="after")
     def _resolve_paths(self) -> Settings:
         """确保 data_dir 是绝对路径（环境变量传入的相对路径基于项目根目录解析）。"""

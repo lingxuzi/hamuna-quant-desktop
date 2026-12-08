@@ -485,6 +485,27 @@ def _safe_aggregate_adj_factor(repo) -> dict | None:
         return None
 
 
+def _minute_source_latest() -> str | None:
+    """上游分钟库已定稿的最新日期; 取不到返回 None。
+
+    分钟K 盘后定稿才进历史库, 日K 当日盘中就有 —— 前端拿日K最新日当分钟行的
+    参照, 会在「上游还没定稿今天」时永久显示待补齐, 而点了也补不出数据。
+    只做只读索引查询 (provider 内部缓存 30s), 且本函数跑在状态缓存的后台刷新
+    线程里, 不占请求路径。
+    """
+    try:
+        from app.data_providers import custom as custom_sources
+        from app.services import preferences
+
+        provider = custom_sources.get_provider(preferences.get_minute_data_provider())
+        fn = getattr(provider, "available_dates", None)
+        # 3s: 状态页是后台刷新, 绝不为了一个挂掉的中心等 120s 的默认超时。
+        dates = fn("minute", timeout=3.0) if fn is not None else None
+    except Exception as e:  # noqa: BLE001 — 上游不可达不该让状态接口失败
+        logger.debug("分钟上游日期清单不可用: %s", e)
+        return None
+    return max(dates) if dates else None
+
 def _safe_aggregate_minute(repo) -> dict | None:
     """分钟 K 统计 — 股票 + ETF 两张表合并，日期直接读分区目录名。
 
@@ -535,6 +556,9 @@ def _safe_aggregate_minute(repo) -> dict | None:
         "latest_date": dates[-1],
         "symbols_covered": symbols,
         "trading_days": len({*dates}),
+        # 上游已定稿的最新日期: 前端拿它当分钟行的参照 (本地 == 上游 → 完整,
+        # 落后才算待补齐)。拿不到为 None, 前端退回按日K参照的旧口径。
+        "source_latest": _minute_source_latest(),
     }
 
 

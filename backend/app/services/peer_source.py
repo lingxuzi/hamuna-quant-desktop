@@ -26,8 +26,9 @@
     而 HEAD 对不存在的分区同样能反映链路。
   - **延迟低不等于吞吐够**: HEAD 只测往返, 实测某节点 40ms 延迟却只有
     14~25KB/s, 16MB 分区要拖十几分钟, 而中心 1s 下完。httpx 的 read 超时是
-    「单次读」超时, 慢速涓流永不触发。所以下载按整包总时长掐断, 超时的节点
-    记入慢节点表 5 分钟内不再入选 —— 选源必须同时看吞吐。
+    「单次读」超时, 慢速涓流永不触发。所以 (a) 排序时对延迟前 N 台用 Range
+    真拉 1MB 分区测吞吐, 把「拉一个典型分区要多久」折算进排序键; (b) 下载仍按
+    整包总时长掐断, 超时的节点记入慢节点表 5 分钟内不再入选。
   - 失败一律返回 None, 调用方回落中心。对等网络是加速层, 不是正确性依赖。
 """
 from __future__ import annotations
@@ -80,6 +81,21 @@ _SLOW_TTL_S = 300.0
 # 30s: 短到能跟进节点上下线, 长到能让一整轮回补复用。
 _TTL_S = 30.0
 
+# ── 吞吐测速 (排序权重) ────────────────────────────────────────────────
+# 延迟只测一次往返, 判不出 40ms / 25KB/s 这种涓流节点。这里对延迟排名前 N 台
+# 真拉一小段分区 (Range 1MB) 测速率, 排序键改成「延迟 + 拉一个典型分区的耗时」,
+# 与延迟同量纲。只当排序权重: pick_peer 仍从前 3 台里按「谁有这天」取第一个,
+# 多点容错不因测速锁定单台。
+_SPEED_PROBE_BYTES = 1024 * 1024
+# 只测延迟前 5 台: pick_peer 只用前 3 台, 再多测是给永远不会入选的节点白拉 1MB。
+_SPEED_PROBE_N = 5
+# 吞吐是链路属性, 十分钟内不变; 长 TTL 让一整轮回补只付一次探测成本。
+_SPEED_TTL_S = 600.0
+# 读超时给 10s: 1MB @ 100KB/s 正好 10s, 更慢的节点本来就不该入选。
+_SPEED_TIMEOUT = httpx.Timeout(connect=_PROBE_TIMEOUT, read=10.0, write=10.0, pool=3.0)
+# 折算用的典型分区大小 (压缩 parquet)。只影响排序, 不参与任何正确性判断。
+_TYPICAL_PARTITION_BYTES = 16 * 1024 * 1024
+
 _cand_cache: tuple[float, list[dict]] | None = None
 _cand_lock = threading.Lock()
 
@@ -97,6 +113,10 @@ _dates_lock = threading.Lock()
 # base URL -> 冷却到期时刻。下载超时或均速过低的节点, 一段时间内不再入选。
 _slow_until: dict[str, float] = {}
 _slow_lock = threading.Lock()
+
+# base URL -> (写入时刻, 吞吐 MB/s)。0 = 测不出 (没分区/探测失败), 排序时回落延迟。
+_speed_cache: dict[str, tuple[float, float]] = {}
+_speed_lock = threading.Lock()
 
 # 进程级共享 httpx.Client。httpx 的 Client (及其连接池) 可跨线程安全共享
 # (见 httpx 文档 "Concurrency")。不用线程局部: 回补每按年切一段就新建一个
@@ -325,6 +345,71 @@ def _is_slow(base: str) -> bool:
         return True
 
 
+def _measure_speed(base: str, dataset: str) -> float:
+    """真下一段分区测吞吐 (MB/s)。测不出返回 0。
+
+    优先 Range 只要前 1MB; 服务端不认 Range (回 200 整包) 也不会整包拉下来 ——
+    流式读够 1MB 就 break, with 退出即断开。日期取节点清单里最新的那天:
+    测的是「拉一个真实分区」的速率, 不是空响应。
+    """
+    dates = _node_dates(base, dataset)
+    if not dates:
+        return 0.0
+    node = _node_of(base)
+    headers = {**_auth_for(node), "Range": f"bytes=0-{_SPEED_PROBE_BYTES - 1}"}
+    got = 0
+    try:
+        with _http_stream(
+            f"{base}{_files_path(node)}",
+            params={"dataset": dataset, "date": max(dates)},
+            headers=headers,
+            timeout=_SPEED_TIMEOUT,
+        ) as r:
+            if r.status_code not in (200, 206):
+                return 0.0
+            # 计时从响应头到手开始: 建连/往返已经由 _latency 计过, 不重复算。
+            start = time.monotonic()
+            for chunk in r.iter_bytes():
+                got += len(chunk)
+                if got >= _SPEED_PROBE_BYTES:
+                    break
+            elapsed = time.monotonic() - start
+    except httpx.HTTPError as e:
+        logger.debug("节点 %s 吞吐探测失败: %s", base, e)
+        return 0.0
+    if elapsed <= 0:
+        return 0.0
+    # 分区本身不足 1MB 也照实折算, 不按 1MB 补齐 (那会把全局对象存储报成超高速)。
+    return got / elapsed / (1024 * 1024)
+
+
+def _speeds(bases: list[str], dataset: str) -> dict[str, float]:
+    """批量取吞吐, 带 TTL 缓存; 未命中的并发现测。"""
+    now = time.monotonic()
+    out: dict[str, float] = {}
+    missing: list[str] = []
+    with _speed_lock:
+        for b in bases:
+            hit = _speed_cache.get(b)
+            if hit and now - hit[0] < _SPEED_TTL_S:
+                out[b] = hit[1]
+            else:
+                missing.append(b)
+    if not missing:
+        return out
+    with ThreadPoolExecutor(max_workers=min(len(missing), _PROBE_CONCURRENCY)) as pool:
+        futures = {b: pool.submit(_measure_speed, b, dataset) for b in missing}
+        measured = {b: f.result() for b, f in futures.items()}
+    now = time.monotonic()
+    with _speed_lock:
+        for k in [k for k, (t, _) in _speed_cache.items() if now - t >= _SPEED_TTL_S]:
+            del _speed_cache[k]
+        for b, v in measured.items():
+            _speed_cache[b] = (now, v)
+    out.update(measured)
+    return out
+
+
 def pick_peer(dataset: str, date: str) -> str | None:
     """挑一台最快且有该分区的对等节点, 返回 base URL; 没有可用节点返回 None。
 
@@ -438,12 +523,31 @@ def _rank_uncached(nodes: list[dict], dataset: str) -> list[str]:
         futures = {pool.submit(_latency, b, dataset): b for b in bases}
         timed = [(f.result(), futures[f]) for f in as_completed(futures)]
     timed.sort(key=lambda x: x[0])
+    latency = {b: t for t, b in timed if t != float("inf")}
     ok = [b for t, b in timed if t != float("inf")]
-    if ok:
-        logger.info(
-            "对等候选排序: %s",
-            ", ".join(
-                f"{b}({t * 1000:.0f}ms)" for t, b in timed[:_PROBE_TOP_N] if t != float("inf")
-            ),
-        )
+    if not ok:
+        return []
+    # 延迟前 N 台再测吞吐, 排序键 = 延迟 + 拉一个典型分区的耗时。40ms/25KB/s
+    # 的节点折算成 640s, 远慢于 300ms/20MB/s 的节点 (1.1s) —— 这才是用户实际
+    # 感知的「快」。测不出吞吐的 (老节点没清单 / 探测失败) 按已测得的中位数
+    # 估速: 它们是「未知」而非「慢」, 不能因此被一个测出来只有几 KB/s 的节点挤掉。
+    speeds = _speeds(ok[:_SPEED_PROBE_N], dataset)
+    known = sorted(v for v in speeds.values() if v > 0)
+    median = known[len(known) // 2] if known else 0.0
+
+    def _cost(base: str) -> tuple[float, float]:
+        mbps = speeds.get(base) or median
+        if mbps <= 0:
+            return (latency[base], 0.0)
+        return (latency[base] + _TYPICAL_PARTITION_BYTES / (mbps * 1024 * 1024),
+                latency[base])
+
+    ok.sort(key=_cost)
+    logger.info(
+        "对等候选排序: %s",
+        ", ".join(
+            f"{b}({latency[b] * 1000:.0f}ms/{(speeds.get(b) or median):.1f}MB/s)"
+            for b in ok[:_PROBE_TOP_N]
+        ),
+    )
     return ok
