@@ -393,3 +393,20 @@ def test_pipeline_job_uses_long_running_timeout(capacity, monkeypatch):
 
     asyncio.run(pipeline_api.trigger_pipeline_job(SimpleNamespace(), capset))
     assert seen == [True]
+
+def test_list_jobs_reaps_stalled_jobs(monkeypatch):
+    """列表端点也回收: 页面没有单 job 轮询时, 排队/卡死任务不能永远不回收。"""
+    from app.api import pipeline
+
+    calls: list[str] = []
+    fake = SimpleNamespace(
+        reap_stale=lambda: calls.append("reap"),
+        active_id=lambda: None,
+        list_recent=lambda limit=20: [],
+    )
+    monkeypatch.setattr(pipeline, "job_store", fake)
+    app = FastAPI()
+    app.include_router(pipeline.router)
+    with TestClient(app) as client:
+        assert client.get("/api/pipeline/jobs").status_code == 200
+    assert calls == ["reap"]
