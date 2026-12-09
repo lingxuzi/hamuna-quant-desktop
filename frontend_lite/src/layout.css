@@ -2280,6 +2280,22 @@ table.picks td.strat-cell .tag.on {
   white-space: normal;
   line-height: 1.4;
 }
+/* 统计中：与「待补齐」同尺寸但用中性色 —— 这是过程态，不是问题 */
+.cov.cov-pending {
+  background: var(--bg-3);
+  justify-content: center;
+  gap: 5px;
+}
+.cov.cov-pending > span {
+  color: var(--tx-2);
+}
+.cov.cov-pending > b {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--tx-3);
+  white-space: normal;
+  line-height: 1.4;
+}
 /* 内容区底部给状态栏留位：1024/720 时任务末行会被「刷新」栏压住 */
 .data-grid {
   padding-bottom: 4px;

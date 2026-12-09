@@ -82,6 +82,37 @@ def _clean_state(root: Path, symbols: list[str]) -> int:
     return removed
 
 
+def _has_targets(root: Path, table: str, targets: set[str]) -> bool:
+    """分区里是否还残留这些 symbol。
+
+    启动期每次都要判断。逐分区 ``read_parquet`` 全列在 10 年指数数据上是
+    4862 次文件读 (本机实测 ~5s, Windows 杀软/机械盘下更久) —— 这正是
+    「有数据后桌面窗口很久才出来」的一项固定开销。DuckDB 只读 symbol 一列
+    并做谓词下推, 一次扫描即可; 没有残留时整段清理直接跳过。
+    """
+    base = root / table
+    if not base.is_dir() or not any(base.glob("date=*/part.parquet")):
+        return False
+    import duckdb
+
+    con = duckdb.connect()
+    try:
+        marks = ",".join("?" * len(targets))
+        # 路径拼进 SQL: data_dir 由用户决定, 单引号转义防注入
+        pattern = str(base).replace("'", "''")
+        hit = con.execute(
+            f"SELECT 1 FROM read_parquet('{pattern}/**/*.parquet', union_by_name=true) "
+            f"WHERE CAST(symbol AS VARCHAR) IN ({marks}) LIMIT 1",
+            sorted(targets),
+        ).fetchone()
+        return hit is not None
+    except Exception as exc:  # noqa: BLE001 — 查不出来就按「有残留」处理, 不漏清
+        logger.warning("%s 残留检查失败, 退回逐分区清理: %s", table, exc)
+        return True
+    finally:
+        con.close()
+
+
 def purge_stat_indices(data_dir: Path) -> dict[str, int]:
     """幂等清理; 返回 ``{"instruments", "daily", "enriched", "state"}`` 各项删除量。"""
     root = Path(data_dir)
@@ -107,8 +138,11 @@ def purge_stat_indices(data_dir: Path) -> dict[str, int]:
                     inst_path,
                 )
 
-    out["daily"] = _purge_partitions(root, _DAILY_TABLE, targets)
-    out["enriched"] = _purge_partitions(root, _ENRICHED_TABLE, targets)
+    # 分区清理先做一次廉价残留检查: 已经清干净的机器 (绝大多数) 一次扫描就返回,
+    # 不再逐个分区读全列。
+    for key, table in (("daily", _DAILY_TABLE), ("enriched", _ENRICHED_TABLE)):
+        if _has_targets(root, table, targets):
+            out[key] = _purge_partitions(root, table, targets)
     if any(out.values()):
         out["state"] = _clean_state(root, sorted(targets))
         logger.info("存量统计量清理完成: %s", out)

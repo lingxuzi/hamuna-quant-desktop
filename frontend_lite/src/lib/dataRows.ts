@@ -13,6 +13,10 @@ export type DatasetRow = {
   files: number | null
   fill: number // 覆盖条宽度 0-100
   warn?: boolean
+  /** 后端统计还没算出来（首屏 stats_pending 且缓存为空）。
+   *  这不是「缺数据」，是「还不知道」—— 标成待补齐会让用户以为本机是空的，
+   *  还会让自动补齐按空快照白跑一轮全量同步。 */
+  pending?: boolean
 }
 
 /** 后端 job.stage → 受影响的数据集行 key。
@@ -149,6 +153,10 @@ export function friendlyError(msg: string | null | undefined): string | null {
 
 export function buildRows(st: DataStatus): DatasetRow[] {
   const ref = st.daily?.latest_date ?? null
+  // 统计尚未生成（首屏缓存为空、后台线程正在算）。此时 null 只能解读为
+  // 「还不知道」，不能解读为「没有」—— 后者会先把整表刷成待补齐，等统计
+  // 回来再变完整，用户看到的是两次自相矛盾的结论。
+  const unknown = st.stats_pending === true
   // 日线/ETF/指数的目标深度；分钟受上游硬上限（约 91 个交易日）约束，
   // 给不出「10 年」这种目标，只看新鲜度。
   const target = targetStart(ref, DAILY_TARGET_YEARS)
@@ -160,7 +168,10 @@ export function buildRows(st: DataStatus): DatasetRow[] {
     /** 参照日。默认按日K最新日；分钟这类上游节奏不同的数据集传自己的上游日期 */
     refDate: string | null = ref,
   ) => {
-    if (!r) return { earliest: null, latest: null, partitions: null, symbols: null, files: sfx(k), fill: 0, warn: true }
+    if (!r) return {
+      earliest: null, latest: null, partitions: null, symbols: null, files: sfx(k),
+      fill: 0, warn: !unknown, pending: unknown,
+    }
     const fill = coverage(r.earliest_date, r.latest_date, refDate, wantTarget ? target : null)
     return {
       earliest: r.earliest_date,
@@ -211,7 +222,8 @@ export function buildRows(st: DataStatus): DatasetRow[] {
       symbols: st.instruments?.symbols_covered ?? null,
       files: sfx('instruments'),
       fill: st.instruments ? 100 : 0,
-      warn: !st.instruments,
+      warn: !st.instruments && !unknown,
+      pending: !st.instruments && unknown,
     },
     {
       key: 'financials',
@@ -223,7 +235,8 @@ export function buildRows(st: DataStatus): DatasetRow[] {
       symbols: null,
       files: sfx('financials'),
       fill: st.financials ? 100 : 0,
-      warn: !st.financials,
+      warn: !st.financials && !unknown,
+      pending: !st.financials && unknown,
     },
   ]
 }

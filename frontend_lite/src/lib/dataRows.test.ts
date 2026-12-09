@@ -188,3 +188,30 @@ console.log('dataRows: 全部通过')
   const unknownRow = unknown.find((r) => r.key === 'minute')!
   assert.ok(unknownRow.warn, '无上游日期时按日K参照：落后一天仍然待补齐')
 }
+
+// 首屏统计未生成（stats_pending）且缓存为空：这是「还不知道」，不是「缺数据」。
+// 标成待补齐会让整表先刷一遍红灯，等统计回来再全变绿 —— 用户看到两次相反的结论，
+// 自动补齐也会按空快照白跑一轮全量同步。
+{
+  const empty = {
+    daily: null, enriched: null, index_daily: null, etf_daily: null,
+    minute: null, adj_factor: null, instruments: null, financials: null,
+    storage: {}, next_pipeline_run: null, last_pipeline_run: null,
+    checked_at: '2026-12-09T01:00:00Z', stats_pending: true,
+  } as unknown as DataStatus
+
+  const pendingRows = buildRows(empty)
+  assert.ok(pendingRows.every((r) => r.pending && !r.warn), '统计中: 全部 pending, 一个都不许标待补齐')
+
+  const settled = buildRows({ ...empty, stats_pending: false } as unknown as DataStatus)
+  assert.ok(settled.every((r) => r.warn && !r.pending), '统计完成且为空: 全部待补齐')
+
+  // 缓存里已有旧值时照常展示（旧值可信），不因为 pending 把整表压成「检查中」
+  const stale = buildRows({
+    ...empty,
+    stats_pending: true,
+    daily: { rows: 1, earliest_date: '2016-12-01', latest_date: '2026-12-08', symbols_covered: 10, trading_days: 5 },
+  } as unknown as DataStatus)
+  const dailyRow = stale.find((r) => r.key === 'daily')!
+  assert.ok(!dailyRow.pending && !dailyRow.warn, '有旧值时按旧值判定，不当成未知')
+}

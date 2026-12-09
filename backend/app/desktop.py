@@ -72,6 +72,32 @@ def _failed_html(reason: str | None = None) -> str:
 </div></body></html>"""
 
 
+def _loading_html() -> str:
+    """启动等待页 —— 窗口先出来，后端就绪后再切到真实页面。
+
+    以前窗口要等 ``_wait_for_server`` 跑完才创建: 数据量大时 lifespan 里
+    有全量扫描 (如统计量残留检查), 用户看到的是「双击后几十秒没反应」,
+    分不清是慢还是卡死。加载页与后端初始化并行, 观感上窗口立即出现。
+    """
+    return """<!doctype html><html><head><meta charset="utf-8">
+<style>
+  html,body{margin:0;height:100%;background:#0d1117;color:#c9d1d9;
+    font-family:"Microsoft YaHei",system-ui,sans-serif;
+    display:flex;align-items:center;justify-content:center}
+  .box{text-align:center}
+  .ring{width:28px;height:28px;margin:0 auto 16px;border-radius:50%;
+    border:3px solid #21262d;border-top-color:#58a6ff;
+    animation:spin .8s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+  h1{font-size:15px;font-weight:500;margin:0 0 8px}
+  p{font-size:12px;color:#8b949e;margin:0}
+</style></head><body><div class="box">
+  <div class="ring"></div>
+  <h1>正在启动</h1>
+  <p>首次启动或数据量大时需要多等一会儿</p>
+</div></body></html>"""
+
+
 def _ensure_data_dir_writable() -> None:
     """确保用户数据目录可写 (lifespan 会创建子目录, 这里只验证根目录)。
 
@@ -648,8 +674,17 @@ def _force_exit() -> None:
 _server_thread_ref: list[threading.Thread | None] = [None]
 
 
-def _open_window(url: str, server_thread: threading.Thread | None = None) -> None:
-    """主线程: 用 pywebview 打开桌面窗口。"""
+def _open_window(
+    port: int,
+    url: str,
+    server_thread: threading.Thread | None = None,
+    ready_event: threading.Event | None = None,
+) -> bool:
+    """主线程: 先弹加载页, 后端就绪后切到真实页面。返回是否成功就绪。
+
+    窗口与后端初始化并行: 用户双击后立刻看到「正在启动」, 而不是几十秒的
+    无响应窗口期 (数据量大时 lifespan 里还有全量扫描)。
+    """
     import webview  # type: ignore[import-not-found]
 
     from app.config import settings
@@ -665,7 +700,7 @@ def _open_window(url: str, server_thread: threading.Thread | None = None) -> Non
     # 「立即更新」还是普通下载链接 —— 迁移到别的平台不必改前端。
     window = webview.create_window(
         _APP_NAME,
-        url,
+        html=_loading_html(),
         js_api=_UpdateBridge(),
         width=1440,
         height=900,
@@ -673,12 +708,39 @@ def _open_window(url: str, server_thread: threading.Thread | None = None) -> Non
         # 桌面版固定单窗口, 禁用外部浏览器跳转
         confirm_close=False,
     )
+    ok = {"ready": False}
+
+    def _wait_then_load() -> None:
+        # 后台线程等待, 不阻塞 GUI 线程 —— 否则加载动画会卡在启动那一帧。
+        ready = ready_event or threading.Event()
+        if _wait_for_server(port, timeout=60.0, done_event=ready):
+            ok["ready"] = True
+            window.load_url(url)
+            return
+        reason = (
+            "后端进程已提前退出，详情见 data\\logs\\desktop.log"
+            if ready.is_set() else None
+        )
+        logger.error("后端未就绪 (reason=%s), 显示失败页", reason)
+        if not ready.is_set():
+            frame = sys._current_frames().get(server_thread.ident if server_thread else None)
+            if frame is not None:
+                logger.error(
+                    "启动超时，后端线程调用栈:\n%s",
+                    "".join(traceback.format_stack(frame)),
+                )
+        window.load_html(_failed_html(reason))
+
     # 继承隐藏启动标志时首次显示可能被抑制, GUI 就绪后再显式显示 (同失败页)。
     # 托盘: 关窗收进托盘 (应用继续跑), 托盘菜单「退出」才结束进程。
     # 起不来 (无桌面环境/缺依赖) 返回 None, 退回「关窗即退出」。
     from app.desktop_tray import attach
 
     tray = attach(window, _APP_NAME)
+    waiter = threading.Thread(
+        target=_wait_then_load, daemon=True, name="wait-backend",
+    )
+    waiter.start()
     try:
         webview.start(
             lambda: window.show(), debug=False,
@@ -687,22 +749,11 @@ def _open_window(url: str, server_thread: threading.Thread | None = None) -> Non
     finally:
         if tray is not None:
             tray.stop()
+    # 正常关窗时等待线程早已结束; 启动阶段就关窗时它还在轮询, 不能无限等。
+    waiter.join(timeout=1.0)
+    return ok["ready"]
 
 
-def _open_static_window(html_text: str) -> None:
-    """只弹一个静态内容窗口 (预检失败等场景: 后端根本没起, 无需等待切换)。"""
-    import webview  # type: ignore[import-not-found]
-
-    window = webview.create_window(
-        _APP_NAME,
-        html=html_text,
-        width=560,
-        height=360,
-        confirm_close=False,
-    )
-    # 启动器以 SW_HIDE 隐藏控制台, Windows 会把隐藏标志传给进程第一个窗口
-    # (即本窗口), 故 GUI 循环就绪后显式 show (同 _open_window 的就绪处理)
-    webview.start(lambda: window.show(), debug=False)
 
 
 def main() -> int:
@@ -753,30 +804,10 @@ def main() -> int:
         )
         server_thread.start()
 
-        # 轮询 health 接口等后端就绪 (含 lifespan 初始化, 最多 60s);
-        # ready 由后端线程 finally 置位 → 线程已退出时立刻返回, 不等满超时
-        if not _wait_for_server(port, timeout=60.0, done_event=ready):
-            reason = (
-                "后端进程已提前退出，详情见 data\\logs\\desktop.log"
-                if ready.is_set() else None
-            )
-            logger.error("后端未就绪 (reason=%s), 桌面版退出", reason)
-            if not ready.is_set():
-                frame = sys._current_frames().get(server_thread.ident)
-                if frame is not None:
-                    logger.error(
-                        "启动超时，后端线程调用栈:\n%s",
-                        "".join(traceback.format_stack(frame)),
-                    )
-            _open_static_window(_failed_html(reason))
-            # 超时但线程还活着时, 后端仍在跑 (lifespan 可能卡在某一步),
-            # 同样要停下来, 否则用户关掉失败页后进程照样赖在后台。
-            _stop_backend(server_thread)
-            return 1
-
+        # 窗口先出来显示加载页, 后端就绪后由后台线程切到真实页面。
         url = f"http://127.0.0.1:{port}"
         logger.info("打开桌面窗口: %s", url)
-        _open_window(url, server_thread)
+        ready_ok = _open_window(port, url, server_thread, ready)
 
         # 走到这里 = 托盘菜单「退出」或托盘不可用时的关窗 (普通关窗只会
         # 收进托盘, _open_window 不返回)。后端优雅收尾后进程退出。不能只靠
@@ -785,7 +816,7 @@ def main() -> int:
         logger.info("窗口已关闭, 停止后端")
         _stop_backend(server_thread)
         logger.info("桌面版退出")
-        return 0
+        return 0 if ready_ok else 1
     except KeyboardInterrupt:
         return 0
     except Exception:

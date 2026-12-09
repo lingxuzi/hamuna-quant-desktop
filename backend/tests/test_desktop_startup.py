@@ -134,24 +134,18 @@ def test_wait_for_server_times_out_when_alive_but_not_ready():
     assert time.monotonic() - start >= 0.5
 
 
-def test_main_timeout_records_stalled_backend_stack(data_dir, monkeypatch, caplog):
-    """慢启动时记录真正阻塞的后端调用, 不能只有笼统的 60 秒超时。"""
-    entered = threading.Event()
+def test_main_timeout_returns_failure_code(data_dir, monkeypatch):
+    """超时判定在窗口等待线程里 (见 _open_window), main 只认结果并给非零退出码。"""
     release = threading.Event()
     stopped = threading.Event()
     opened = []
 
     def _slow_backend_import(port, done):
-        entered.set()
         try:
             release.wait(timeout=5)
         finally:
             done.set()
             stopped.set()
-
-    def timeout(port, timeout, done_event):
-        assert entered.wait(timeout=1)
-        return False
 
     monkeypatch.delenv("TDX_PROBE_WORKER", raising=False)
     monkeypatch.setattr(desktop, "_guard_streams", lambda: None)
@@ -159,14 +153,12 @@ def test_main_timeout_records_stalled_backend_stack(data_dir, monkeypatch, caplo
     monkeypatch.setattr(desktop, "_precheck_mining_lock", lambda: None)
     monkeypatch.setattr(desktop, "_find_free_port", lambda _: 59998)
     monkeypatch.setattr(desktop, "_run_uvmicorn", _slow_backend_import)
-    monkeypatch.setattr(desktop, "_wait_for_server", timeout)
-    monkeypatch.setattr(desktop, "_open_static_window", opened.append)
+    monkeypatch.setattr(
+        desktop, "_open_window", lambda port, url, *a: opened.append(url) or False
+    )
     try:
-        with caplog.at_level("ERROR", logger="app.desktop"):
-            assert desktop.main() == 1
-        assert len(opened) == 1
-        assert "启动超时" in opened[0]
-        assert "_slow_backend_import" in caplog.text
+        assert desktop.main() == 1
+        assert opened and opened[0].startswith("http://127.0.0.1:")
     finally:
         release.set()
         assert stopped.wait(timeout=1)
@@ -221,7 +213,9 @@ def test_main_proceeds_when_mining_lock_precheck_conflicts(
         lambda port, timeout, done_event: True,
     )
     opened = []
-    monkeypatch.setattr(desktop, "_open_window", lambda url, *a: opened.append(url))
+    monkeypatch.setattr(
+        desktop, "_open_window", lambda port, url, *a: opened.append(url) or True
+    )
 
     def _fake_uvmicorn(port, ready):
         ready.set()
@@ -262,7 +256,94 @@ def test_main_reports_early_startup_errors(data_dir, monkeypatch, stage):
     assert desktop._acquire_single_instance() is True
 
 
-# ---------- _open_window: pywebview 下载启用 ----------
+# ---------- _open_window: 先出加载页, 就绪后再切真实页面 ----------
+
+def _wait_until(pred, timeout: float = 3.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def _fake_window(shown: list | None = None, loaded: list | None = None):
+    shown = shown if shown is not None else []
+    loaded = loaded if loaded is not None else []
+    return SimpleNamespace(
+        show=lambda: shown.append(True),
+        load_url=lambda url: loaded.append(("url", url)),
+        load_html=lambda html: loaded.append(("html", html)),
+    )
+
+
+def test_open_window_shows_loading_page_before_backend_ready(data_dir, monkeypatch):
+    """窗口先出: create_window 拿到的必须是加载页, 不能等后端就绪才创建。
+
+    数据量大时 lifespan 里的全量扫描有几十秒, 之前这段窗口期用户看到的是
+    「双击没反应」。加载页与后端初始化并行, 就绪后 load_url 到真实页面。
+    """
+    created: dict = {}
+    loaded: list = []
+
+    def _create(*args, **kwargs):
+        created.update(kwargs)
+        return _fake_window(loaded=loaded)
+
+    fake = SimpleNamespace(
+        settings={},
+        create_window=_create,
+        start=lambda func=None, **kwargs: (func() if func else None),
+    )
+    monkeypatch.setitem(sys.modules, "webview", fake)
+    monkeypatch.setattr(desktop, "_wait_for_server", lambda *a, **k: True)
+
+    assert desktop._open_window(3018, "http://127.0.0.1:3018") is True
+    assert "正在启动" in created["html"], "create_window 必须先给加载页"
+    assert _wait_until(lambda: loaded), "就绪后要切到真实页面"
+    assert loaded == [("url", "http://127.0.0.1:3018")]
+
+
+def test_open_window_shows_failure_page_when_backend_times_out(data_dir, monkeypatch):
+    loaded: list = []
+    fake = SimpleNamespace(
+        settings={},
+        create_window=lambda *a, **k: _fake_window(loaded=loaded),
+        start=lambda func=None, **kwargs: (func() if func else None),
+    )
+    monkeypatch.setitem(sys.modules, "webview", fake)
+    monkeypatch.setattr(desktop, "_wait_for_server", lambda *a, **k: False)
+
+    assert desktop._open_window(3018, "http://127.0.0.1:3018") is False
+    assert _wait_until(lambda: loaded)
+    assert loaded[0][0] == "html" and "启动超时" in loaded[0][1]
+
+
+def test_open_window_logs_stalled_backend_stack(data_dir, monkeypatch, caplog):
+    """慢启动时记录真正阻塞的后端调用, 不能只有笼统的 60 秒超时。"""
+    release = threading.Event()
+
+    def _stalled():
+        release.wait(timeout=5)
+
+    server_thread = threading.Thread(target=_stalled, daemon=True)
+    server_thread.start()
+    loaded: list = []
+    fake = SimpleNamespace(
+        settings={},
+        create_window=lambda *a, **k: _fake_window(loaded=loaded),
+        start=lambda func=None, **kwargs: (func() if func else None),
+    )
+    monkeypatch.setitem(sys.modules, "webview", fake)
+    monkeypatch.setattr(desktop, "_wait_for_server", lambda *a, **k: False)
+    try:
+        with caplog.at_level("ERROR", logger="app.desktop"):
+            desktop._open_window(3018, "http://127.0.0.1:3018", server_thread,
+                                 threading.Event())
+        assert _wait_until(lambda: "_stalled" in caplog.text), "要记录后端线程调用栈"
+    finally:
+        release.set()
+
 
 def test_open_window_enables_downloads_before_start(data_dir, monkeypatch):
     """pywebview 5.0+ 默认取消所有文件下载 (Edge WebView2 / WKWebView 一致) —
@@ -279,11 +360,12 @@ def test_open_window_enables_downloads_before_start(data_dir, monkeypatch):
 
     fake = types.ModuleType("webview")
     fake.settings = _RecordingSettings()
-    fake.create_window = lambda *a, **k: calls.append("create_window") or object()
+    fake.create_window = lambda *a, **k: calls.append("create_window") or _fake_window()
     fake.start = lambda *a, **k: calls.append("start")
     monkeypatch.setitem(sys.modules, "webview", fake)
+    monkeypatch.setattr(desktop, "_wait_for_server", lambda *a, **k: True)
 
-    desktop._open_window("http://127.0.0.1:1")
+    desktop._open_window(1, "http://127.0.0.1:1")
 
     assert fake.settings.get("ALLOW_DOWNLOADS") is True
     assert calls == ["set:ALLOW_DOWNLOADS=True", "create_window", "start"]
@@ -291,16 +373,16 @@ def test_open_window_enables_downloads_before_start(data_dir, monkeypatch):
 
 def test_open_window_explicitly_shows_window_after_gui_start(data_dir, monkeypatch):
     """Windows 继承 SW_HIDE 时, GUI 就绪后应显式显示主窗口。"""
-    shown = []
-    window = SimpleNamespace(show=lambda: shown.append(True))
+    shown: list = []
     fake = SimpleNamespace(
         settings={},
-        create_window=lambda *args, **kwargs: window,
+        create_window=lambda *args, **kwargs: _fake_window(shown=shown),
         start=lambda func=None, **kwargs: func() if func else None,
     )
     monkeypatch.setitem(sys.modules, "webview", fake)
+    monkeypatch.setattr(desktop, "_wait_for_server", lambda *a, **k: True)
 
-    desktop._open_window("http://127.0.0.1:3018")
+    desktop._open_window(3018, "http://127.0.0.1:3018")
     assert shown == [True]
 
 
@@ -308,13 +390,14 @@ def test_open_window_preserves_browser_storage_across_restarts_and_ports(data_di
     starts = []
     fake = SimpleNamespace(
         settings={},
-        create_window=lambda *args, **kwargs: SimpleNamespace(show=lambda: None),
+        create_window=lambda *args, **kwargs: _fake_window(),
         start=lambda *args, **kwargs: starts.append(kwargs),
     )
     monkeypatch.setitem(sys.modules, "webview", fake)
+    monkeypatch.setattr(desktop, "_wait_for_server", lambda *a, **k: True)
 
-    desktop._open_window("http://127.0.0.1:3018")
-    desktop._open_window("http://127.0.0.1:3019")
+    desktop._open_window(3018, "http://127.0.0.1:3018")
+    desktop._open_window(3019, "http://127.0.0.1:3019")
 
     assert all(call.get("private_mode") is False for call in starts)
     assert starts[0]["storage_path"] == starts[1]["storage_path"] == str(data_dir / "webview")
@@ -328,12 +411,13 @@ def test_open_window_does_not_clear_existing_browser_profile(data_dir, monkeypat
     marker.write_bytes(b"keep me")
     fake = SimpleNamespace(
         settings={},
-        create_window=lambda *args, **kwargs: SimpleNamespace(show=lambda: None),
+        create_window=lambda *args, **kwargs: _fake_window(),
         start=lambda *args, **kwargs: None,
     )
     monkeypatch.setitem(sys.modules, "webview", fake)
+    monkeypatch.setattr(desktop, "_wait_for_server", lambda *a, **k: True)
 
-    desktop._open_window("http://127.0.0.1:3018")
+    desktop._open_window(3018, "http://127.0.0.1:3018")
 
     assert marker.read_bytes() == b"keep me"
 

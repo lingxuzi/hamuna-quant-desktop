@@ -208,7 +208,7 @@ export function DataPage() {
           {/* 只把已有数据的指标做成卡；缺的收成一行，不拿 4 张卡里 2 张写「—」 */}
           <div className="cov-strip">
             {rows
-              .filter((r) => !r.warn)
+              .filter((r) => !r.warn && !r.pending)
               .map((r) => (
                 <div key={r.key} className="cov">
                   <span>{r.name}</span>
@@ -228,6 +228,13 @@ export function DataPage() {
                 </div>
               ))}
             {!rows.length && <Loading text="读取数据状态…" />}
+            {/* 首屏统计还没算完：先说清楚在算，不要把「还不知道」写成「待补齐」 */}
+            {st?.stats_pending && (
+              <div className="cov cov-pending">
+                <span className="pulse">正在统计本机数据…</span>
+                <b className="num">首次启动需要扫描全部数据文件</b>
+              </div>
+            )}
             {missing.length > 0 && (
               <div className="cov cov-missing">
                 <span>{missing.length} 个数据集待补齐</span>
@@ -321,6 +328,8 @@ export function DataPage() {
                           </span>
                         ) : doneRows.has(r.key) ? (
                           <span className="pill ok">已完成</span>
+                        ) : r.pending ? (
+                          <span className="pill info pulse">检查中</span>
                         ) : (
                           <span className={'pill ' + (r.warn ? 'warn' : 'ok')}>
                             {r.warn ? '待补齐' : '完整'}
@@ -459,8 +468,14 @@ export function DataPage() {
       </main>
 
       <footer className="statusbar">
-        <span className={active ? 'busy' : lastFailed ? 'err' : 'ok'}>
-          {active ? '● 同步中' : lastFailed ? '● 上次同步失败' : '● 数据就绪'}
+        <span className={active || st?.stats_pending ? 'busy' : lastFailed ? 'err' : 'ok'}>
+          {active
+            ? '● 同步中'
+            : st?.stats_pending
+              ? '● 正在检查数据'
+              : lastFailed
+                ? '● 上次同步失败'
+                : '● 数据就绪'}
         </span>
         <span>
           {st?.last_pipeline_run
