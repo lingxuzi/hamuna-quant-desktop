@@ -21,6 +21,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import os
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -417,6 +418,65 @@ def _trading_calendar() -> set[date] | None:
         return _CAL[1]
 
 
+# ── 分区指纹 (先完整检查一次, 之后只比指纹) ──────────────────────────────
+# 完整检查要逐分区读 parquet 验行, 一个分区一次读; 窗口 30 天 × 3 张表 = 90 次读,
+# 数据量上来就是几秒到几十秒。指纹只 stat 不读数据 (文件名+大小+mtime_ns 的哈希):
+# 数据分区是原子替换的, 内容变了 mtime/size 就变 → 指纹变 → 重新完整检查;
+# 指纹没变说明这个分区自上次完整检查以来没被动过 → 默认完好, 不用再读。
+_FINGERPRINT_FILE = ".integrity_fingerprints.json"
+
+
+def partition_fingerprint(part: Path) -> str:
+    """分区的廉价指纹 (只 stat, 不读数据)。空分区返回 "" (不缓存)。"""
+    import hashlib
+
+    try:
+        files = sorted(p for p in part.glob("*.parquet") if p.is_file())
+    except OSError:
+        return ""
+    if not files:
+        return ""
+    digest = hashlib.sha256()
+    for path in files:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        digest.update(f"{path.name}:{st.st_size}:{st.st_mtime_ns}\n".encode())
+    return digest.hexdigest()
+
+
+def _fingerprint_path(data_dir: Path) -> Path:
+    return Path(data_dir) / _FINGERPRINT_FILE
+
+
+def load_fingerprints(data_dir: Path) -> dict[str, dict[str, str]]:
+    """读分区指纹缓存: {"<表>/<日期>": {"quick"|"deep": 指纹}}。"""
+    try:
+        payload = json.loads(_fingerprint_path(data_dir).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    return {k: v for k, v in payload.items() if isinstance(v, dict)}
+
+
+def save_fingerprints(data_dir: Path, cache: dict[str, dict[str, str]]) -> None:
+    """原子写指纹缓存 (写坏了只是下次重新完整检查, 不影响正确性)。"""
+    path = _fingerprint_path(data_dir)
+    tmp = path.with_suffix(".tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(cache, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as e:
+        logger.debug("写完整性指纹缓存失败 (ignored): %s", e)
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def scan_recent_integrity(
     data_dir: Path,
     *,
@@ -443,25 +503,37 @@ def scan_recent_integrity(
     for table in _DAILY_TABLES:
         base = data_dir / table
         existing: set[date] = set()
-        if base.exists():
-            for part in base.glob("date=*"):
-                if not part.is_dir():
-                    continue
-                try:
-                    existing.add(date.fromisoformat(part.name[5:]))
-                except ValueError:
-                    continue
+        # scandir 而不是 glob: 全库 3 张表 × 2400+ 分区, glob 会为每个条目造 Path
+        # 对象 (实测 0.4s), scandir 只取名字再筛日期, 便宜一个量级。
+        try:
+            with os.scandir(base) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.startswith("date="):
+                        continue
+                    try:
+                        existing.add(date.fromisoformat(name[5:]))
+                    except ValueError:
+                        continue
+        except (OSError, ValueError):
+            pass
         partitions[table] = existing
 
+    fingerprints = load_fingerprints(data_dir)
+    calendar = _trading_calendar()
+    known_days = set().union(*partitions.values())
+    weekdays = {window_start + timedelta(days=i) for i in range(lookback_days)
+                if (window_start + timedelta(days=i)).weekday() < 5}
     candidates = set(_candidate_days(today, lookback_days))
     unconfirmed: set[date] = set()
+    if not candidates and calendar is not None:
+        # 中心有时只回今天一天 (整年日历没 ingest 时), 拿它筛交易日会把候选日筛成空 →
+        # 完整性检查一个分区都不看, 直接报「完整」(假通过)。这时回退周几近似
+        # (与「日历压根拿不到」的既有语义一致), 别把检查做成空转。
+        candidates = {d for d in weekdays if d < today}
     if deep:
-        calendar = _trading_calendar()
-        known_days = set().union(*partitions.values())
         # 没有权威日历时, 其他资产的本地分区可以证明当天确实开市;
         # 其余工作日仅列为待核实, 不拿节假日假缺口反复重拉。
-        weekdays = {window_start + timedelta(days=i) for i in range(lookback_days)
-                    if (window_start + timedelta(days=i)).weekday() < 5}
         if calendar:
             unconfirmed = {d for d in weekdays if d < min(calendar) or d > max(calendar)} - known_days
         else:
@@ -484,6 +556,7 @@ def scan_recent_integrity(
             continue
 
         earliest = min(existing)
+        mode = "deep" if deep else "quick"
         for day in sorted(candidates):
             done += 1
             if on_progress:
@@ -496,10 +569,23 @@ def scan_recent_integrity(
                         reason="交易日历不可用, 该日期是否开市尚未确认" if day in unconfirmed else "交易日日K缺失",
                     ))
                 continue
+            # 指纹没变 → 这个分区自上次完整检查以来没动过 → 默认完好, 不再逐分区重读
+            part = data_dir / table / f"date={day}"
+            fingerprint = partition_fingerprint(part)
+            key = f"{table}/{day}"
+            if fingerprint and fingerprints.get(key, {}).get(mode) == fingerprint:
+                continue
             issue = inspect_daily_partition(data_dir, table, day, deep=deep)
-            if issue is not None:
+            if issue is None:
+                if fingerprint:
+                    fingerprints.setdefault(key, {})[mode] = fingerprint
+            else:
+                fingerprints.pop(key, None)
                 issues.append(issue)
 
+    # 剪掉窗口外/不再检查的分区指纹, 再落盘 (指纹只 stat, 写一次很便宜)
+    keep = {f"{table}/{day.isoformat()}" for table in selected for day in candidates}
+    save_fingerprints(data_dir, {k: v for k, v in fingerprints.items() if k in keep})
     issues.sort(key=lambda i: (i.day, i.table))
     return issues
 

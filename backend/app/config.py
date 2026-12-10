@@ -161,8 +161,17 @@ class Settings(BaseSettings):
     # 预算, 与本进程的 polars 内存互不知情。同步期间两者叠加会吃满物理内存触发
     # zram 换页, 所有接口一起卡住 (2026-11-12 实测: 15GB 机器 available 仅剩 3GB,
     # zram 已用 11GB)。设为 0 表示交给 DuckDB 默认。
+    #
+    # memory_limit 留空 = 按整机内存自动给 (min(4GB, 物理内存/4)): DuckDB 默认是
+    # 物理内存的 80%, 7GB 机器上就是 5.6GB, 加上本进程自己的 polars 占用, 一次大
+    # 扫描就能把整机拖进换页。
     duckdb_threads: int = 4
-    duckdb_memory_limit: str = "4GB"
+    duckdb_memory_limit: str = ""
+    # parquet 元数据缓存 (文件 footer + 列统计)。开着: 全库 1.5 万个 parquet 的
+    # 元数据常驻 ~350-600MB; 关掉: 状态页聚合查询中位 0.97s→0.80s、最慢 1.72s→0.98s
+    # (实测, 4 张慢表)。auto = 物理内存 ≥ 8GB 才开 (内存充裕时换这点延迟划算;
+    # 小内存机器上 400MB 常驻是真金白银)。
+    duckdb_metadata_cache: str = "auto"
 
     # 中心数据服务 (团队自建的统一取数服务, 见 app/plugins/center)。
     # 客户端以数据中心为唯一内置行情源 (eltdx 已移除)。令牌走 CENTER_TOKEN
@@ -187,11 +196,10 @@ class Settings(BaseSettings):
 
     # 运行组件下载基址 (R2 公开桶, 与更新清单同域)。
     # 安装包不再内置组网二进制 (约 25MB, 且是杀软误报主因), 首次使用时从
-    # 这里按平台下载。源码/Docker 部署留空 → 组件下载端点报告未配置,
-    # 前端不弹窗; 有需要的部署用 UPDATE_BASE_URL 环境变量指到自己的镜像。
-    update_base_url: str = (
-        "https://pub-ca588f64114640eba1c795d23d960d13.r2.dev" if _IS_FROZEN else ""
-    )
+    # 这里按平台下载。源码部署同样指向这个公开桶: 开发机要用 EasyTier 网段
+    # (dev.ps1 会显式建网), 没基址就装不上组件。**要不要提示用户下载**由
+    # component_download._required() 决定 (桌面版才弹), 源码部署不打扰。
+    update_base_url: str = "https://pub-ca588f64114640eba1c795d23d960d13.r2.dev"
     # 已废弃: 客户端恒以 center 为内置源, 不再需要切流开关。保留字段仅为兼容
     # 旧 .env/env 变量不报错, 值不再影响路由。
     center_primary: bool = False

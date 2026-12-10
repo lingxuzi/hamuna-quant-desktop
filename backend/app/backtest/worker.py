@@ -1,7 +1,6 @@
 """Spawn-isolated strategy backtest and optimizer task runner."""
 from __future__ import annotations
 
-import ctypes
 import json
 import logging
 import multiprocessing as mp
@@ -13,13 +12,18 @@ import time
 import traceback
 from collections.abc import Callable
 from contextlib import suppress
-from ctypes import wintypes
 from dataclasses import asdict
 from datetime import date
 from pathlib import Path
 from typing import Any
 
 import psutil
+
+from app.backtest.memory_preflight import (
+    SYSTEM_MEMORY_FLOOR_BYTES,
+    SYSTEM_MEMORY_FLOOR_RATIO,
+    system_memory_floor_bytes,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -122,39 +126,19 @@ def _process_commit_bytes(pid: int | None) -> int:
         return 0
 
 
-class _WindowsMemoryStatusEx(ctypes.Structure):
-    """GlobalMemoryStatusEx 的入参结构 (提交上限 = 物理 + 页面文件)。"""
-
-    _fields_ = [
-        ("dwLength", wintypes.DWORD),
-        ("dwMemoryLoad", wintypes.DWORD),
-        ("ullTotalPhys", ctypes.c_ulonglong),
-        ("ullAvailPhys", ctypes.c_ulonglong),
-        ("ullTotalPageFile", ctypes.c_ulonglong),
-        ("ullAvailPageFile", ctypes.c_ulonglong),
-        ("ullTotalVirtual", ctypes.c_ulonglong),
-        ("ullAvailVirtual", ctypes.c_ulonglong),
-        ("sullAvailExtendedVirtual", ctypes.c_ulonglong),
-    ]
-
-
 def _windows_commit_available_bytes() -> int | None:
     """Windows 提交余量 (GlobalMemoryStatusEx.ullAvailPageFile), 非 Windows 返回 None。
 
     psutil 的 virtual_memory() 在 Windows 上只返回物理内存, 提交上限和提交余量
     被直接丢弃; 页面文件将满时物理还宽裕, 但新的内存申请已经开始失败 ——
     整机兜底只看物理可用内存会漏掉这一段。
+
+    实现放在 services.memory_budget (整机准入与 /health 用同一份), 这里只做转发。
     """
-    if not sys.platform.startswith("win"):
-        return None
-    try:
-        status = _WindowsMemoryStatusEx()
-        status.dwLength = ctypes.sizeof(_WindowsMemoryStatusEx)
-        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
-            return None
-    except (AttributeError, OSError):
-        return None
-    return int(status.ullAvailPageFile)
+    from app.services.memory_budget import windows_commit_bytes
+
+    commit = windows_commit_bytes()
+    return None if commit is None else commit[1]
 
 
 # ── 子进程死亡的现场取证 ─────────────────────────────────────────
@@ -162,8 +146,8 @@ def _windows_commit_available_bytes() -> int | None:
 # 用户只拿到一句 "exited without result" —— 排查全靠猜。这里在失败现场取证
 # (进程最后 RSS / 系统可用内存 / cgroup 的 oom_kill 增量), 拼成一句能照着做的
 # 中文提示; 并在整机内存将尽时主动中止, 免得被内核随机挑一个进程杀掉。
-_SYSTEM_MEMORY_FLOOR_RATIO = 0.05
-_SYSTEM_MEMORY_FLOOR_BYTES = 512 * 1024**2
+# 整机可用内存地板: 低于它 worker 主动中止。预检 (memory_preflight) 用同一份常量,
+# 否则预检放行、watchdog 杀掉, 用户只看到一句「system memory low」。
 # ponytail: 只有 worker 自己就是内存大户 (>1GiB) 时才因整机内存不足而中止 ——
 # 机器紧张但 worker 很小时杀掉它救不了场, 不该把本来能跑完的任务判死。
 _WORKER_MEMORY_FOOTPRINT_BYTES = 1024**3
@@ -178,18 +162,15 @@ def _gib(value: int | None) -> str:
 
 
 def _system_memory() -> tuple[int, int]:
-    """(可用内存, 总内存) —— 含 cgroup 祖先上限 (容器里比整机更紧)。
+    """(还能再分配多少, 可分配上限) —— 物理内存 + 虚拟内存的总和口径。
 
-    Windows 上再与提交余量取小: 页面文件将满时物理内存还宽裕, 但分配已经在失败。
+    Windows 上是提交余量 / 提交上限 (物理内存 + 页面文件): 页面文件还能顶的活,
+    不该因为物理内存紧张就被判死 —— 换页只是慢, 杀掉才是白干。Linux/容器上
+    是物理可用 / 物理总量 (cgroup 上限已并入)。
     """
-    from app.services.memory_budget import memory_budget
+    from app.services.memory_budget import allocatable_memory
 
-    budget = memory_budget()
-    available = budget.available_bytes
-    commit_available = _windows_commit_available_bytes()
-    if commit_available is not None:
-        available = min(available, commit_available)
-    return available, budget.total_bytes
+    return allocatable_memory()
 
 
 def _cgroup_oom_kill_count() -> int | None:
@@ -200,7 +181,7 @@ def _cgroup_oom_kill_count() -> int | None:
 
 def _system_memory_floor_bytes(total_bytes: int) -> int:
     """整机可用内存下限: 低于它就随时可能被内核 OOM killer 杀掉。"""
-    return max(_SYSTEM_MEMORY_FLOOR_BYTES, int(total_bytes * _SYSTEM_MEMORY_FLOOR_RATIO))
+    return system_memory_floor_bytes(total_bytes)
 
 
 def _worker_death_message(
@@ -632,15 +613,15 @@ def run_worker_task(
                     and footprint >= _WORKER_MEMORY_FOOTPRINT_BYTES
                 ):
                     logger.error(
-                        "system memory low: available %.2f GiB of %.2f GiB, worker footprint %.2f GiB, terminating",
+                        "system memory low: allocatable %.2f GiB of %.2f GiB, worker footprint %.2f GiB, terminating",
                         available_bytes / 1024**3, total_bytes / 1024**3,
                         footprint / 1024**3,
                     )
                     process.terminate()
                     process.join(timeout=5.0)
                     raise BacktestWorkerError(
-                        f"系统可用内存不足 (剩余 {_gib(available_bytes)} / 共 {_gib(total_bytes)}), "
-                        f"已主动中止回测, 避免被系统强制杀掉。"
+                        f"系统可用内存不足 (物理+虚拟合计还能再给 {_gib(available_bytes)} / "
+                        f"上限 {_gib(total_bytes)}), 已主动中止回测, 避免被系统强制杀掉。"
                         "请关闭占内存的程序, 或在 设置 → 系统设置 → 性能与内存 调低「回测内存上限」, "
                         "或缩小回测区间与标的数量。"
                     )

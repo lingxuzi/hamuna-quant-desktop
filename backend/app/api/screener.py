@@ -496,8 +496,10 @@ def run_custom(req: CustomRequest, request: Request):
            screener_work.digest(req.model_dump()))
     def compute():
         from app.services.heavy_job_limiter import shared_heavy_job_limiter
+        from app.services.matrix_prewarm_owner import preempt_prewarm
 
         _admit_submission(request)
+        preempt_prewarm()   # 用户扫描优先于后台矩阵缓存预热
         with shared_heavy_job_limiter.slot("exclusive"):
             result = svc.run(as_of=as_of, conditions=req.conditions, order_by=req.order_by,
                              limit=req.limit, pool=req.pool)

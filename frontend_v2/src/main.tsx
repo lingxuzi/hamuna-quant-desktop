@@ -7,7 +7,7 @@ import { PersistQueryClientProvider } from '@tanstack/react-query-persist-client
 import { initializeFrontendExtensions } from './extensions/bootstrap'
 import { installTspExtBridge, loadRuntimePageExtensions } from './extensions/runtime'
 import { stockPreviewUi } from './lib/stockPreviewStore'
-import { api, ApiError } from './lib/api'
+import { api, ApiError, waitForBackend } from './lib/api'
 import { ComponentSetupGate, preflightComponentSetup } from './components/ComponentSetupDialog'
 import { retryDelay } from './lib/refreshPolicy'
 import { QK } from './lib/queryKeys'
@@ -111,6 +111,8 @@ async function continueBoot(root: ReactDOM.Root) {
   // 再靠接口 401 跳转造成的首屏闪现。center 模式后端口禁下必然需要登录。
   // 状态查询失败 (中心不可达等) 也跳 /login, 由 Auth 页显示错误并兜底。
   if (window.location.pathname !== '/login') {
+    // dev 模式前端先起, 后端还在启动 → 先等它答话, 否则首屏直接报「连不上」
+    await waitForBackend()
     try {
       const status = await api.authStatus()
       if (!status.authenticated) {

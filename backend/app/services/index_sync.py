@@ -134,6 +134,65 @@ def _iter_custom_daily_frames(provider, symbols, asset_type, start_time, end_tim
     )
 
 
+def _daily_chain() -> list[tuple[str, object]]:
+    """日K取数链: 生效日K源 → 默认日K源 (内置 center)。
+
+    只服务股票的源 (如仅股票日K的自定义源) 对 index/etf 一律空手而归, 由链上
+    下一跳接管 —— 插件契约本就如此。
+    """
+    from app.data_providers import custom as custom_sources
+    from app.data_providers.capabilities import default_provider_for
+
+    chain: list[tuple[str, object]] = []
+    for name in (preferences.get_daily_data_provider(), default_provider_for("daily")):
+        if not name or any(n == name for n, _ in chain):
+            continue
+        if custom_sources.provider_has_dataset(name, "daily"):
+            chain.append((name, custom_sources.get_provider(name)))
+    return chain
+
+
+def _prefer_bulk_files(
+    repo: KlineRepository,
+    chain: list[tuple[str, object]],
+    symbols: list[str],
+    asset_type: str,
+    start_time: datetime,
+    end_time: datetime,
+) -> bool:
+    """整分区文件路径是否适用 (长窗口 + 覆盖率够 + 中心在链上)。"""
+    from app.data_providers.capabilities import default_provider_for
+
+    return (
+        (end_time - start_time) >= timedelta(days=kline_sync._BULK_FILES_MIN_DAYS)
+        and any(n == default_provider_for("daily") for n, _ in chain)
+        and kline_sync._symbol_coverage(repo, symbols, asset_type)
+        >= kline_sync._BULK_FILES_MIN_COVERAGE
+    )
+
+
+def bulk_files_preferred(
+    repo: KlineRepository,
+    symbols: list[str],
+    asset_type: str,
+    start_time: datetime,
+    end_time: datetime,
+) -> bool:
+    """整分区路径是否适用 —— 供调用方决定要不要按标的分批。
+
+    整分区按天下载的是**全市场**一块, 本地才按 symbol 过滤: 按标的分批等于把
+    同一批分区下载/落盘 N 次 (实测全市场 ETF 回补 2400 个分区 ≈ 3.5 分钟, 分
+    10 批就是 35 分钟)。调用方据此一次跑完, 而不是分批重复拉。
+    """
+    try:
+        return _prefer_bulk_files(
+            repo, _daily_chain(), symbols, asset_type, start_time, end_time
+        )
+    except Exception as e:  # noqa: BLE001 - 判不了就按老路走(分批), 不阻断同步
+        logger.warning("整分区路径判定失败, 按分批同步: %s", e)
+        return False
+
+
 def _sync_custom_daily(
     repo: KlineRepository,
     symbols: list[str],
@@ -157,23 +216,15 @@ def _sync_custom_daily(
     from app.data_providers import custom as custom_sources
     from app.data_providers.capabilities import default_provider_for
 
-    chain: list[tuple[str, object]] = []
-    for name in (preferences.get_daily_data_provider(), default_provider_for("daily")):
-        if not name or any(n == name for n, _ in chain):
-            continue
-        if custom_sources.provider_has_dataset(name, "daily"):
-            chain.append((name, custom_sources.get_provider(name)))
+    chain = _daily_chain()
     if not chain:
         return -1
 
     # ETF/指数日K整文件路径: 与个股一致, 长窗口 + 高覆盖率时拉整分区 parquet
     # (经 center.iter_daily_files → _fetch_partition, 自动优先同网段对等节点),
     # 本地过滤后逐帧 persist。拿不到数据则无声回落下面的流式循环。
-    prefer_bulk = (
-        (end_time - start_time) >= timedelta(days=kline_sync._BULK_FILES_MIN_DAYS)
-        and any(n == default_provider_for("daily") for n, _ in chain)
-        and kline_sync._symbol_coverage(repo, symbols, asset_type)
-        >= kline_sync._BULK_FILES_MIN_COVERAGE
+    prefer_bulk = _prefer_bulk_files(
+        repo, chain, symbols, asset_type, start_time, end_time
     )
     center_name = default_provider_for("daily")
     has_center = any(n == center_name for n, _ in chain)
@@ -204,7 +255,17 @@ def _sync_custom_daily(
             #     累积」; 落盘时再 concat 一份, 峰值翻倍。
             # 按年切: 重算次数从 1200 降到 5, 单帧内存回到 1 年的量级。
             bulk_total = 0
+            total_days = len(bulk_days)
+            done_days = 0
             for chunk in _split_by_year(bulk_days):
+                year_days = len(chunk)
+
+                def _day_done(cur: int, _tot: int, _base: int = done_days) -> None:
+                    # 进度按天单调前进 (跨年累加): 不累加的话每年从 0 重来,
+                    # 进度条会来回跳, 看起来像卡住。
+                    if on_chunk_done is not None:
+                        on_chunk_done(_base + cur, total_days)
+
                 frames: list[pl.DataFrame] = []
                 for item in kline_sync.iter_partition_frames(
                     [datetime.fromisoformat(d) for d in chunk],
@@ -212,6 +273,7 @@ def _sync_custom_daily(
                         seg, symbols, asset_type=asset_type,
                     ),
                     label=f"{asset_label}日K整文件",
+                    on_day_done=_day_done,
                 ):
                     raw = item[1] if isinstance(item, tuple) else item
                     if raw is None or raw.is_empty():
@@ -225,6 +287,7 @@ def _sync_custom_daily(
                     bulk_total += persist_frame(pl.concat(frames, how="diagonal_relaxed"))
                 del frames
                 gc.collect()
+                done_days += year_days
             return bulk_total
         except Exception as e:  # noqa: BLE001 - 整文件失败一律回落流式, 不改正确性
             logger.warning("%s 日K整文件失败, 回落流式同步: %s", asset_label, e)

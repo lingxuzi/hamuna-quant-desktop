@@ -24,6 +24,7 @@ from app.services.backtest import (
     VectorbtUnavailable,
 )
 from app.services.daily_health import DailyIntegrityError
+from app.services.matrix_prewarm_owner import preempt_prewarm
 from app.services.workload import admit_request, workload
 
 logger = logging.getLogger(__name__)
@@ -450,9 +451,13 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
     from app.services.heavy_job_limiter import shared_heavy_job_limiter
 
     admit_request(request, COOKIE_NAME)
+    preempt_prewarm()   # 用户回测优先于后台矩阵缓存预热
+    _release_heavy_caches(request)   # 回测前腾出 enriched 历史缓存 (~500MiB)
     with shared_heavy_job_limiter.slot("normal"):
         workload.record("backtest.task", "executed")
-        return _stamp_daily_data(run_worker_task(task))
+        result = run_worker_task(task)
+    _remember_strategy_result(req.strategy_id, result)
+    return _stamp_daily_data(result)
 
 
 # ── SSE 流式回测 (实时进度 + 可取消 + 支持重连) ───────────────────
@@ -470,6 +475,45 @@ def _daily_data_revisions() -> dict[str, str]:
 def _stamp_daily_data(result, revisions=None) -> dict:
     payload = result if isinstance(result, dict) else asdict(result)
     return {**payload, "daily_data_revisions": revisions if revisions is not None else _daily_data_revisions()}
+
+
+def _release_heavy_caches(request) -> None:
+    """回测前释放不直接消费的大块常驻缓存 (enriched 历史等)。
+
+    矩阵回测的内存足迹是 GB 级 (矩阵 + 策略临时数组), 而 enriched_history 常驻
+    ~500MiB 且回测不从它读数 (矩阵走 parquet + 磁盘缓存)。释放它换来更少换页;
+    释放失败不该影响回测, 预热线程下次会重建。
+    """
+    repo = getattr(request.app.state, "repo", None)
+    release = getattr(repo, "release_heavy_caches", None)
+    if release is None:
+        return
+    try:
+        freed = release()
+        if freed:
+            logger.info("backtest: 释放常驻缓存腾出内存: %s", freed)
+    except Exception:  # noqa: BLE001 — 释放失败不阻断回测
+        logger.debug("backtest: 释放常驻缓存失败 (ignored)", exc_info=True)
+
+
+def _remember_strategy_result(strategy_id: str, result) -> None:
+    """回测跑完按策略存一份最近结果 (切策略/刷新后能取回自己那份)。"""
+    if not isinstance(result, dict):
+        return
+    from app.services.strategy_backtest_store import save_strategy_result
+
+    save_strategy_result(settings.data_dir, strategy_id, result)
+
+
+@router.get("/strategy/last")
+def strategy_last_result(strategy_id: str):
+    """某策略最近一次回测结果 (切策略/刷新页面后恢复用)。没有则 404。"""
+    from app.services.strategy_backtest_store import load_strategy_result
+
+    payload = load_strategy_result(settings.data_dir, strategy_id)
+    if not payload:
+        raise HTTPException(status_code=404, detail="该策略还没有保存过回测结果")
+    return payload
 
 
 @router.get("/strategy/runs/{run_id}/evidence")
@@ -789,6 +833,8 @@ async def strategy_stream(
                 )
 
                 try:
+                    preempt_prewarm()   # 用户回测优先于后台矩阵缓存预热
+                    _release_heavy_caches(request)   # 回测前腾出 enriched 历史缓存 (~500MiB)
                     with shared_heavy_job_limiter.slot(
                         "normal",
                         cancel_event=job.cancel_event,
@@ -800,6 +846,7 @@ async def strategy_stream(
                             lambda d: job.progress.append(d),
                             job.cancel_event,
                         )
+                    _remember_strategy_result(strategy_id, result)
                     _finish_job(job, result=result)
                 except HeavyJobCancelledError:
                     _finish_job(job, error="回测已取消")
@@ -1175,6 +1222,8 @@ async def optimize_robust_stream(
                     )
 
                     try:
+                        preempt_prewarm()   # 用户回测优先于后台矩阵缓存预热
+                        _release_heavy_caches(request)   # 回测前腾出 enriched 历史缓存 (~500MiB)
                         with shared_heavy_job_limiter.slot(
                             "normal",
                             cancel_event=job.cancel_event,
@@ -1385,6 +1434,8 @@ async def walkforward_stream(
                     )
 
                     try:
+                        preempt_prewarm()   # 用户回测优先于后台矩阵缓存预热
+                        _release_heavy_caches(request)   # 回测前腾出 enriched 历史缓存 (~500MiB)
                         with shared_heavy_job_limiter.slot(
                             "normal",
                             cancel_event=job.cancel_event,

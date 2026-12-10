@@ -16,7 +16,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useMutation } from '@tanstack/react-query'
 import { Eye, EyeOff, Loader2 } from 'lucide-react'
-import { api } from '@/lib/api'
+import { api, waitForBackend } from '@/lib/api'
 import { Inscription } from '@/components/Inscription'
 import { Toolbar } from '@/components/Toolbar'
 
@@ -44,10 +44,17 @@ export function Auth() {
 
   const [status, setStatus] = useState<AuthStatus | null>(null)
   useEffect(() => {
-    api.authStatus().then(s => {
-      setStatus(s)
-      if (s.authenticated) navigate('/', { replace: true })
-    }).catch(() => setStatus({ mode: 'local', configured: false, authenticated: false }))
+    // 后端还没起来时轮询等待 (dev 模式前端先起); status 为 null 期间页面显示加载态
+    void (async () => {
+      await waitForBackend()
+      try {
+        const s = await api.authStatus()
+        setStatus(s)
+        if (s.authenticated) navigate('/', { replace: true })
+      } catch {
+        setStatus({ mode: 'local', configured: false, authenticated: false })
+      }
+    })()
   }, [navigate])
 
   const isCenter = status?.mode === 'center'

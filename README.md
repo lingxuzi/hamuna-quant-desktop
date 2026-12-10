@@ -418,6 +418,7 @@ Windows 启动器的可用参数:
 .\dev.ps1 -NoReload        # 内测/长时间运行: 不启用 --reload, 不会反复全量预热
 .\dev.ps1 -Force           # 已有同端口实例时先结束它再启动
 .\dev.ps1 -BackendPort 8000 -FrontendPort 5173
+.\dev-lite.ps1             # 精简版前端 frontend_lite → http://localhost:3013
 ```
 
 - **停止请用 Ctrl-C**,不要点窗口右上角的 X —— 只有 Ctrl-C 会走到清理逻辑,结束整棵进程树。

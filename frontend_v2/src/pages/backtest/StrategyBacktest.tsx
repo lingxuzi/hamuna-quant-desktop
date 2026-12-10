@@ -1205,6 +1205,29 @@ export function StrategyBacktest({ loadCandidate, onLoadConsumed }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [assetType, strategyDetail.data])
 
+  // 换策略时换回该策略自己那份结果 (后端按策略存了最近一次)。
+  // 不做这件事的话, 上一份结果会留在界面上配新策略的标题 —— 看着像新策略
+  // 跑出来的, 其实是旧的; 刷新页面则整份丢失。
+  useEffect(() => {
+    if (!selectedStrategy) {
+      setResult(null)
+      return
+    }
+    let alive = true
+    void api
+      .strategyLastResult(selectedStrategy)
+      .then((payload) => {
+        if (alive) setResult(payload.result)
+      })
+      .catch(() => {
+        // 没存过 (404): 正常, 静默
+        if (alive) setResult(null)
+      })
+    return () => {
+      alive = false
+    }
+  }, [selectedStrategy])
+
   // 当全局回测任务完成时, 把结果写入组件 (切页回来也能恢复)
   useEffect(() => {
     if (backtestTask && !backtestTask.isPending && backtestTask.result) {

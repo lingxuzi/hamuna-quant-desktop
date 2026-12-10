@@ -15,6 +15,7 @@ import {
 import { pct, rawPct, fixed, int, tone } from '../lib/format'
 import { isQmtExportable } from '../lib/qmt'
 import { backtestTask, buildOverrides, startBacktest } from '../lib/strategyTasks'
+import { recallStrategyResult, rememberStrategyResult } from '../lib/backtestResults'
 import { SweepDialog } from './SweepDialog'
 
 /** 后端 delete_strategy 允许删除的源 (strategy.py:1498)。内置种子不在其中。 */
@@ -71,7 +72,12 @@ export function WorkbenchPage() {
   const [evidenceOpen, setEvidenceOpen] = useState(false)
 
   const task = backtestTask.useTask()
-  const result = task?.result ?? null
+  // 当前任务跑的是哪个策略: 任务结果属于它, 不属于别人 —— 切策略后不能拿
+  // 上一份结果配新策略的标题。
+  const runStrategyRef = useRef<string | null>(null)
+  // 选中策略自己那份结果 (内存里有就用, 没有去后端取上次存的那份)
+  const [savedResult, setSavedResult] = useState<StrategyBacktestResult | null>(null)
+  const taskResult = task?.result ?? null
 
   const strategiesQ = useQuery({
     queryKey: ['strategies'],
@@ -89,6 +95,13 @@ export function WorkbenchPage() {
   useEffect(() => {
     backtestTask.tryReconnect((qs) => `/api/backtest/strategy/stream?${qs}`)
   }, [])
+
+  // 回测跑完: 按策略存一份 (后端也落盘了, 刷新页面后还能取回)
+  useEffect(() => {
+    if (taskResult && runStrategyRef.current) {
+      rememberStrategyResult(runStrategyRef.current, taskResult)
+    }
+  }, [taskResult])
 
   // 新保存的策略按字母序可能排在列表下方，选中了却在视口外 —— 用户以为没存上。
   // 只在带 select 进入时滚一次，免得每次点列表都跳。
@@ -111,11 +124,44 @@ export function WorkbenchPage() {
   const selected: StrategyDetail | null =
     list.find((s) => s.id === selectedId) ?? (visible[0] ?? null)
 
+  // 当前显示的策略 (selectedId 为空时是列表第一条)。结果按策略各存各的:
+  // 换策略时换回该策略自己那份 —— 内存里有就直接用, 没有去后端取上次存的那份
+  // (后端按策略存了最近一次结果, 刷新页面后也在)。
+  useEffect(() => {
+    const id = selected?.id
+    if (!id) {
+      setSavedResult(null)
+      return
+    }
+    const cached = recallStrategyResult(id)
+    setSavedResult(cached)
+    if (cached) return
+    let alive = true
+    void api
+      .strategyLastResult(id)
+      .then((payload) => {
+        if (!alive) return
+        rememberStrategyResult(id, payload.result)
+        setSavedResult(payload.result)
+      })
+      .catch(() => {
+        /* 没存过 (404): 正常, 静默 */
+      })
+    return () => {
+      alive = false
+    }
+  }, [selected?.id])
+
+  // 显示哪份结果: 任务结果属于「跑它的那个策略」, 选中的是别的策略就不能拿它冒充
+  const result =
+    taskResult && runStrategyRef.current === selected?.id ? taskResult : savedResult
+
   const running = Boolean(task?.isPending)
 
   const run = () => {
     if (!selected) return
     setError('')
+    runStrategyRef.current = selected.id
     startBacktest({
       strategy_id: selected.id,
       start,
@@ -163,7 +209,8 @@ export function WorkbenchPage() {
     }
   }
 
-  // 换策略时清掉上一份结果和参数覆盖，否则会拿 A 的结果配 B 的标题
+  // 换策略: 只清参数覆盖, 不清结果 —— 结果按策略各存各的 (见上面的 effect),
+  // 切回来拿回自己那份, 不会拿 A 的结果配 B 的标题。
   const pick = (s: StrategyDetail) => {
     setSelectedId(s.id)
     setParams({})

@@ -46,7 +46,7 @@ def _memory_snapshot() -> dict:
     import psutil
 
     vm = psutil.virtual_memory()
-    from app.services.memory_budget import memory_budget
+    from app.services.memory_budget import memory_budget, windows_commit_bytes
 
     budget = memory_budget(vm)
     snap: dict[str, object] = {
@@ -55,8 +55,17 @@ def _memory_snapshot() -> dict:
         "system_available_bytes": vm.available,
         "system_used_pct": vm.percent,
         "effective_total_bytes": budget.total_bytes,
+        # 还能再分配多少 (Windows = 提交余量: 物理内存 + 页面文件)
         "effective_available_bytes": budget.available_bytes,
+        # 物理可用 (缺了它新分配全进页面文件 → 整机变慢)
+        "physical_available_bytes": budget.physical_available_bytes,
     }
+    # Windows: 提交上限 = 物理内存 + 页面文件, 页面文件将满时物理还宽裕但分配
+    # 已经在失败 —— 不报这两个数就看不出「虚拟内存」这一头。
+    commit = windows_commit_bytes()
+    if commit is not None:
+        snap["commit_limit_bytes"] = commit[0]
+        snap["commit_available_bytes"] = commit[1]
     cg = Path("/sys/fs/cgroup")
     if _read_cgroup_int(cg / "memory.current") is not None:
         snap["cgroup_current_bytes"] = _read_cgroup_int(cg / "memory.current")

@@ -47,6 +47,8 @@ backend/build
 # ===== 开发脚本(本地启服务用, 镜像不用; generate_manifest.py 例外 — Dockerfile 构建期生成升级保护清单) =====
 dev.sh
 dev.ps1
+dev-lite.sh
+dev-lite.ps1
 scripts/*
 !scripts/generate_manifest.py
 

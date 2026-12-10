@@ -70,7 +70,8 @@ cp .env.example .env       # 按需填 TICKFLOW_API_KEY(留空 = None 模式)
 `dev.sh` 自动检查 / 下载依赖、释放端口、同时起前后端,Ctrl-C 一并关闭。默认:
 
 - 后端 → <http://localhost:3018> · 前端 → <http://localhost:3012>(v2 新前端)
-- 跑旧版前端:`FRONTEND_APP=v1 ./dev.sh` → <http://localhost:3011>
+- 跑旧版前端:`FRONTEND_APP=v1 ./dev.sh` → <http://localhost:3011>(Windows:`$env:FRONTEND_APP='v1'; .\dev.ps1`)
+- 跑精简版前端:`FRONTEND_APP=lite ./dev.sh` → <http://localhost:3013>(Windows:`.\dev-lite.ps1`)
 - 自定义端口:`BACKEND_PORT=8000 FRONTEND_PORT=5173 ./dev.sh`
 
 ### 手动分别启动(不想用 dev.sh)

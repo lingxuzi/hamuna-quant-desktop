@@ -182,3 +182,50 @@ def test_waiting_exclusive_job_cannot_be_overtaken() -> None:
         waiter.join(2)
     assert not waiter.is_alive()
     assert limiter.in_use == 0
+
+
+def test_memory_gate_timeout_explains_the_cause(monkeypatch) -> None:
+    """槽位空着、只是内存不够 → 超时要说清是内存, 而不是「等槽位超时」。
+
+    实测: 开发实例和装好的包同时跑, 可用内存 0.6GB < 1GB 门槛, 回测等满 120s
+    只得到一句 timeout waiting for normal job capacity, 用户完全不知道该关谁。
+    """
+    from app.services import heavy_job_limiter as hjl
+
+    monkeypatch.setattr(
+        hjl, "_memory_admission",
+        lambda: (False, "物理可用内存不足: 0.13 GiB < 换页地板 0.25 GiB"),
+    )
+    limiter = HeavyJobLimiter(capacity=2, queue_timeout_s=0.2)
+
+    with pytest.raises(HeavyJobLimitTimeoutError) as exc:
+        with limiter.slot("normal"):
+            pytest.fail("unreachable")
+
+    message = str(exc.value)
+    assert "内存不足" in message
+    assert "关掉占内存的程序" in message
+
+
+def test_slot_timeout_keeps_capacity_message_when_slots_are_held(monkeypatch) -> None:
+    """槽位被别人占着 (不是内存问题) → 仍是原来的「等槽位超时」文案。"""
+    from app.services import heavy_job_limiter as hjl
+
+    monkeypatch.setattr(hjl, "_memory_admission_ok", lambda: True)
+    limiter = HeavyJobLimiter(capacity=1, queue_timeout_s=0.2)
+    error: list[str] = []
+
+    def _other_thread() -> None:
+        # 同一线程会复用已持槽位 (嵌套预留), 所以必须换线程才是真的排队
+        try:
+            with limiter.slot("normal"):
+                pytest.fail("unreachable")
+        except HeavyJobLimitTimeoutError as exc:
+            error.append(str(exc))
+
+    with limiter.slot("normal"):
+        thread = threading.Thread(target=_other_thread)
+        thread.start()
+        thread.join(timeout=5)
+
+    assert error and "timed out waiting" in error[0]

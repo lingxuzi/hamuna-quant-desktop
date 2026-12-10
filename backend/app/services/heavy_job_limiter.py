@@ -32,12 +32,56 @@ _HEAVY_MIN_AVAILABLE_BYTES = _env_int("TICK_HEAVY_MIN_AVAILABLE_BYTES", 1024**3)
 _MEMORY_POLL_S = 5.0
 
 
-def _memory_admission_ok() -> bool:
-    if _HEAVY_MIN_AVAILABLE_BYTES <= 0:
-        return True
-    from app.services.memory_budget import memory_budget
+def _memory_admission() -> tuple[bool, str]:
+    """重任务内存准入: (是否放行, 被什么挡住)。
 
-    return memory_budget().available_bytes >= _HEAVY_MIN_AVAILABLE_BYTES
+    两道门:
+    - **提交余量** (Windows: 物理内存 + 页面文件): 分配得到才跑得动, 不足必挡。
+    - **物理可用** 的换页地板 (门槛的 1/4, 下限 256MiB): 低于它新分配全进页面
+      文件, 任务能跑但整机一起慢 —— 这道挡的是体验。虚拟内存 (页面文件) 再大
+      也救不了这个: 它只保证「申请得到」, 不保证「跑得不慢」。
+    """
+    if _HEAVY_MIN_AVAILABLE_BYTES <= 0:
+        return True, ""
+    from app.services.memory_budget import memory_budget, windows_commit_bytes
+
+    budget = memory_budget()
+    commit = windows_commit_bytes()
+    if commit is not None:
+        # Windows: 门槛看提交余量 (物理+页面文件) —— 页面文件能顶的量都算数。
+        if commit[1] < _HEAVY_MIN_AVAILABLE_BYTES:
+            return False, (
+                f"虚拟内存 (物理+页面文件) 余量不足: 还能再分配 "
+                f"{commit[1] / 2**30:.2f} GiB < 门槛 {_HEAVY_MIN_AVAILABLE_BYTES / 2**30:.2f} GiB"
+            )
+        return True, ""
+    # 非 Windows / 容器限额: 物理可用 (cgroup 限额已并入) 是分配上限。
+    if budget.available_bytes < _HEAVY_MIN_AVAILABLE_BYTES:
+        return False, (
+            f"可用内存不足: 还能再分配 {budget.available_bytes / 2**30:.2f} GiB < 门槛 "
+            f"{_HEAVY_MIN_AVAILABLE_BYTES / 2**30:.2f} GiB"
+        )
+    return True, ""
+
+
+def _memory_admission_ok() -> bool:
+    return _memory_admission()[0]
+
+
+def _memory_gate_message(kind: str) -> str:
+    """内存准入门挡住时的说明。
+
+    槽位是空的、只是内存不够 —— 这时用户看到「等槽位超时」完全摸不着头脑
+    (实测: 开发实例和装好的包同时跑, 可用内存 0.6GB < 1GB 门槛, 回测等满
+    120s 才报一句 timeout waiting for normal job capacity)。直接说清是内存
+    不够, 用户才知道该关掉谁。
+    """
+    ok, reason = _memory_admission()
+    detail = reason or "内存不足"
+    return (
+        f"{detail}, {kind} 重任务拿不到槽位。"
+        f"请先关掉占内存的程序 (另一个后端实例 / 浏览器 / 矩阵缓存预热) 再重试。"
+    )
 
 
 class HeavyJobLimitTimeoutError(TimeoutError):
@@ -106,22 +150,30 @@ class HeavyJobLimiter:
             if len(self._waiters) >= self._max_waiters:
                 raise WorkBusyError("重任务等待队列已满，请稍后重试")
             ticket = object()
+            blocked_by_memory = False
+            self._local.last_block_reason = None
             self._waiters.append(ticket)
             try:
                 while True:
                     if cancel_event is not None and cancel_event.is_set():
                         return False
-                    if (
-                        self._waiters[0] is ticket
-                        and self._used + weight <= self.capacity
-                        and _memory_admission_ok()
-                    ):
+                    slots_free = (
+                        self._waiters[0] is ticket and self._used + weight <= self.capacity
+                    )
+                    if slots_free and _memory_admission_ok():
                         self._used += weight
                         self._acquired[kind] += 1
                         return True
+                    # 槽位空着但内存不够 → 记下来, 超时时给能照做的说明
+                    if slots_free:
+                        blocked_by_memory = True
 
                     remaining = None if deadline is None else deadline - time.monotonic()
                     if remaining is not None and remaining <= 0:
+                        # 记住被什么挡住: slot() 靠它给出能照着做的提示
+                        self._local.last_block_reason = (
+                            _memory_gate_message(kind) if blocked_by_memory else None
+                        )
                         return False
                     wait_for = remaining
                     if cancel_event is not None:
@@ -168,7 +220,10 @@ class HeavyJobLimiter:
         if not acquired:
             if cancel_event is not None and cancel_event.is_set():
                 raise HeavyJobCancelledError(f"{kind} job was cancelled while waiting")
-            raise HeavyJobLimitTimeoutError(f"timed out waiting for {kind} job capacity")
+            reason = getattr(self._local, "last_block_reason", None)
+            raise HeavyJobLimitTimeoutError(
+                reason or f"timed out waiting for {kind} job capacity"
+            )
         try:
             self._local.weight = weight
             yield self

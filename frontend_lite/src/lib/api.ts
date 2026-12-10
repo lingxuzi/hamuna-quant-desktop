@@ -872,6 +872,14 @@ export const api = {
   /** 回测核查报告（未来数据检查 + 版本指纹）。旧结果可能没有，404 属正常 */
   strategyEvidence: (runId: string) =>
     request<BacktestEvidence>(`/api/backtest/strategy/runs/${encodeURIComponent(runId)}/evidence`),
+  /** 该策略最近一次回测结果（后端按策略存的）。没存过则 404 */
+  strategyLastResult: (strategyId: string) =>
+    request<{
+      strategy_id: string
+      saved_at: string
+      config: Record<string, unknown>
+      result: StrategyBacktestResult
+    }>(`/api/backtest/strategy/last?strategy_id=${encodeURIComponent(strategyId)}`),
 
   // 优化 / 前推的折预览（不回测，只算窗口切分）
   robustPreview: (start: string, end: string, kSegments: number) =>
@@ -1081,4 +1089,24 @@ export const api = {
       `/api/custom/paper-execution/binding?account=${encodeURIComponent(account)}`,
       { method: 'PUT', body: JSON.stringify(body) },
     ),
+}
+
+/**
+ * 等待后端就绪 —— dev 模式前端先起, 后端还在导入模块 / 建 DuckDB 视图 (十几秒)。
+ * 这时首屏请求会直接失败 (连不上), 页面会显示一堆报错; 轮询到后端答话为止。
+ * 只对「连不上」重试: 后端答了但状态不对 (401/403 等) 说明它已经起来了, 立即返回。
+ */
+export async function waitForBackend(timeoutMs = 90_000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs
+  for (;;) {
+    try {
+      await api.authStatus()
+      return true
+    } catch (err) {
+      // ApiError = 后端答了 (状态不对) → 不等; 裸网络错误 = 还没起来 → 等
+      if (err instanceof ApiError) return false
+      if (Date.now() >= deadline) return false
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    }
+  }
 }

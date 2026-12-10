@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import contextlib
+import gc
 import json
 import logging
 import os
@@ -21,6 +22,7 @@ import sys
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from collections import OrderedDict
 from collections.abc import Callable
 from datetime import date, datetime
@@ -170,6 +172,45 @@ def _rescue_legacy_user_data(legacy_dir: Path, data_dir: Path) -> None:
             logger.warning("legacy %s rescue skipped: %s", name, e)
 
 
+# 整机内存 ≥ 这个值算「内存充裕」(与 indicators/pipeline 的 _RAM_LARGE_BYTES 同口径)
+_RAM_LARGE_BYTES = 8 * 1024 ** 3
+
+
+def _auto_duckdb_memory_limit() -> str:
+    """DuckDB 内存上限 (没显式配置时): min(4GB, 物理内存/4)。
+
+    DuckDB 默认上限是物理内存的 80% —— 7GB 机器上就是 5.6GB, 加上本进程自己的
+    polars 占用, 一次大扫描就能把整机拖进换页 (与 config 里的说明同因)。
+    """
+    try:
+        from app.services.memory_budget import memory_budget
+
+        total = memory_budget().total_bytes
+    except Exception:  # noqa: BLE001 — 读不到就退回 DuckDB 自己的默认
+        return ""
+    limit = min(4 * 1024 ** 3, int(total / 4))
+    return f"{max(limit, 256 * 1024 ** 2) // (1024 ** 2)}MB"
+
+
+def _metadata_cache_enabled() -> bool:
+    """parquet 元数据缓存开不开: 配置 auto/on/off。
+
+    auto = 物理内存 ≥ 8GB 才开 —— 元数据缓存常驻 ~350-600MB, 内存充裕时换
+    那点聚合查询延迟划算, 小内存机器上是真金白银。
+    """
+    mode = (settings.duckdb_metadata_cache or "auto").strip().lower()
+    if mode in {"on", "true", "1", "yes"}:
+        return True
+    if mode in {"off", "false", "0", "no"}:
+        return False
+    try:
+        from app.services.memory_budget import memory_budget
+
+        return memory_budget().total_bytes >= _RAM_LARGE_BYTES
+    except Exception:  # noqa: BLE001 — 读不到就当不开 (内存优先)
+        return False
+
+
 class DataStore:
     """唯一的存储入口 — 进程启动时创建。"""
 
@@ -230,14 +271,15 @@ class DataStore:
         try:
             if settings.duckdb_threads > 0:
                 self.db.execute(f"SET threads = {settings.duckdb_threads}")
-            if settings.duckdb_memory_limit:
-                self.db.execute(f"SET memory_limit = '{settings.duckdb_memory_limit}'")
+            limit = settings.duckdb_memory_limit.strip() or _auto_duckdb_memory_limit()
+            if limit:
+                self.db.execute(f"SET memory_limit = '{limit}'")
             # 视图是 glob (2429 分区/表, 全库 1.5 万文件): 每次 count(*) 都要重开
-            # 全部 parquet footer。缓存的是「文件 → 元数据」不是数据, 内存增量 KB 级。
-            # 实测状态页 4 张慢表交替开关 6 轮: 中位 852ms -> 511ms (-40%)。
-            # 分区被原子替换后 footer 可能对不上 —— 默认的 VALIDATE_ALL 会用
-            # size+mtime 校验, 不额外设置。
-            self.db.execute("SET GLOBAL parquet_metadata_cache = true")
+            # 全部 parquet footer。元数据缓存把这 1.5 万个文件的 footer + 列统计
+            # 常驻 (~350-600MB, 实测), 换来状态页聚合查询中位快 0.2s、最慢快 0.7s。
+            # 小内存机器上这笔常驻比那点延迟贵 —— 按配置决定开不开。
+            if _metadata_cache_enabled():
+                self.db.execute("SET GLOBAL parquet_metadata_cache = true")
         except Exception as e:  # noqa: BLE001 — 资源限制失败不应阻塞启动
             logger.warning("DuckDB 资源限制设置失败 (保持默认): %s", e)
 
@@ -371,18 +413,64 @@ class DataStore:
             f"""CREATE OR REPLACE VIEW depth5 AS
                 SELECT * FROM read_parquet('{d}/depth5/**/*.parquet', union_by_name=true)""",
         ]
+        heavy: list[tuple[str, str]] = []
+        light: list[tuple[str, str]] = []
         for sql in statements:
             sql = _rewrite_view_glob(sql)
-            try:
-                with startup_phase(logger, f"DuckDB view {sql.split()[4]}"):
-                    self.db.execute(sql)
-            except Exception as e:  # noqa: BLE001
-                # 空数据目录(首次启动)或权限问题时 DuckDB 会抛 IOException;
-                # 跨版本/平台也可能抛 CatalogException 等。空目录缺视图不影响启动
-                # (后续同步写入数据后会重新刷新视图),这里一律降级为 debug 日志。
-                logger.debug("view registration skipped (no parquet yet): %s", sql[:60])
+            name = sql.split()[4]
+            (heavy if name in self._HEAVY_VIEWS else light).append((name, sql))
+        for item in light:
+            self._create_view(item)
+        with startup_phase(logger, "parallel DuckDB views"):
+            self._create_views_parallel(heavy)
         with startup_phase(logger, "unified DuckDB views"):
             self._register_unified_views()
+
+    # 绑定代价高的视图: glob 全市场日期分区, 绑定时要读每个 parquet 的 footer。
+    # 串行注册这 6 张实测 ~4s, 是启动里最大的一块固定开销。
+    _HEAVY_VIEWS = frozenset({
+        "kline_daily", "kline_enriched", "kline_index_daily",
+        "kline_index_enriched", "kline_etf_daily", "kline_etf_enriched",
+    })
+
+    def _create_views_parallel(self, views: list[tuple[str, str]], workers: int = 6) -> None:
+        """并行注册互不相干的视图 —— 各视图名不同, 绑定时的 IO 才是瓶颈。
+
+        同名视图并发写会抛 Catalog write-write conflict (本仓既有结论), 这里
+        每个视图名唯一; 万一还是冲突就串行重试一次, 保证视图一个不少。
+        """
+        if not views:
+            return
+        if len(views) == 1:
+            self._create_view(views[0])
+            return
+
+        errors: list[tuple[str, Exception]] = []
+
+        def _run(item: tuple[str, str]) -> None:
+            name, sql = item
+            cursor = self.db.cursor()
+            try:
+                cursor.execute(sql)
+            except Exception as exc:  # noqa: BLE001 - 失败后串行重试
+                errors.append((name, exc))
+            finally:
+                cursor.close()
+
+        with ThreadPoolExecutor(max_workers=min(workers, len(views))) as pool:
+            list(pool.map(_run, views))
+        for name, exc in errors:
+            logger.debug("parallel view registration failed (%s): %s; retry serially", name, exc)
+            self._create_view((name, dict(views)[name]))
+
+    def _create_view(self, item: tuple[str, str]) -> None:
+        """注册单个视图; 失败只降级为 debug 日志 (空目录缺视图不影响启动)。"""
+        name, sql = item
+        try:
+            with startup_phase(logger, f"DuckDB view {name}"):
+                self.db.execute(sql)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("view registration skipped (no parquet yet): %s", str(e)[:80])
 
     def _has_parquet(self, subdir: str) -> bool:
         return any((self.data_dir / subdir).rglob("*.parquet"))
@@ -462,11 +550,44 @@ class DataStore:
             "kline_minute_all": minute_parts,
             "instruments_all": inst_parts,
         }
-        for name, parts in unions.items():
-            if not parts:
-                continue
+        # unified 视图的绑定要把各基础视图再绑一遍 (union 的每一支), 同样是大头。
+        # 各视图名互不相同, 可并行; 冲突时串行重试 (见 _create_views_parallel)。
+        to_create = [
+            (name, f"CREATE OR REPLACE VIEW {name} AS " + " UNION ALL BY NAME ".join(parts))
+            for name, parts in unions.items()
+            if parts
+        ]
+        self._create_unified_views(to_create, db)
+
+    def _create_unified_views(self, views: list[tuple[str, str]], db=None) -> None:
+        """注册 unified 视图 (并行; 失败降级 debug 日志)。"""
+        target = db if db is not None else self.db
+        if len(views) <= 1:
+            for name, sql in views:
+                try:
+                    target.execute(sql)
+                except Exception as e:  # noqa: BLE001
+                    logger.debug("unified view %s skipped: %s", name, e)
+            return
+        errors: list[tuple[str, Exception]] = []
+
+        def _run(item: tuple[str, str]) -> None:
+            name, sql = item
+            cursor = target.cursor()
             try:
-                db.execute(f"CREATE OR REPLACE VIEW {name} AS " + " UNION ALL BY NAME ".join(parts))
+                cursor.execute(sql)
+            except Exception as exc:  # noqa: BLE001 - 失败后串行重试
+                errors.append((name, exc))
+            finally:
+                cursor.close()
+
+        with ThreadPoolExecutor(max_workers=min(6, len(views))) as pool:
+            list(pool.map(_run, views))
+        for name, exc in errors:
+            logger.debug("parallel unified view %s failed: %s; retry serially", name, exc)
+            sql = dict(views)[name]
+            try:
+                target.execute(sql)
             except Exception as e:  # noqa: BLE001
                 logger.debug("unified view %s skipped: %s", name, e)
 
@@ -527,7 +648,10 @@ class KlineRepository:
         self._enriched_history_cache: pl.DataFrame | None = None  # ~100万行
         self._enriched_history_start: date | None = None
         self._enriched_history_generation: str | None = None
-        self._enriched_history_snapshot: tuple[pl.DataFrame, EnrichedGenerationSnapshot] | None = None
+        # 建缓存时的世代快照。只存 generation 字符串, 不挂 DataFrame 引用 ——
+        # 挂帧等于把 500MiB 的历史帧再钉住一份 (帧本身是同一对象, 但它同时被
+        # _enriched_history_cache 与这里引用, 会防住 clear_cache 之外的释放)。
+        self._enriched_history_snapshot: tuple[None, EnrichedGenerationSnapshot] | None = None
         self._index_instruments_cache: pl.DataFrame | None = None
         self._etf_enriched_cache: pl.DataFrame | None = None
         self._etf_enriched_cache_date: date | None = None
@@ -720,6 +844,31 @@ class KlineRepository:
             and self._live_agg_cache is not None
         )
 
+    def release_heavy_caches(self) -> dict[str, int]:
+        """释放「回测不直接消费」的大块常驻缓存, 返回各缓存释放时的行数。
+
+        回测矩阵从 parquet + 磁盘缓存自建 (matrix_native), enriched_history 的
+        500MiB 只服务 filter_history / 实时递推 —— 预热线程会在下次使用时重建。
+        矩阵回测是内存大户 (10 年矩阵 + 策略临时数组 GB 级), 把这 500MiB 让出来
+        换取回测期间的换页, 是笔好买卖。量级小的缓存 (当日/维表/名称) 不动,
+        释放它们省不了多少还拖慢每个页面请求。
+        """
+        freed: dict[str, int] = {}
+        with self._prepared_daily_lock:
+            if self._prepared_daily:
+                freed["prepared_daily"] = len(self._prepared_daily)
+                self._prepared_daily.clear()
+        for name in ("_enriched_history_cache", "_enriched_history_snapshot"):
+            value = getattr(self, name, None)
+            if value is None:
+                continue
+            df = value[0] if isinstance(value, tuple) else value
+            if df is not None and hasattr(df, "height"):
+                freed[name.strip("_")] = df.height
+            setattr(self, name, None)
+        gc.collect()
+        return freed
+
     def clear_cache(self) -> None:
         """清空所有 Polars 内存缓存。
 
@@ -893,7 +1042,7 @@ class KlineRepository:
                     self._enriched_history_cache = df_full
                     self._enriched_history_start = df_full["date"].min()
                     self._enriched_history_generation = refresh_generation
-                    self._enriched_history_snapshot = (df_full, refresh_snapshot)
+                    self._enriched_history_snapshot = (None, refresh_snapshot)
                     logger.info("enriched 历史缓存: %d rows, %s ~ %s",
                                 len(df_full), self._enriched_history_start, latest)
 
@@ -917,7 +1066,7 @@ class KlineRepository:
                                 how="diagonal_relaxed",
                             ).sort(["symbol", "date"])
                             self._enriched_history_cache = df_full
-                            self._enriched_history_snapshot = (df_full, refresh_snapshot)
+                            self._enriched_history_snapshot = (None, refresh_snapshot)
                             self._enriched_cache = repaired_today
                             df_today = repaired_today
                         logger.info("enriched 缓存已计算: %d 只, 日期 %s (即时计算)", len(df_today), latest)
@@ -1551,7 +1700,7 @@ class KlineRepository:
             except EnrichedGenerationUnavailableError:
                 return None
             snapshot = self._enriched_history_snapshot
-            if snapshot is not None and snapshot[0] is cache:
+            if snapshot is not None and self._enriched_history_generation == snapshot[1].generation:
                 if snapshot[1].through(end) != current.through(end):
                     return None
             elif self._enriched_history_generation != current.generation:

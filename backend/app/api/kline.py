@@ -182,6 +182,8 @@ def _name_pinyin_keys(name: str) -> tuple[str, ...]:
     股票名总量有限且不变, lru_cache 命中后单次查询 ≈ dict 查找, 全市场遍历 < 1ms。
     """
     from pypinyin import Style, pinyin
+
+    _ensure_pinyin_dict()
     if not name:
         return ()
     keys = [""]
@@ -212,7 +214,18 @@ def _init_pinyin_dict() -> None:
         logger.warning("pypinyin phrases dict load failed (polyphone coverage may degrade): %s", exc)
 
 
-_init_pinyin_dict()
+_PINYIN_DICT_READY = False
+
+
+def _ensure_pinyin_dict() -> None:
+    """首次用到拼音检索时才加载词典 —— import pypinyin 约 0.24s, 不该在启动期付。"""
+    global _PINYIN_DICT_READY
+    if _PINYIN_DICT_READY:
+        return
+    _PINYIN_DICT_READY = True
+    _init_pinyin_dict()
+
+
 
 
 def _match_pinyin(name: str, keyword: str) -> bool:

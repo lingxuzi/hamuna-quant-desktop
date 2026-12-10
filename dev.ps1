@@ -3,6 +3,7 @@
 # Usage:
 #   .\dev.ps1
 #   $env:FRONTEND_APP='v1'; .\dev.ps1   # 旧版前端 frontend(v1):3011
+#   $env:FRONTEND_APP='lite'; .\dev.ps1 # 精简版前端 frontend_lite:3013
 #   .\dev.ps1 -BackendPort 8000 -FrontendPort 5173
 #   .\dev.ps1 -NoReload          # 内测/长时间运行: 不启用 uvicorn --reload
 #   .\dev.ps1 -Force             # 已有实例时先结束它再启动
@@ -36,8 +37,11 @@ $FrontendApp = if ($env:FRONTEND_APP) { $env:FRONTEND_APP } else { 'v2' }
 switch ($FrontendApp) {
     'v2' { $FrontendDir = Join-Path $Root 'frontend_v2'; $FrontendDefaultPort = 3012 }
     'v1' { $FrontendDir = Join-Path $Root 'frontend';    $FrontendDefaultPort = 3011 }
+    # lite: 只保留策略/回测/QMT导出/模拟盘, 产物 dist-lite (见 docs/lite-build-plan.md)
+    'lite' { $FrontendDir = Join-Path $Root 'frontend_lite'; $FrontendDefaultPort = 3013
+              $env:PROFILE = 'lite' }
     default {
-        Write-Host "[dev] unknown FRONTEND_APP: $FrontendApp (v1 / v2)" -ForegroundColor Red
+        Write-Host "[dev] unknown FRONTEND_APP: $FrontendApp (v1 / v2 / lite)" -ForegroundColor Red
         exit 1
     }
 }
@@ -152,6 +156,26 @@ function Free-Port($name, $port) {
         return
     }
 
+    # 只杀「本仓库自己的」实例。别人占着端口 (装好的 H-Quant / 另一个项目) 时
+    # 杀掉它等于替用户关掉别的应用 —— 之前就发生过: 装好的 lite 被 dev 脚本
+    # 连带杀掉, 装好的那个还因为 3018 被占而 bind 失败起不来。
+    # 自己家的残留实例由 Stop-ExistingInstance 处理 (它认仓库 venv + uvicorn 入口)。
+    $foreign = @()
+    foreach ($p in $alive) {
+        $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $p" -ErrorAction SilentlyContinue
+        $cmd = if ($proc) { [string]$proc.CommandLine } else { '' }
+        $ours = $cmd -like "*$BackendDir*" -and $cmd -like '*app.main*'
+        if (-not $ours) {
+            $name = if ($proc) { $proc.Name } else { "PID $p" }
+            $foreign += "$name (PID $p)"
+        }
+    }
+    if ($foreign.Count -gt 0) {
+        Log-Err "port $port ($name) 被别的程序占用: $($foreign -join ', ')"
+        Log-Err '这不是本仓库的实例, 启动器不会杀它。请先关掉那个程序再启动 (或换个端口: -BackendPort / -FrontendPort)。'
+        exit 1
+    }
+
     Log-Warn "port $port ($name) is in use, killing PID: $($alive -join ', ')"
     # Use taskkill /F /T to kill the entire process tree (parent + children),
     # not just the parent. Stop-Process only kills one process, leaving child
@@ -226,6 +250,25 @@ if (-not (Test-Path (Join-Path $FrontendDir 'node_modules'))) {
     Log-Ok 'frontend deps installed'
 }
 
+# ===== 3.5 数据网段 (EasyTier) =====
+# 开发机也要能连中心: 打包版在 desktop.py 里建网, 这里复用同一套 (组件按需下载 +
+# 提权建 TUN)。没有它就没有 10.144.x 网段, 中心取不到数, 没法测。
+# 后台跑, 不阻塞启动; 没登录过就没有令牌, 登录后由登录流程补建。
+$venvPython = Join-Path $BackendDir '.venv\Scripts\python.exe'
+if (Test-Path $venvPython) {
+    $meshLog = Join-Path $Root 'data\logs\mesh.log'
+    New-Item -ItemType Directory -Force -Path (Split-Path $meshLog) | Out-Null
+    $null = Start-Process -FilePath $venvPython `
+        -ArgumentList '-m', 'app.mesh_bootstrap' `
+        -WorkingDirectory $BackendDir `
+        -RedirectStandardOutput $meshLog `
+        -RedirectStandardError "$meshLog.err" `
+        -WindowStyle Hidden -PassThru
+    Log-Info "starting EasyTier mesh (log: $meshLog)"
+} else {
+    Log-Warn 'backend venv not found yet - skip EasyTier mesh bootstrap'
+}
+
 # ===== 4. Banner (ASCII so it renders on any codepage) =====
 Write-Host ''
 Write-Host '+----------------------------------------------+' -ForegroundColor Blue
@@ -276,7 +319,8 @@ $env:BACKEND_PORT = [string]$BackendPort
 # static_dir.parent)、esbuild 发现路径。必须与本次启动的前端同源 —— 否则 v2
 # 模式下「源码导入 / 从项目导入 / 删除源码扩展」会去编译 v1 的扩展源码。
 if (-not $env:STATIC_DIR) {
-    $env:STATIC_DIR = Join-Path $FrontendDir 'dist'
+    # lite 的产物目录是 dist-lite, 与 v2 的 dist 不同名。
+    $env:STATIC_DIR = if ($FrontendApp -eq 'lite') { Join-Path $FrontendDir 'dist-lite' } else { Join-Path $FrontendDir 'dist' }
 }
 $pnpmExe = (Get-Command 'pnpm.cmd' -ErrorAction SilentlyContinue).Source
 if (-not $pnpmExe) { $pnpmExe = (Get-Command 'pnpm' -ErrorAction SilentlyContinue).Source }
@@ -384,6 +428,9 @@ try {
         -RedirectStandardError  $BackendErrLog `
         -NoNewWindow -PassThru
 
+    # 前端不等后端: vite 起来只要几秒, 浏览器先出窗口; 后端还在启动的那十几秒里,
+    # 页面显示「连接后端…」并自动重试 (前端已加 waitForBackend / query retry)。
+    # 原来等 /health 才起前端, 窗口要等二十几秒才出现。
     # .cmd 不是可执行文件: 关闭 shell 执行 (重定向输出时必须) 后要走 cmd.exe /c。
     # 整条命令作为一个参数交给 cmd 解析, 避免 Start-Process 自行拼接时加错引号。
     $cmdExe = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
@@ -395,6 +442,34 @@ try {
         -RedirectStandardOutput $FrontendOutLog `
         -RedirectStandardError  $FrontendErrLog `
         -NoNewWindow -PassThru
+
+    # 等后端 /health 通了: 只是给控制台一个「好了」的信号, 不再挡住前端。
+    # 上限 180s: 服务器上加载 DuckDB 视图 / 迁移可能数十秒, 2-3s 的窗口不够。
+    # 绑 0.0.0.0/:: 时探 127.0.0.1: localhost 可能先解析到 ::1, 而 uvicorn 只听 IPv4。
+    $probeHost = if ($BindAddress -in @('0.0.0.0', '::')) { '127.0.0.1' } else { $BindAddress }
+    Log-Info 'waiting for backend...'
+    $backendReady = $false
+    for ($i = 0; $i -lt 360; $i++) {
+        try {
+            $resp = Invoke-WebRequest -Uri "http://${probeHost}:$BackendPort/health" `
+                                     -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
+            if ($resp.StatusCode -eq 200) { $backendReady = $true; break }
+        } catch {}
+        # 后端已经退出就没必要等满 180s
+        if ($backendProc.HasExited) { break }
+        # 等待期间照样 tail 两端日志, 否则控制台会静默很久, 用户看不到卡在哪
+        Read-NewLogLines $BackendOutLog '[backend ] ' Blue
+        Read-NewLogLines $BackendErrLog '[backend ] ' Blue
+        Read-NewLogLines $FrontendOutLog '[frontend] ' Green
+        Read-NewLogLines $FrontendErrLog '[frontend] ' Green
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not $backendReady) {
+        Log-Err 'backend not ready within 180s (/health no response)'
+        Log-Err "see $BackendOutLog and $BackendErrLog"
+        exit 1   # finally 块会走 Cleanup-All, 不留孤儿后端
+    }
+    Log-Ok 'backend ready'
 
     # Treat Ctrl-C as input so try/finally is guaranteed to run.
     [Console]::TreatControlCAsInput = $true

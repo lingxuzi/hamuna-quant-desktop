@@ -16,6 +16,11 @@ from pathlib import Path
 
 from app.indicators.pipeline import ENRICHED_COLUMNS
 from app.strategy.column_guard import check_strategy_source
+from app.strategy.matrix_api_check import (
+    API_ERROR_PREFIX,
+    api_error_message,
+    check_matrix_api_calls,
+)
 from app.strategy.feature_deps import collect_referenced_columns
 from app.strategy.scoring import VIRTUAL_SCORING_DEPENDENCIES
 
@@ -41,6 +46,7 @@ _SYSTEM_PREFIX = """你是A股量化策略设计专家。根据用户描述的�
 2. 绝不触碰项目源码：不要写任何会修改 backend/、docs/、frontend/ 等现有文件的代码；不要 import os/sys/pathlib 等文件系统模块
 3. 策略只落在自己的目录：AI 生成的策略只属于 data/strategies/ai/，文件名/ID 用 ai_ 前缀；不要引用 app/strategy/ 下的任何项目文件
 4. Polars/历史/分钟策略只 import polars 和 datetime；matrix_native 策略只允许 import numpy 以及 from app.backtest.matrix import 所需矩阵协议和算子
+5. 不要臆造 API 参数名：矩阵 API（make_signal_matrix / matrix_feature / valid_*）的参数名与顺序照抄指南里的签名；打分由 META["scoring"] 决定，不要自己传 scoring_features/scoring 这类不存在的参数
 
 要求:
 1. 用户可能调整的策略阈值通过 META["params"] 暴露，每项使用 id/label/type/default/min/max/step（type 支持 float/int/bool/select/date/string）；公式常数、固定窗口边界、布尔开关不必强行参数化
@@ -544,6 +550,17 @@ class AIStrategyGenerator:
                 "error": export_problem,
             }
 
+        # 矩阵 API 的参数名必须与真实签名一致: 模型常把「想要的功能」写成不存在的
+        # 参数 (实测 scoring_features=), 静态校验看不出来, 到回测时才炸。
+        api_problems = check_matrix_api_calls(code)
+        if api_problems:
+            return {
+                "code": code,
+                "meta": meta,
+                "valid": False,
+                "error": api_error_message(api_problems),
+            }
+
         return {
             "code": code,
             "meta": meta,
@@ -562,6 +579,8 @@ class AIStrategyGenerator:
             _HISTORY_ENTRYPOINT_ERROR,
         } or error.startswith((
             "META.params", "META.scoring", "生成结果执行后端", "分钟策略 META.timeframes",
+            # 矩阵 API 参数名不合法 (臆造参数): 交回模型按真实签名改一遍。
+            API_ERROR_PREFIX,
             # auto_qmt 的导出闸门: 自算条件的 polars_expr 在 QMT 侧跑不起来,
             # 让模型改走 matrix_native, 而不是等用户点导出时才失败。
             _QMT_EXPORT_ERROR_PREFIX,

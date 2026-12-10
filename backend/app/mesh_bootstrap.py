@@ -665,3 +665,39 @@ def ensure_mesh_async(api_key: str, cfg: dict | None = None) -> None:
             logger.warning("网段未接入: %s", result.detail)
 
     threading.Thread(target=_run, name="mesh-bootstrap", daemon=True).start()
+
+
+def main() -> int:
+    """命令行入口: ``python -m app.mesh_bootstrap`` —— 建网后退出 (开发脚本用)。
+
+    打包版由 desktop.py 在启动时建网; 开发机 (dev.ps1) 走同一套, 否则没有
+    EasyTier 网段就连不上中心, 没法测。进程跑完就退 —— easytier-core 是独立
+    提权进程, 不依赖本进程存活。
+    """
+    # 命令行独立进程: app.main 的日志配置没跑, 这里自己兜一份, 否则
+    # dev.ps1 重定向到 data/logs/mesh.log 的输出是空的。
+    if not logging.getLogger().handlers:
+        # 日志走 stdout: dev.ps1 把 stdout 重定向到 data/logs/mesh.log,
+        # stderr 留给真正的错误。
+        logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s", stream=sys.stdout)
+
+    from app.plugins.center.provider import center_token
+
+    token = center_token()
+    if not token:
+        logger.info("网段: 未登录, 跳过 (登录成功后会补建)")
+        return 0
+    # 组网二进制不在安装包里 (25MB 且是杀软重点目标), 开发机第一次用要现装。
+    from app.services import component_download
+
+    ok, reason = component_download.ensure_installed()
+    if not ok:
+        logger.warning("网段: 运行组件不可用: %s", reason)
+        return 1
+    result = ensure_mesh(token)
+    logger.info("网段: %s", result.detail)
+    return 0 if result.ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

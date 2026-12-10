@@ -39,8 +39,12 @@ def test_health_reports_memory_snapshot():
 
 
 def test_memory_admission_blocks_and_recovers(monkeypatch):
+    from app.services import memory_budget as mb
+
     monkeypatch.setattr(hjl, "_HEAVY_MIN_AVAILABLE_BYTES", 1024**3)
-    monkeypatch.setattr(psutil, "virtual_memory", lambda: _VM(512 * 1024**2))
+    # 无页面文件 (非 Windows 口径): 物理可用就是分配上限
+    monkeypatch.setattr(mb, "windows_commit_bytes", lambda: None)
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: _VM(128 * 1024**2))
     limiter = hjl.HeavyJobLimiter(capacity=2)
     # 内存不足: 有空位也不放行, 超时返回 False
     assert limiter.acquire("normal", timeout=0.2) is False
@@ -58,7 +62,10 @@ def test_memory_admission_disabled(monkeypatch):
 
 
 def test_memory_gate_keeps_cancel_semantics(monkeypatch):
+    from app.services import memory_budget as mb
+
     monkeypatch.setattr(hjl, "_HEAVY_MIN_AVAILABLE_BYTES", 1024**3)
+    monkeypatch.setattr(mb, "windows_commit_bytes", lambda: None)
     monkeypatch.setattr(psutil, "virtual_memory", lambda: _VM(0))
     limiter = hjl.HeavyJobLimiter(capacity=1)
     cancel = threading.Event()
@@ -261,3 +268,20 @@ def test_worker_checks_memory_configuration_before_spawning(monkeypatch, tmp_pat
     with pytest.raises(PermissionError, match="preferences unavailable"):
         worker.run_worker_task({"kind": "backtest", "data_dir": str(tmp_path), "config": {}})
     assert started == []
+
+
+def test_admission_sees_virtual_memory(monkeypatch):
+    """Windows 准入门槛看提交余量 (物理+页面文件): 物理紧张但页面文件够 → 放行。"""
+    from app.services import memory_budget as mb
+
+    monkeypatch.setattr(hjl, "_HEAVY_MIN_AVAILABLE_BYTES", 1024**3)
+    # 物理只剩 0.5G, 但提交余量 40G (页面文件顶得上) → 放行
+    monkeypatch.setattr(mb, "windows_commit_bytes", lambda: (48 * 1024**3, 40 * 1024**3))
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: _VM(512 * 1024**2))
+    ok, reason = hjl._memory_admission()
+    assert ok, reason
+
+    # 提交余量也不足 (页面文件将满) → 挡
+    monkeypatch.setattr(mb, "windows_commit_bytes", lambda: (48 * 1024**3, 512 * 1024**2))
+    ok, reason = hjl._memory_admission()
+    assert not ok and "虚拟内存" in reason

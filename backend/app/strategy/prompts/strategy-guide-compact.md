@@ -103,6 +103,16 @@ np.isfinite(market.close)`（没有 `"valid"` 特征），可交易看 `market.t
 要 `shift(b, 1) > 0.5` 再取反，直接 `~` 会报 ufunc invert 不支持。params 里的日期是
 字符串：`date.fromisoformat(...)` 后再比较，直接比字符串永不命中。
 
+### 矩阵 API 的参数名照抄, 不要臆造
+
+`make_signal_matrix(shape, *, entry=None, exit=None, score=None,
+entry_signal_code=None, exit_signal_code=None, entry_signal_ids=(),
+exit_signal_ids=())` —— 只有这些参数名。**打分由 `META.scoring` 决定**（引擎按权重
+算），不要写 `scoring_features=`/`scoring=` 这类不存在的参数（会报 unexpected
+keyword argument）。`matrix_feature(market, "列名")`；`valid_shift(values,
+periods=1, valid_mask=None)`、`valid_rolling_mean/max/min/std/sum(values,
+valid_mask, window)` —— 参数名照抄，别改成 `valid`/`N`。
+
 ## minute_filter 分钟策略
 
 `META.timeframes` 必须是 `["1m"]`，只定义 `filter_minute_history(df, params)`。

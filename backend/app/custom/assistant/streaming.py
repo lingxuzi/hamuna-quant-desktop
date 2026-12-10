@@ -23,8 +23,6 @@ import inspect
 from collections.abc import AsyncIterator, Sequence
 from typing import Any
 
-from openai import AsyncOpenAI
-
 from app import secrets_store
 from app.config import settings
 from app.services import ai_responses
@@ -70,7 +68,11 @@ def _retry_kwargs(exc: Exception, kwargs: dict[str, Any]) -> dict[str, Any] | No
     return None
 
 
-def _client(timeout: float) -> AsyncOpenAI:
+def _client(timeout: float):
+    # openai 的 import 约 1.2s, 而助手扩展在启动期就会被载入 —— 放进函数里,
+    # 第一次真用 AI 时才付这笔钱 (启动少 1.2s)。
+    from openai import AsyncOpenAI
+
     ai_key = secrets_store.get_ai_key()
     if not ai_key:
         raise RuntimeError("AI API Key 未配置, 请在设置页配置")

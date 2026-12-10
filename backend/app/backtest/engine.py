@@ -732,6 +732,18 @@ class BacktestEngine:
             if settings.backtest_matrix_disk_cache_enabled
             else None
         )
+        # 内存预检: 矩阵是 (交易日 × 标的) 的稠密 float32, 10 年全市场就是 GB 级,
+        # 申请不下来就在加载前拒绝 —— 跑一半爆掉只剩一句「没有交回结果」。
+        from app.backtest.memory_preflight import require_matrix_memory_headroom
+
+        require_matrix_memory_headroom(
+            parquet_root=parquet_root,
+            start=start,
+            end=end,
+            symbols=len(symbols) if symbols else len(instruments),
+            field_count=len(field_columns),
+            disk_cache=cache_root is not None,
+        )
         cache_fields = (
             cache_profile.field_columns
             if cache_profile is not None

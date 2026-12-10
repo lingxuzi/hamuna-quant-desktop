@@ -12,7 +12,9 @@ export function LoginPage() {
   const { data: status, isPending } = useQuery({
     queryKey: ['authStatus'],
     queryFn: api.authStatus,
-    retry: 0,
+    // dev 模式前端先起, 后端还在启动 → 一直重试到它答话, 期间显示「连接后端…」
+    retry: 180,
+    retryDelay: 500,
     staleTime: 0,
   })
 

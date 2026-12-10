@@ -37,6 +37,7 @@ from app.strategy.scoring import (
     effective_scoring_directions,
 )
 from app.strategy.smoke import smoke_strategy
+from app.strategy.matrix_api_check import api_error_message, check_matrix_api_calls
 
 router = APIRouter(prefix="/api/strategies", tags=["strategies"])
 logger = logging.getLogger(__name__)
@@ -899,6 +900,12 @@ def save_strategy_code_core(
     if legacy_ai_path:
         if not (sid.startswith("ai_") or sid.startswith("custom_")):
             raise ValueError("策略 ID 必须以 ai_ 或 custom_ 开头")
+
+    # 矩阵 API 的参数名必须与真实签名一致 —— 写盘前就拦: 臆造参数 (实测
+    # make_signal_matrix(scoring_features=...)) 能过静态校验, 到回测时才炸。
+    api_problems = check_matrix_api_calls(req.code)
+    if api_problems:
+        raise ValueError(api_error_message(api_problems))
 
     existing: StrategyDef | None = None
     try:

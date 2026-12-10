@@ -25,7 +25,9 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
   const { data, isPending, isError } = useQuery({
     queryKey: ['authStatus'],
     queryFn: api.authStatus,
-    retry: 0,
+    // 后端还在启动时继续重试 (dev 模式前端先起), 别把人直接弹到登录页
+    retry: 180,
+    retryDelay: 500,
     staleTime: 30_000,
   })
 

@@ -3,6 +3,30 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 
+# 预热矩阵的内存预算: 5 年全市场矩阵 = 1.2GB 缓存文件 + 建缓存时的读缓冲
+# (DuckDB 读 + memmap 写)。预热只是让首次回测快一点, 不值当跟整机抢内存 ——
+# 小内存机器上按可用内存给计划, 内存实在不够就不预热 (首次回测按需建, 慢一次)。
+_PREWARM_TIGHT_AVAILABLE_GIB = 4.0
+_PREWARM_MIN_AVAILABLE_GIB = 2.0
+_PREWARM_TIGHT_YEARS = 2
+
+
+def prewarm_plan(years: int, available_bytes: int | None = None) -> int | None:
+    """该预热多少年; None = 本轮不预热。
+
+    ≥4GiB 可用 → 按配置年数; 2~4GiB → 降到 2 年; <2GiB → 不预热。
+    """
+    if available_bytes is None:
+        from app.services.memory_budget import memory_budget
+
+        available_bytes = memory_budget().available_bytes
+    gib = available_bytes / 2**30
+    if gib < _PREWARM_MIN_AVAILABLE_GIB:
+        return None
+    if gib < _PREWARM_TIGHT_AVAILABLE_GIB:
+        return max(1, min(years, _PREWARM_TIGHT_YEARS))
+    return years
+
 
 class MatrixCachePrewarmOwner:
     def __init__(self) -> None:
@@ -72,3 +96,13 @@ class MatrixCachePrewarmOwner:
 # 进程内单例: main.py 驱动预热, pipeline_jobs 在用户任务创建时抢占它。
 # 用单例而非各自 new 一个, 否则抢占点在 JobStore 里拿不到 main 那个实例。
 shared_prewarm_owner = MatrixCachePrewarmOwner()
+
+
+def preempt_prewarm() -> bool:
+    """用户重任务来了: 抢占在跑的矩阵缓存预热, 让出独占重任务槽。
+
+    预热是可重来的背景工作 —— 用户任务不该排在它后面等到超时 (独占槽会把容量
+    2 占满, 用户回测等满 120s 只得到一句 "timeout waiting for normal job
+    capacity")。矩阵缓存没预热只是首次回测慢一点, 不该把用户的回测堵住。
+    """
+    return shared_prewarm_owner.cancel_current()

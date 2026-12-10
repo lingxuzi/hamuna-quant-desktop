@@ -102,11 +102,25 @@ def _sync_etf_history(
     end = cn_now().replace(tzinfo=None)
     start = end - timedelta(days=days)
     total = len(symbols)
+
+    # 整分区路径按天下载的是**全市场**一块, 本地才按 symbol 过滤 —— 按标的分批
+    # 等于把同一批分区下载/落盘/重算 N 次 (实测全市场 ETF 回补 2400 个分区
+    # ≈ 3.5 分钟, 分 10 批就是 35 分钟, 且进度条整段不动)。整分区适用时一次
+    # 全量跑完; 流式窄读 (整分区不适用) 才按标的分批, 分批还能给进度回报和
+    # 内存上限。
+    if index_sync.bulk_files_preferred(repo, symbols, "etf", start, end):
+        batches = [symbols]
+    else:
+        batches = [symbols[i : i + batch_size] for i in range(0, total, batch_size)]
+
     rows = 0
-    for i in range(0, total, batch_size):
-        chunk = symbols[i : i + batch_size]
-        base_pct = int(100 * i / total)
+    done_symbols = 0
+    for chunk in batches:
+        # base 按**已处理标的数**算 (不是批序号): 各批大小不等时按批序号会让
+        # 百分比在批边界往回跳 (上一批末尾 > 下一批起点)。
+        base_pct = int(100 * done_symbols / total)
         span_pct = max(1, int(100 * len(chunk) / total))
+        done_symbols += len(chunk)
 
         def on_chunk_done(
             done: int,
@@ -114,14 +128,12 @@ def _sync_etf_history(
             *,
             _base: int = base_pct,
             _span: int = span_pct,
-            _at: int = i,
         ) -> None:
+            # done/chunk_total 的口径随取数路径而变 (流式=页号, 整分区=已拉天数),
+            # 只有百分比是两条路径共通的 —— 消息里不再混写标的数。
             ratio = done / chunk_total if chunk_total else 0.0
-            progress(
-                "etf_sync",
-                min(99, _base + int(_span * ratio)),
-                f"补拉 ETF 日K {_at + done}/{total}",
-            )
+            pct = min(99, _base + int(_span * ratio))
+            progress("etf_sync", pct, f"补拉 ETF 日K {pct}%")
 
         rows += index_sync.sync_and_persist_etf_daily(
             repo,

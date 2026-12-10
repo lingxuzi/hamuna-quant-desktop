@@ -270,7 +270,7 @@ def _fake_app_state(tmp_path) -> SimpleNamespace:
     )
 
 
-def test_backoff_blocks_then_expires(tmp_path):
+def test_backoff_blocks_then_expires(tmp_path, monkeypatch):
     day = date(2026, 10, 26)
     assert data_integrity.repair_backoff_remaining_s(tmp_path, day) == 0.0
     data_integrity._record_repair_attempt(tmp_path, day)
@@ -285,6 +285,9 @@ def test_backoff_blocks_then_expires(tmp_path):
         assert is_new is True
         from app.services.pipeline_jobs import job_store
 
+        # job_store 是单例, 落盘目录指向真实 data_dir —— 不改的话每次跑测试都会
+        # 往用户的任务历史里塞一条假的 failed 记录。
+        monkeypatch.setattr(job_store, "_store_dir", tmp_path / "job_store")
         job_store.terminate(job_id, "test cleanup")
 
 

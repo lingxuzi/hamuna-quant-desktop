@@ -70,6 +70,7 @@ from app.jobs import daily_pipeline
 from app.services.daily_health import DailyIntegrityError
 from app.services.heavy_job_limiter import HeavyJobLimitTimeoutError
 from app.services.matrix_prewarm_owner import shared_prewarm_owner as matrix_prewarm_owner
+from app.services.matrix_prewarm_owner import prewarm_plan as matrix_prewarm_plan
 from app.services.mining_process_lock import MiningProcessLock, MiningProcessLockError
 from app.services.quote_service import QuoteService
 from app.services.shared_work import WorkBusyError
@@ -495,6 +496,14 @@ async def _application_lifespan(app: FastAPI):
             )
 
             try:
+                # 内存不够就不预热: 预热是「让首次回测快一点」的锦上添花, 不能
+                # 跟整机抢内存 (小内存机器上预热 5 年矩阵会把可用内存吃干)。
+                plan = matrix_prewarm_plan(settings.backtest_matrix_cache_prewarm_years)
+                if plan is None:
+                    logger.info(
+                        "matrix cache prewarm skipped: 可用内存不足, 首次回测按需建缓存",
+                    )
+                    return
                 latest = repo.latest_enriched_date("stock")
                 if latest is None:
                     logger.info("matrix cache prewarm skipped: no stock enriched data")
@@ -527,7 +536,7 @@ async def _application_lifespan(app: FastAPI):
                         strategy_engine,
                         asset_type="stock",
                         latest_date=latest,
-                        years=settings.backtest_matrix_cache_prewarm_years,
+                        years=plan,
                         cancel_event=matrix_prewarm_owner.cancel_event,
                     )
                 logger.info("matrix cache prewarm done: %s", result)

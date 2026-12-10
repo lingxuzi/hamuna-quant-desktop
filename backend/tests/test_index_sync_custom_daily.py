@@ -437,3 +437,42 @@ def test_bulk_etf_persists_once_per_year(harness):
 
     # 2022 / 2023 / 2024 三段 → 三次落盘 (每次 append 一帧)
     assert len(repo.etf_rows) == 3, f"应按年落盘 3 次, 实际 {len(repo.etf_rows)}"
+
+
+def test_bulk_path_reports_progress_monotonically(harness):
+    """整分区路径必须回调进度: 否则进度条在整段下载期间完全不动 (看着像卡死)。
+
+    回调口径 = (已拉天数, 总天数); 跨年累加, 不许每年从 0 重来 (会来回跳)。
+    """
+    from app.services import kline_sync
+
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_DAYS", 1)
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
+
+    class _DailyProvider(_FakeProvider):
+        """每一天都产出一帧 (模拟中心每天都有分区)。"""
+
+        def iter_daily_files(self, days, symbols, asset_type="stock", on_day_done=None):
+            self.bulk_calls.append({
+                "days": list(days), "asset_type": asset_type, "symbols": list(symbols),
+            })
+            for d in days:
+                yield d, _etf_df()
+
+    bulk = _DailyProvider(bulk_frames=[_etf_df()])
+    _route(harness, _FakeProvider(frames=[]), bulk)
+    repo = _FakeRepo(harness.tmp_path)
+
+    from datetime import datetime
+
+    seen: list[tuple[int, int]] = []
+    index_sync.sync_and_persist_etf_daily(
+        repo, CapabilitySet(),
+        start_date=datetime(2022, 1, 3), end_date=datetime(2022, 1, 7),
+        on_chunk_done=lambda done, total: seen.append((done, total)),
+    )
+
+    assert seen, "整分区路径没有回调进度"
+    assert all(total == seen[0][1] for _, total in seen), "总天数应固定"
+    assert [d for d, _ in seen] == sorted(d for d, _ in seen), "进度必须单调不减"
+    assert seen[-1][0] == seen[0][1], f"最后应拉满, 实际 {seen[-1]}"

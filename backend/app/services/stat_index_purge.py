@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import logging
+from datetime import UTC, datetime
 from pathlib import Path
 
 import polars as pl
@@ -27,6 +28,8 @@ logger = logging.getLogger(__name__)
 
 _DAILY_TABLE = "kline_index_daily"
 _ENRICHED_TABLE = "kline_index_enriched"
+# 「已确认无残留」标记: 见 _write_clean_marker
+_CLEAN_MARKER = ".stat_index_purged"
 
 
 def _purge_partitions(root: Path, table: str, targets: set[str]) -> int:
@@ -118,6 +121,9 @@ def purge_stat_indices(data_dir: Path) -> dict[str, int]:
     root = Path(data_dir)
     targets = set(STAT_INDEX_SYMBOLS)
     out = {"instruments": 0, "daily": 0, "enriched": 0, "state": 0}
+    # 已确认干净过 → 跳过那两次全量扫描 (~2s)
+    if (root / _CLEAN_MARKER).exists():
+        return out
 
     # 维表: 读出来先看有没有, 没有就跳过全部 (常见情况, 零成本)。
     inst_path = root / "instruments_index" / "instruments_index.parquet"
@@ -146,7 +152,23 @@ def purge_stat_indices(data_dir: Path) -> dict[str, int]:
     if any(out.values()):
         out["state"] = _clean_state(root, sorted(targets))
         logger.info("存量统计量清理完成: %s", out)
+    _write_clean_marker(root)
     return out
+
+
+def _write_clean_marker(root: Path) -> None:
+    """记下「已确认无残留」, 下次启动直接跳过那两次全量扫描。
+
+    残留检查要 glob 指数的两张分区表 (各 ~2400 个 parquet), 实测 ~2s ——
+    而这份数据只可能来自历史版本, 新 ingest 已在维表落盘时剔除 (见模块头),
+    所以确认干净一次之后就不必每次启动再付这两秒。真要恢复老数据目录, 连
+    标记一起恢复即可 —— 那种情况下删掉这个标记文件就会重新清理。
+    """
+    marker = root / _CLEAN_MARKER
+    try:
+        marker.write_text(datetime.now(UTC).isoformat(timespec="seconds"), encoding="utf-8")
+    except OSError as exc:
+        logger.debug("写清理标记失败 (下次启动会重扫): %s", exc)
 
 
 __all__ = ["purge_stat_indices"]

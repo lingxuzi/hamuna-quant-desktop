@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import psutil
@@ -20,6 +21,9 @@ def cgroup(tmp_path, monkeypatch):
     (mount / "parent/job").mkdir(parents=True)
     monkeypatch.setattr(memory_budget, "_PROC_SELF", proc)
     monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(total=32*GIB, available=16*GIB))
+    # 这些用例验的是 cgroup 那一路; Windows 的提交余量是另一路, 不参与断言,
+    # 必须桩掉 —— 否则在 Windows 上跑会拿到真机的提交余量。
+    monkeypatch.setattr(memory_budget, "windows_commit_bytes", lambda: None)
     return proc, mount
 
 
@@ -47,6 +51,9 @@ def test_heavy_gate_and_batch_size_use_container_budget(cgroup, monkeypatch):
     _, mount = cgroup
     write(mount / "parent/job", memory_max=2*GIB, memory_current=3*GIB//2)
     monkeypatch.setattr(heavy_job_limiter, "_HEAVY_MIN_AVAILABLE_BYTES", GIB)
+    # 准入闸第一道门看提交余量 (Windows); 容器预算用例验的是第二道 (cgroup 物理),
+    # 必须把 commit 桩成 None, 否则在 Windows 上跑会拿真机的提交余量。
+    monkeypatch.setattr(memory_budget, "windows_commit_bytes", lambda: None)
     assert not heavy_job_limiter._memory_admission_ok()
     assert pipeline._adaptive_sym_batch(1000, 1500) == 100
     write(mount / "parent/job", memory_current=GIB//2, memory_max=16*GIB)
@@ -101,3 +108,29 @@ def test_escaped_mount_path_and_host_pressure(cgroup, monkeypatch):
     write(moved / "parent/job", memory_max=4*GIB, memory_current=GIB)
     monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(total=32*GIB, available=GIB//2))
     assert memory_budget.memory_budget() == memory_budget.MemoryBudget(4*GIB, GIB//2)
+
+
+def test_windows_commit_headroom_caps_available(monkeypatch):
+    """Windows: 页面文件将满时物理内存还宽裕, 但分配已经在失败。
+
+    psutil 的 virtual_memory() 只给物理内存, 提交余量要自己取 —— 少了这一路,
+    重任务准入会把注定爆内存的作业放进来。
+    """
+    monkeypatch.setattr(memory_budget, "_PROC_SELF", Path("/nonexistent-proc"))
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(total=32*GIB, available=16*GIB))
+    monkeypatch.setattr(memory_budget, "windows_commit_bytes", lambda: (48*GIB, GIB//2))
+
+    budget = memory_budget.memory_budget()
+
+    assert budget.available_bytes == GIB//2, "提交余量更紧时必须以它为准"
+    assert budget.total_bytes == 32*GIB, "总内存仍按物理内存口径(批次大小按此判断)"
+
+
+def test_windows_commit_headroom_can_exceed_physical(monkeypatch):
+    """提交余量可以超过物理可用 —— 页面文件能顶的量都算数 (加入虚拟内存的语义)。"""
+    monkeypatch.setattr(memory_budget, "_PROC_SELF", Path("/nonexistent-proc"))
+    monkeypatch.setattr(psutil, "virtual_memory", lambda: SimpleNamespace(total=32*GIB, available=16*GIB))
+    monkeypatch.setattr(memory_budget, "windows_commit_bytes", lambda: (48*GIB, 40*GIB))
+
+    # 提交余量 40G > 物理可用 16G: 可用量取提交余量 (页面文件顶的那部分算数)
+    assert memory_budget.memory_budget().available_bytes == 40*GIB

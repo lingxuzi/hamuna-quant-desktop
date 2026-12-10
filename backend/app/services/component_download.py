@@ -118,6 +118,24 @@ def status() -> dict:
     }
 
 
+def ensure_installed() -> tuple[bool, str]:
+    """同步确保组件已装好 —— 返回 (是否可用, 失败原因)。
+
+    与 install_async 的区别: 这个不返回, 装完才退出。给开发脚本用 —— 异步下载
+    线程是 daemon, 进程一退就跟着没了, 装完立刻建网的流程等不起。
+    """
+    ok, msg = verify()
+    if ok:
+        return True, ""
+    try:
+        _download_and_install()
+    except Exception as exc:  # noqa: BLE001 — 失败原因交给调用方显示
+        logger.warning("运行组件下载失败: %s", exc)
+        return False, str(exc)
+    ok, msg = verify()
+    return (True, "") if ok else (False, msg)
+
+
 def install_async() -> bool:
     """后台下载并安装组件。已在下载中返回 False。"""
     with _STATE_LOCK:

@@ -4,7 +4,7 @@ import threading
 import time
 
 from app.services.heavy_job_limiter import HeavyJobCancelledError, HeavyJobLimiter
-from app.services.matrix_prewarm_owner import MatrixCachePrewarmOwner
+from app.services.matrix_prewarm_owner import MatrixCachePrewarmOwner, prewarm_plan
 
 
 def test_owner_deduplicates_running_work_and_reuses_after_completion() -> None:
@@ -104,3 +104,42 @@ def test_cancel_current_is_noop_without_running_work() -> None:
     assert owner.cancel_current() is False
     assert owner.shutdown(timeout=1)
     assert owner.cancel_current() is False
+
+
+def test_prewarm_plan_scales_with_available_memory() -> None:
+    """预热年数按可用内存给: 内存充裕按配置, 紧张降到 2 年, 太紧不预热。"""
+    gib = 1024**3
+    assert prewarm_plan(5, 16 * gib) == 5
+    assert prewarm_plan(5, 5 * gib) == 5
+    assert prewarm_plan(5, 3 * gib) == 2
+    assert prewarm_plan(5, 1.5 * gib) is None
+
+
+def test_prewarm_plan_never_exceeds_configured_years() -> None:
+    gib = 1024**3
+    assert prewarm_plan(1, 3 * gib) == 1
+
+
+def test_preempt_prewarm_cancels_the_running_round(monkeypatch) -> None:
+    """用户重任务来了 → 抢占在跑的矩阵缓存预热, 让出独占重任务槽。
+
+    预热是可重来的背景工作: 用户回测不该排在它后面等到超时。独占槽会把容量占满,
+    用户任务等满 120s 只得到一句 timeout waiting for normal job capacity。
+    """
+    from app.services import matrix_prewarm_owner as owner_mod
+
+    owner = owner_mod.MatrixCachePrewarmOwner()
+    monkeypatch.setattr(owner_mod, "shared_prewarm_owner", owner)
+
+    started = threading.Event()
+    cancelled = threading.Event()
+
+    def target() -> None:
+        started.set()
+        cancelled.set() if owner.cancel_event.wait(2) else None
+
+    assert owner.schedule(target)
+    assert started.wait(1)
+    assert owner_mod.preempt_prewarm() is True
+    assert cancelled.wait(1)
+    owner.shutdown(timeout=1)
