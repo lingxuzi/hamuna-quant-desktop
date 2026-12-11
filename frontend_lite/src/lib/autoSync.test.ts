@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { buildRows } from './dataRows.ts'
-import { DATASET_API, planAutoSync, STAGE_TEXT, worthRetry } from './autoSync.ts'
+import { DATASET_API, datasetOf, planAutoSync, STAGE_TEXT, worthRetry } from './autoSync.ts'
 import type { DataStatus } from './api.ts'
 
 /** api.ts 带 window 依赖且用无扩展名相对导入，node 直接跑不起来；
@@ -78,6 +78,15 @@ const rows = buildRows(st)
 // 每个计划里的行 key 都要有对应的后端端点
 for (const r of rows) {
   assert.ok(DATASET_API[r.key], `数据集行 ${r.key} 没有后端端点映射`)
+}
+
+// 行 key → 后端数据集 id 只映射一次。回归点: 数据页曾把映射结果再当行 key
+// 传一遍, 'adj' → 'adj_factor' 再查表得到 undefined, 后端报「未知数据集: undefined」。
+{
+  assert.equal(datasetOf('adj'), 'adj_factor')
+  assert.equal(datasetOf('daily'), 'daily')
+  assert.throws(() => datasetOf('adj_factor'), /未知数据集行/, '已映射的 id 不能再当行 key')
+  assert.throws(() => datasetOf('nope'), /未知数据集行/)
 }
 
 // 阶段名必须能翻译成中文（认不出的话按钮上会直接暴露内部代号）

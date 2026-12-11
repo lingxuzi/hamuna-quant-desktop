@@ -15,6 +15,17 @@ export const DATASET_API: Record<string, string> = {
   financials: 'financials',
 }
 
+/** 行 key → 后端数据集 id。
+ *
+ *  只在这里映射一次: DataPage 曾经把已映射过的 id 又当行 key 传进来,
+ *  于是 'adj_factor' 再查一次表得到 undefined, 请求打到 /dataset/undefined/run。
+ *  统一收口后调用方只传行 key。 */
+export function datasetOf(rowKey: string): string {
+  const id = DATASET_API[rowKey]
+  if (!id) throw new Error(`未知数据集行: ${rowKey}`)
+  return id
+}
+
 /** 后端 stage 是英文标识，界面给中文 —— 认的是任务类型，不是内部代号。 */
 export const STAGE_TEXT: Record<string, string> = {
   init: '准备中',

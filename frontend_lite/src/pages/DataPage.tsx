@@ -15,7 +15,7 @@ import {
   integrityTone,
   rowsOfStage,
 } from '../lib/dataRows'
-import { DATASET_API, STAGE_TEXT } from '../lib/autoSync'
+import { datasetOf, STAGE_TEXT } from '../lib/autoSync'
 import { useAutoSync } from '../lib/useAutoSync'
 
 /**
@@ -140,8 +140,17 @@ export function DataPage() {
     window.setTimeout(tick, 2000)
   }
   const startFill = (rowKey: string) => {
+    // 行 key → 数据集 id 只在这里映射一次 (以前调用方也映射了一遍, 除权因子
+    // 'adj' → 'adj_factor' 再查一次就成 undefined, 后端报「未知数据集: undefined」)
+    let dataset: string
+    try {
+      dataset = datasetOf(rowKey)
+    } catch {
+      setError('这一行没有对应的补齐接口')
+      return
+    }
     setFilling(rowKey)
-    fill.mutate(DATASET_API[rowKey])
+    fill.mutate(dataset)
   }
   const cancel = useMutation({
     mutationFn: api.pipelineCancel,
@@ -266,6 +275,23 @@ export function DataPage() {
             </button>
           </div>
 
+          {/* 任务在跑: 阶段文字 + 进度条。之前只有行内一个百分比, 用户看不出
+              「现在卡在哪一步」—— 日K 与除权因子都可能跑十几分钟。 */}
+          {active && (
+            <div className="job-strip">
+              <span className="pulse">同步中</span>
+              <b>{STAGE_TEXT[active.stage ?? ''] ?? active.stage ?? '处理中'}</b>
+              <div className="job-strip-bar">
+                <i style={{ width: `${Math.min(100, active.progress ?? 0)}%` }} />
+              </div>
+              <span className="num dim">{Math.round(active.progress ?? 0)}%</span>
+              <div className="spacer" />
+              <button className="link-btn" onClick={() => cancel.mutate(active.id)}>
+                取消
+              </button>
+            </div>
+          )}
+
           {error && <div className="banner">{error}</div>}
           {/* 同步失败要在首屏就看见 —— 之前它只在右侧任务栏，1024/720 被推出屏幕 */}
           {lastFailed && !error && (
@@ -323,8 +349,14 @@ export function DataPage() {
                       <td className="r num">{r.files ?? '—'}</td>
                       <td>
                         {activeRows.has(r.key) ? (
-                          <span className="pill info pulse">
-                            同步中 {active?.stage_pct ?? 0}%
+                          <span className="row-state">
+                            <span className="pill info pulse">同步中</span>
+                            <span className="stage-text">
+                              {STAGE_TEXT[active?.stage ?? ''] ?? active?.stage ?? ''}
+                            </span>
+                            <i className="row-progress">
+                              <i style={{ width: `${Math.min(100, active?.progress ?? 0)}%` }} />
+                            </i>
                           </span>
                         ) : doneRows.has(r.key) ? (
                           <span className="pill ok">已完成</span>
@@ -346,7 +378,7 @@ export function DataPage() {
                             // 按钮态由任务阶段推, 不只看本地 filling: 刷新页面或
                             // 别的客户端触发的同步也要让这里跟着变成「补齐中」。
                             disabled={busy || filling !== null || activeRows.has(r.key)}
-                            onClick={() => startFill(DATASET_API[r.key])}
+                            onClick={() => startFill(r.key)}
                           >
                             {filling === r.key || activeRows.has(r.key) ? '补齐中…' : '补齐'}
                           </button>
