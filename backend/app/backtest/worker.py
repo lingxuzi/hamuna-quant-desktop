@@ -61,7 +61,8 @@ def _effective_rss_limit_bytes() -> int:
     """
     raw = os.environ.get("TICK_WORKER_RSS_LIMIT_BYTES", "").strip()
     if raw:
-        return _env_int("TICK_WORKER_RSS_LIMIT_BYTES", 6 * 1024**3)
+        # 非法值回退内置默认 (= 不限制, 与 preferences 的缺省一致)
+        return _env_int("TICK_WORKER_RSS_LIMIT_BYTES", 0)
     # 函数内导入: spawn 子进程会重导入本模块, 保持模块级 import 轻量
     from app.services import preferences
 

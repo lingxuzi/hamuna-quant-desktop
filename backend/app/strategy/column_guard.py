@@ -62,10 +62,26 @@ def _registered_signal_columns() -> frozenset[str]:
     try:
         from app.indicators.pipeline import _get_custom_signal_exprs
 
-        return frozenset(_get_custom_signal_exprs())
+        registered = set(_get_custom_signal_exprs())
     except Exception as exc:  # noqa: BLE001 — 注册表不可用时按空集处理
         logger.debug("column_guard: 信号注册表不可用: %s", exc)
-        return frozenset()
+        registered = set()
+    # 内置种子信号在**播种之前**同样是内置可用的列: 全新安装与 CI 都还没播种,
+    # 不能因此把 signal_limit_up 判成「不存在」(CI 上 AI 生成直接被拒)。
+    # 播种过之后以用户目录为准 —— 用户删掉的种子不该再被放行。
+    try:
+        from app.config import settings
+        from app.strategy.custom_signals import _dir
+        from app.strategy.signal_seeds import SEED_SIGNALS, SEED_VERSION
+
+        marker = _dir(settings.data_dir) / f".seeded_v{SEED_VERSION}"
+        if not marker.exists():
+            registered.update(
+                str(sig["column"]) for sig in SEED_SIGNALS if sig.get("column")
+            )
+    except Exception as exc:  # noqa: BLE001 — 读不到种子表就按原样
+        logger.debug("column_guard: 内置信号种子不可用: %s", exc)
+    return frozenset(registered)
 
 
 def _allowed_columns(backend: str, meta: dict) -> frozenset[str]:

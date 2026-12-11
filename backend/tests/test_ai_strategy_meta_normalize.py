@@ -361,3 +361,26 @@ def test_inline_meta_full_save_path_is_valid_python():
     meta = AIStrategyGenerator._extract_meta(step2)
     assert meta.get("id") == "ai_combo"
     assert meta.get("research_only") is True
+
+
+def test_builtin_signal_accepted_before_signal_seeding(tmp_path, monkeypatch):
+    """用户数据目录还没播种时, 内置种子信号同样算已注册。
+
+    注册表来自用户目录 (自定义信号文件), 全新安装与 CI 上目录是空的 → 内置
+    signal_limit_up 会被判成「不存在」, AI 生成直接被拒 (CI 长期红的一个根因)。
+    """
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "data_dir", tmp_path)
+    code = RAW_CODE.replace(
+        'ENTRY_SIGNALS = []', 'ENTRY_SIGNALS = ["signal_limit_up"]',
+    ).replace(
+        'return pl.lit(True)', 'return pl.col("signal_limit_up")',
+    ).replace(
+        '"scoring": {},',
+        '"scoring": {"ma20_bias": 0.6, "vol_ratio_5d": 0.4},',
+    )
+
+    result = AIStrategyGenerator().validate_code(code)
+
+    assert result["valid"] is True, result["error"]

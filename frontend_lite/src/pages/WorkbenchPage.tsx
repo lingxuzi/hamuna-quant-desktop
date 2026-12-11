@@ -486,7 +486,7 @@ function ChartBlock({
           </span>
         )}
         <span className="spacer" />
-        <span className="dim">{result.trades.length} 笔交易</span>
+        <span className="dim">{totalTrades(result)} 笔交易</span>
       </div>
       <LineChart
         series={[
@@ -528,6 +528,11 @@ function StatsBlock({ result }: { result: StrategyBacktestResult | null }) {
   )
 }
 
+/** 成交总笔数: 精简版结果只带最近 200 笔, 总数在 stats.n_trades 里。 */
+function totalTrades(result: StrategyBacktestResult): number {
+  return result.stats.n_trades ?? result.trades.length
+}
+
 function TradesBlock({ result }: { result: StrategyBacktestResult | null }) {
   const rows = result ? [...result.trades].reverse().slice(0, 200) : []
   return (
@@ -535,7 +540,9 @@ function TradesBlock({ result }: { result: StrategyBacktestResult | null }) {
       <div className="trades-head">
         <span>交易明细</span>
         <span className="num dim">
-          {result ? `${result.trades.length} 笔${result.trades.length > rows.length ? ' · 最近 200' : ''}` : '—'}
+          {result
+            ? `${totalTrades(result)} 笔${totalTrades(result) > rows.length ? ' · 最近 200' : ''}`
+            : '—'}
         </span>
       </div>
       <div className="trades-scroll">

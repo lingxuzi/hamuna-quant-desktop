@@ -586,6 +586,12 @@ class CenterProvider:
                 logger.warning("%s 整文件 %s sha256 不符 (%s… != %s…), 回落中心",
                                dataset, d, got[:12], expect[:12])
                 return None
+            # 记下这份「被校验过的内容」: 之后完整性核对只需比指纹, 不用再读本地数据
+            if expect:
+                from app.config import settings
+                from app.services.partition_digests import record as record_digest
+
+                record_digest(settings.data_dir, dataset, d, got)
             tmp.seek(0)
             try:
                 return pl.read_parquet(tmp.name)
@@ -628,6 +634,24 @@ class CenterProvider:
 
         # 坏块 (传输截断 / 中心正在改写该分区) → 返回 None 走回退, 不写坏数据。
         return self._parquet_from_response(resp, ds, d)
+
+    def partition_digests(self, dataset: str, *, timeout: float | None = None) -> dict[str, str]:
+        """上游各分区当前的 sha256 (中心已缓存的)。
+
+        完整性核对用: 本地记下的是下载时校验过的那一份, 与这里的当前值一致 →
+        本地副本就是被校验过的内容, 不必再读本地 parquet 逐行验。
+        """
+        resp = self._request("/v1/files/index", {"dataset": dataset}, timeout=timeout)
+        if resp.status_code != 200:
+            return {}
+        try:
+            body = resp.json()
+        except ValueError:
+            return {}
+        shas = body.get("sha256") if isinstance(body, dict) else None
+        if not isinstance(shas, dict):
+            return {}
+        return {str(k): str(v) for k, v in shas.items() if isinstance(v, str) and v}
 
     def get_minute(
         self,

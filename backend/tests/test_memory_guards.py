@@ -165,7 +165,7 @@ def _isolated_prefs(tmp_path, monkeypatch):
 def test_backtest_rss_limit_pref_roundtrip_and_clamp(_isolated_prefs):
     from app.services import preferences
 
-    assert preferences.get_backtest_worker_rss_limit_gib() == 6  # 缺省默认
+    assert preferences.get_backtest_worker_rss_limit_gib() == 0  # 缺省默认: 不限制
 
     assert preferences.set_backtest_worker_rss_limit_gib(8) == 8
     assert preferences.get_backtest_worker_rss_limit_gib() == 8
@@ -182,7 +182,7 @@ def test_backtest_rss_limit_pref_roundtrip_and_clamp(_isolated_prefs):
         json.dumps({"backtest_worker_rss_limit_gib": "abc"}), encoding="utf-8"
     )
     preferences._invalidate_cache()
-    assert preferences.get_backtest_worker_rss_limit_gib() == 6
+    assert preferences.get_backtest_worker_rss_limit_gib() == 0
 
 
 def test_effective_rss_limit_env_beats_preference(monkeypatch, _isolated_prefs):
@@ -208,7 +208,7 @@ def test_effective_rss_limit_unlimited_and_default(monkeypatch, _isolated_prefs)
     from app.services import preferences
 
     monkeypatch.delenv("TICK_WORKER_RSS_LIMIT_BYTES", raising=False)
-    assert worker._effective_rss_limit_bytes() == 6 * 1024**3  # 均未设置 → 默认
+    assert worker._effective_rss_limit_bytes() == 0  # 均未设置 → 默认不限制
 
     # 偏好 0 = 不限制
     preferences.set_backtest_worker_rss_limit_gib(0)
@@ -220,7 +220,7 @@ def test_effective_rss_limit_unlimited_and_default(monkeypatch, _isolated_prefs)
 
     # 环境变量显式设置但非法 → 回退内置默认, 不回落偏好
     monkeypatch.setenv("TICK_WORKER_RSS_LIMIT_BYTES", "not-a-number")
-    assert worker._effective_rss_limit_bytes() == 6 * 1024**3
+    assert worker._effective_rss_limit_bytes() == 0
 
 
 def test_update_backtest_worker_rss_limit_endpoint(_isolated_prefs):

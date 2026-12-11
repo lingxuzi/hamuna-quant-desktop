@@ -456,6 +456,7 @@ def strategy_run(req: StrategyBacktestRequest, request: Request):
     with shared_heavy_job_limiter.slot("normal"):
         workload.record("backtest.task", "executed")
         result = run_worker_task(task)
+    _release_heavy_caches(request)   # 回测跑完再腾一次: 别让下一个回测没内存
     _remember_strategy_result(req.strategy_id, result)
     return _stamp_daily_data(result)
 
@@ -846,6 +847,7 @@ async def strategy_stream(
                             lambda d: job.progress.append(d),
                             job.cancel_event,
                         )
+                    _release_heavy_caches(request)   # 回测跑完再腾一次: 别让下一个回测没内存
                     _remember_strategy_result(strategy_id, result)
                     _finish_job(job, result=result)
                 except HeavyJobCancelledError:

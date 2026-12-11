@@ -376,15 +376,18 @@ def set_minute_batch_symbols(size: int) -> int:
 # ===== 回测/优化 worker RSS 上限 (GiB) =====
 # 环境变量 TICK_WORKER_RSS_LIMIT_BYTES 仍是更高优先级的部署级覆盖 (见
 # app/backtest/worker.py 的解析顺序); 这里只承接设置页的界面化配置。
-_BACKTEST_RSS_LIMIT_GIB_DEFAULT = 6
+_BACKTEST_RSS_LIMIT_GIB_DEFAULT = 0
 _BACKTEST_RSS_LIMIT_GIB_MAX = 64
 
 
 def get_backtest_worker_rss_limit_gib() -> int:
-    """回测/优化独立 worker 的 RSS 上限 (GiB)。默认 6, 范围 [0, 64], 0 = 不限制。
+    """回测/优化独立 worker 的 RSS 上限 (GiB)。默认 0 = 不限制, 范围 [0, 64]。
 
     单位是 GiB 而非字节: 界面与报错文案均以 GiB 呈现, 换算只发生在
     worker.py 的字节级解析处, 避免两套单位并存。
+
+    默认不限: 内存准入已经按「物理+虚拟」口径把关 (虚拟内存够就放行), 再加一道
+    固定 GiB 天花板只会把能跑完的回测中途杀掉 —— 用户明确要求默认去掉。
     """
     raw = load().get("backtest_worker_rss_limit_gib", _BACKTEST_RSS_LIMIT_GIB_DEFAULT)
     try:

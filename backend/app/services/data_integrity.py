@@ -477,6 +477,64 @@ def save_fingerprints(data_dir: Path, cache: dict[str, dict[str, str]]) -> None:
             pass
 
 
+# 本地表 → 中心规范数据集名 (取上游 sha256 用)
+_UPSTREAM_DATASET = {
+    "kline_daily": "daily",
+    "kline_etf_daily": "daily_etf",
+    "kline_index_daily": "daily_index",
+}
+
+
+def _upstream_digests(data_dir: Path, table: str, cache: dict[str, dict[str, str]]) -> dict[str, str]:
+    """上游各分区当前的 sha256 (一次拉取, 本轮扫描共用)。取不到就空。"""
+    dataset = _UPSTREAM_DATASET.get(table)
+    if not dataset:
+        return {}
+    if dataset in cache:
+        return cache[dataset]
+    digests: dict[str, str] = {}
+    try:
+        from app.data_providers import custom as custom_sources
+
+        if custom_sources.is_custom_provider("center"):
+            provider = custom_sources.get_provider("center")
+            getter = getattr(provider, "partition_digests", None)
+            if callable(getter):
+                digests = getter(dataset) or {}
+    except Exception as exc:  # noqa: BLE001 — 取不到就回落本地读校验
+        logger.debug("取上游分区指纹失败 (回落本地校验): %s", exc)
+        digests = {}
+    cache[dataset] = digests
+    return digests
+
+
+def _matches_upstream(
+    data_dir: Path, table: str, day: date, cache: dict[str, dict[str, str]],
+) -> bool | None:
+    """本地这份是不是上游同一份 (我们下载时校验过的那份)。
+
+    True  → 上游自我们下载后没变 → 本地副本就是当初校验过的内容, **不用再读本地
+             数据做完整性检查**。
+    None  → 判不了 (没记过指纹 / 取不到上游 / 没配中心) → 回落本地读校验。
+    """
+    dataset = _UPSTREAM_DATASET.get(table)
+    if not dataset:
+        return None
+    try:
+        from app.services.partition_digests import recorded
+
+        mine = recorded(data_dir, dataset).get(day.isoformat())
+    except Exception:  # noqa: BLE001 — 读不到就判不了
+        return None
+    if not mine:
+        return None
+    upstream = _upstream_digests(data_dir, table, cache)
+    theirs = upstream.get(day.isoformat())
+    if not theirs:
+        return None
+    return theirs == mine
+
+
 def scan_recent_integrity(
     data_dir: Path,
     *,
@@ -520,6 +578,7 @@ def scan_recent_integrity(
         partitions[table] = existing
 
     fingerprints = load_fingerprints(data_dir)
+    digest_cache: dict[str, dict[str, str]] = {}
     calendar = _trading_calendar()
     known_days = set().union(*partitions.values())
     weekdays = {window_start + timedelta(days=i) for i in range(lookback_days)
@@ -568,6 +627,9 @@ def scan_recent_integrity(
                         kind="unconfirmed" if day in unconfirmed else "missing",
                         reason="交易日历不可用, 该日期是否开市尚未确认" if day in unconfirmed else "交易日日K缺失",
                     ))
+                continue
+            # 上游自我们下载后没变 → 本地副本就是当初校验过的内容, 不用读本地数据
+            if _matches_upstream(data_dir, table, day, digest_cache):
                 continue
             # 指纹没变 → 这个分区自上次完整检查以来没动过 → 默认完好, 不再逐分区重读
             part = data_dir / table / f"date={day}"

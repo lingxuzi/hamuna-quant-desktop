@@ -774,6 +774,18 @@ class BacktestResultPolicy:
         return {key: value for key, value in stats.items() if key in keep}
 
 
+# 精简版 (lite) 的回测结果只带最近 N 笔成交: 完整成交清单动辄几千笔, 塞进 SSE
+# 的 done 事件既撑大载荷又拖慢渲染。成交笔数仍在 stats.n_trades, 界面照旧显示总数。
+_LITE_TRADES_LIMIT = 200
+
+
+def _latest_trades(trades: list[dict]) -> list[dict]:
+    """精简版只保留最近 N 笔成交 (完整清单对精简版是负担)。"""
+    if settings.profile != "lite" or len(trades) <= _LITE_TRADES_LIMIT:
+        return trades
+    return trades[-_LITE_TRADES_LIMIT:]
+
+
 def _factor_attribution_summary(
     snapshot: pl.DataFrame,
     trades: list,
@@ -2145,7 +2157,9 @@ class StrategyBacktestService:
             drawdown_curve=result.drawdown_curve if result_policy.include_curves else [],
             benchmark_curve=benchmark_curve,
             trades=(
-                [self._trade_to_dict(t) for t in result.trades]
+                _latest_trades(
+                    [self._trade_to_dict(t) for t in result.trades]
+                )
                 if result_policy.include_trades
                 else []
             ),

@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>H-Quant Lite · 精简版量化工作台</title>
+<meta name="description" content="H-Quant Lite 是 H-Quant 的精简版：策略、回测、QMT 导出与模拟盘，安装包更小、启动更快，不含 AI 助手与挖掘等重功能。" />
+<link rel="icon" href="../assets/logo.svg" type="image/svg+xml" />
+<link rel="alternate icon" href="../assets/favicon.ico" sizes="any" />
+<link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" />
+<style>
+  :root{
+    /* 宣纸账簿 —— 与客户端 html.paper 同一套 token。 */
+    --bg:#F4EFE6;
+    --surface:#FAF6EC;
+    --surface-2:#EDE6D8;
+    --line:#C9BFAE;
+    --line-soft:#DDD3C2;
+    --text:#1A1816;
+    --text-dim:#5C544C;
+    --text-faint:#6B6156;
+    --accent:#8F3A11;
+    --accent-soft:rgba(143,58,17,.08);
+    --down:#0E6B4F;
+    --serif:"Noto Serif SC","Noto Serif CJK SC","Source Han Serif SC","Songti SC",serif;
+    --mono:"JetBrains Mono","IBM Plex Mono",ui-monospace,monospace;
+    --sans:"Inter","Noto Sans SC","Noto Sans CJK SC","Source Han Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+    --pad:clamp(20px,5vw,80px);
+    --maxw:1080px;
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{
+    background:var(--bg);color:var(--text);font-family:var(--sans);
+    line-height:1.6;-webkit-font-smoothing:antialiased;overflow-x:hidden;
+  }
+  ::selection{background:rgba(143,58,17,.22);color:#1A1816}
+  a{color:inherit;text-decoration:none}
+  ::-webkit-scrollbar{width:10px;height:10px}
+  ::-webkit-scrollbar-track{background:var(--bg)}
+  ::-webkit-scrollbar-thumb{background:#C9BFAE;border:2px solid var(--bg)}
+  ::-webkit-scrollbar-thumb:hover{background:#B3A794}
+
+  .grid-tex{
+    position:absolute;inset:0;pointer-events:none;z-index:0;
+    background-image:
+      linear-gradient(to right,rgba(26,24,22,.055) 1px,transparent 1px),
+      linear-gradient(to bottom,rgba(26,24,22,.055) 1px,transparent 1px);
+    background-size:64px 64px;
+    -webkit-mask-image:radial-gradient(ellipse 80% 70% at 50% 0%,#000 30%,transparent 85%);
+            mask-image:radial-gradient(ellipse 80% 70% at 50% 0%,#000 30%,transparent 85%);
+  }
+  .wrap{width:100%;max-width:var(--maxw);margin:0 auto;padding-inline:var(--pad);position:relative;z-index:2}
+
+  /* ---------- 顶栏 ---------- */
+  header.nav{
+    position:sticky;top:0;z-index:50;background:rgba(244,239,230,.86);
+    backdrop-filter:blur(12px);border-bottom:1px solid var(--line-soft);
+  }
+  .nav-inner{
+    display:flex;align-items:center;justify-content:space-between;gap:20px;
+    height:66px;
+  }
+  .brand{display:inline-flex;align-items:center;gap:10px}
+  .brand svg{width:26px;height:26px;flex:none}
+  .brand .name{font-family:var(--serif);font-size:18px;font-weight:700;letter-spacing:.5px}
+  .brand .name b{color:var(--accent);font-weight:700;margin:0 2px}
+  .brand .tag{
+    font-family:var(--mono);font-size:11px;letter-spacing:.6px;color:var(--accent);
+    border:1px solid rgba(143,58,17,.3);padding:2px 7px;margin-left:4px;
+  }
+  .nav-links{display:flex;gap:22px;font-size:14px;color:var(--text-dim);align-items:center}
+  .nav-links a:hover{color:var(--accent)}
+  .nav-cta{
+    display:inline-flex;align-items:center;gap:9px;height:40px;padding:0 18px;
+    background:var(--accent);color:#FAF6EC;border:none;cursor:pointer;
+    font-family:var(--sans);font-size:14px;font-weight:700;transition:background .2s;
+  }
+  .nav-cta:hover{background:#7E330F}
+  .nav-cta .dot{width:6px;height:6px;background:#7FD1A5;border-radius:50%}
+
+  /* ---------- Hero ---------- */
+  .hero{position:relative;padding-block:clamp(64px,10vw,120px) clamp(40px,6vw,72px);overflow:hidden}
+  .eyebrow{
+    display:inline-flex;align-items:center;gap:10px;font-family:var(--mono);
+    font-size:12px;letter-spacing:1.4px;color:var(--accent);text-transform:uppercase;
+  }
+  .eyebrow::before{content:"";width:26px;height:1px;background:var(--accent);opacity:.5}
+  h1.hero-title{
+    font-family:var(--serif);font-size:clamp(32px,5.4vw,58px);font-weight:700;
+    line-height:1.16;margin-top:22px;letter-spacing:0;text-wrap:balance;
+  }
+  h1.hero-title em{font-style:normal;color:var(--accent)}
+  .hero-sub{
+    margin-top:22px;max-width:640px;color:var(--text-dim);
+    font-size:clamp(15px,1.7vw,17.5px);line-height:1.75;
+  }
+  .hero-sub b{color:var(--text);font-weight:600}
+  .hero-actions{display:flex;gap:14px;flex-wrap:wrap;margin-top:30px}
+  .btn{
+    display:inline-flex;align-items:center;gap:10px;height:50px;padding:0 24px;
+    font-size:15px;font-weight:700;border:1px solid var(--line);background:var(--surface);
+    color:var(--text);cursor:pointer;transition:all .2s;
+  }
+  .btn.primary{background:var(--accent);color:#FAF6EC;border-color:var(--accent)}
+  .btn.primary:hover{background:#7E330F}
+  .btn.ghost:hover{border-color:var(--accent);color:var(--accent)}
+  .btn svg{width:18px;height:18px;flex:none}
+
+  /* ---------- 卡片 ---------- */
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(268px,1fr));gap:1px;background:var(--line-soft);border:1px solid var(--line)}
+  .card{background:var(--surface);padding:26px 24px}
+  .card h3{font-family:var(--serif);font-size:17px;font-weight:700;margin-bottom:8px}
+  .card p{color:var(--text-dim);font-size:14px;line-height:1.65}
+  .card .no{color:var(--text-faint)}
+  .card ul{list-style:none;margin-top:10px;display:flex;flex-direction:column;gap:7px;font-size:14px;color:var(--text-dim)}
+  .card ul li{display:flex;gap:9px;align-items:flex-start}
+  .card ul li::before{content:"✓";color:var(--down);font-family:var(--mono);flex:none}
+  .card ul.no li::before{content:"×";color:var(--text-faint)}
+
+  section.band{padding-block:clamp(48px,7vw,86px)}
+  section.band.alt{background:var(--surface-2);border-block:1px solid var(--line-soft)}
+  .band-head{text-align:center;margin-bottom:34px}
+  .band-head h2{font-family:var(--serif);font-size:clamp(24px,3.4vw,38px);font-weight:700;line-height:1.24;text-wrap:balance}
+  .band-head h2 em{font-style:normal;color:var(--accent)}
+  .band-head p{color:var(--text-dim);margin-top:12px;font-size:15px}
+
+  /* ---------- 下载块 ---------- */
+  .download-final{position:relative;overflow:hidden;border-top:1px solid var(--line-soft)}
+  .download-final .glow{
+    position:absolute;bottom:-320px;left:50%;transform:translateX(-50%);
+    width:1000px;height:640px;pointer-events:none;
+    background:radial-gradient(ellipse at center,rgba(143,58,17,.07),transparent 68%);
+  }
+  .dl-final-inner{position:relative;z-index:2;text-align:center;display:flex;flex-direction:column;align-items:center;padding-block:clamp(60px,9vw,110px)}
+  .dl-final-inner h2{font-family:var(--serif);font-size:clamp(27px,4.2vw,48px);font-weight:700;line-height:1.16;text-wrap:balance}
+  .dl-final-inner h2 em{font-style:normal;color:var(--accent)}
+  .dl-final-inner p{color:var(--text-dim);margin-top:16px;max-width:560px;font-size:15.5px}
+  .ver-block{
+    margin-top:36px;width:100%;max-width:720px;text-align:left;
+    border:1px solid var(--line);background:rgba(250,246,236,.8);backdrop-filter:blur(8px);
+  }
+  .ver-head{
+    display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;
+    padding:18px 24px;border-bottom:1px solid var(--line-soft);
+  }
+  .ver-head .v{display:flex;align-items:baseline;gap:12px}
+  .ver-head .v b{font-family:var(--mono);font-size:22px;font-weight:700;color:var(--accent);letter-spacing:.4px}
+  .ver-head .v span{font-family:var(--mono);font-size:12px;color:var(--text-faint)}
+  .ver-head .v span::before{content:"发布于 ";font-family:var(--sans);color:var(--text-dim)}
+  .ver-head .pill{
+    font-family:var(--mono);font-size:11px;letter-spacing:.4px;color:var(--down);
+    border:1px solid rgba(14,107,79,.28);padding:4px 10px;
+  }
+  .ver-notes{list-style:none;padding:16px 24px;display:flex;flex-direction:column;gap:9px}
+  .ver-notes li{display:flex;gap:12px;font-size:13.5px;color:var(--text-dim);line-height:1.5}
+  .ver-notes li::before{content:"›";color:var(--accent);font-family:var(--mono);flex:none}
+  .ver-dl{padding:20px 24px;border-top:1px solid var(--line-soft);display:flex;flex-direction:column;gap:14px}
+  .ver-dl .row{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+  .ver-dl .sha{font-family:var(--mono);font-size:11px;color:var(--text-faint);word-break:break-all;line-height:1.5}
+  .ver-dl .sha b{color:var(--text-dim)}
+  .dl-main{
+    display:inline-flex;align-items:center;gap:12px;height:52px;padding:0 26px;
+    background:var(--accent);color:#FAF6EC;font-weight:700;font-size:15.5px;letter-spacing:.3px;
+    border:none;cursor:pointer;transition:background .2s;
+  }
+  .dl-main:hover{background:#7E330F}
+  .dl-main svg{width:19px;height:19px;flex:none}
+  .dl-main small{font-weight:600;opacity:.92;font-size:13px;white-space:nowrap}
+  .pchip{
+    display:inline-flex;align-items:center;gap:8px;height:34px;padding:0 15px;
+    border:1px solid var(--line);background:var(--surface);color:var(--text-dim);
+    font-size:13px;font-weight:600;cursor:pointer;transition:all .2s;
+  }
+  .pchip.live{color:var(--text);border-color:var(--accent)}
+  .pchip.live:hover{border-color:var(--accent);color:#fff;background:var(--surface-2)}
+  .platforms{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;margin-top:2px}
+
+  /* ---------- 页脚 ---------- */
+  footer{border-top:1px solid var(--line-soft);background:var(--surface-2);padding-block:42px}
+  .foot-inner{display:flex;justify-content:space-between;gap:30px;flex-wrap:wrap;align-items:flex-start}
+  .foot-col{font-size:14px;color:var(--text-dim);line-height:2}
+  .foot-col h4{font-size:13px;font-weight:700;color:var(--text);margin-bottom:10px;letter-spacing:.4px}
+  .foot-col a:hover{color:var(--accent)}
+  .foot-note{margin-top:26px;padding-top:20px;border-top:1px solid var(--line-soft);
+    font-size:12.5px;color:var(--text-faint);line-height:1.7}
+  @media(max-width:640px){
+    .nav-links{display:none}
+    .nav-inner{height:58px}
+    .ver-head,.ver-notes,.ver-dl{padding-inline:16px}
+  }
+</style>
+</head>
+<body>
+
+<!-- ============ 顶栏 ============ -->
+<header class="nav">
+  <div class="wrap nav-inner">
+    <a class="brand" href="../index.html">
+      <svg viewBox="0 0 256 256" fill="none" aria-hidden="true"><path d="M28 28 H228 V228 H28 Z M64 66 V192 H100 V66 Z M156 66 V192 H192 V66 Z M100 111 H156 V135 H100 Z" fill="#8F3A11" fill-rule="evenodd"/></svg>
+      <span class="name">H<b>·</b>Quant</span>
+      <span class="tag">LITE</span>
+    </a>
+    <nav class="nav-links">
+      <a href="../index.html#capability">完整版功能</a>
+      <a href="../index.html">返回首页</a>
+    </nav>
+    <button class="nav-cta" data-dl>
+      <span class="dot"></span>下载 · <span data-ver>最新版</span>
+    </button>
+  </div>
+</header>
+
+<!-- ============ Hero ============ -->
+<section class="hero">
+  <div class="grid-tex"></div>
+  <div class="wrap">
+    <div class="eyebrow">H-Quant Lite</div>
+    <h1 class="hero-title">要策略和回测，<em>不需要</em>全部功能</h1>
+    <p class="hero-sub">
+      Lite 是 H-Quant 的精简版：<b>策略、回测、QMT 导出、模拟盘</b>四件事全都在，
+      砍掉的是 AI 助手、因子挖掘这类吃内存吃算力的重功能。
+      安装包更小、启动更快，老机器也跑得动；<b>功能与完整版同源</b>，同一份数据、同一套回测口径。
+    </p>
+    <div class="hero-actions">
+      <button class="btn primary" data-dl>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/></svg>
+        <span>下载 Lite 版</span>
+        <small data-dl-size>—</small>
+      </button>
+      <a class="btn ghost" href="../index.html">看看完整版</a>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 功能边界 ============ -->
+<section class="band alt">
+  <div class="wrap">
+    <div class="band-head">
+      <h2>Lite 里有什么，<em>没有什么</em></h2>
+      <p>砍的是重功能，不是数据能力：行情、财务、选股、回测口径与完整版完全一致。</p>
+    </div>
+    <div class="cards">
+      <div class="card">
+        <h3>保留</h3>
+        <ul>
+          <li>自选与全市场行情、财务数据</li>
+          <li>策略编辑、AI 生成策略</li>
+          <li>策略回测、参数扫描、滚动检验</li>
+          <li>QMT 导出（可实盘）</li>
+          <li>模拟盘与跟单执行</li>
+        </ul>
+      </div>
+      <div class="card">
+        <h3>砍掉</h3>
+        <ul class="no">
+          <li>AI 助手对话与工具调用</li>
+          <li>因子挖掘、代理研究</li>
+          <li>监控告警与策略守护</li>
+          <li>分钟级、龙虎榜、异动复盘等进阶页</li>
+        </ul>
+        <p class="no" style="margin-top:12px;font-size:13px">这些功能在完整版里都有，需要时换完整版即可，数据不用重新灌。</p>
+      </div>
+      <div class="card">
+        <h3>适合谁</h3>
+        <p>只想<b>写策略、回测、导出 QMT</b> 跑实盘，机器内存不大或磁盘紧张；
+        或者先拿 Lite 试水，觉得不够再换完整版。</p>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 下载 ============ -->
+<section class="download-final">
+  <div class="glow"></div>
+  <div class="wrap">
+    <div class="dl-final-inner">
+      <h2>下载 <em>Lite 版</em></h2>
+      <p>安装包直连官方更新通道，始终指向最新发布。桌面端内置一键更新，下载安装到重启全自动。</p>
+
+      <div class="ver-block">
+        <div class="ver-head">
+          <div class="v"><b data-ver>v—</b><span data-date>—</span></div>
+          <span class="pill" data-pill>· 稳定版</span>
+        </div>
+        <ul class="ver-notes" id="verNotes">
+          <li>正在读取最新发布信息…</li>
+        </ul>
+        <div class="ver-dl">
+          <div class="row">
+            <button class="dl-main" data-dl>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 19h16"/></svg>
+              <span>获取安装包</span>
+              <small data-dl-size>—</small>
+            </button>
+            <div class="platforms" id="platforms"></div>
+          </div>
+          <div class="sha"><b>SHA-256</b> <span data-sha>—</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ============ 页脚 ============ -->
+<footer>
+  <div class="wrap">
+    <div class="foot-inner">
+      <div>
+        <a class="brand" href="../index.html">
+          <svg viewBox="0 0 256 256" fill="none" aria-hidden="true"><path d="M28 28 H228 V228 H28 Z M64 66 V192 H100 V66 Z M156 66 V192 H192 V66 Z M100 111 H156 V135 H100 Z" fill="#8F3A11" fill-rule="evenodd"/></svg>
+          <span class="name">H<b>·</b>Quant</span>
+          <span class="tag">LITE</span>
+        </a>
+        <div class="foot-col" style="max-width:280px">H-Quant 精简版。<br>仅供学习研究，不作为投资建议。</div>
+      </div>
+      <div class="foot-col">
+        <h4>产品</h4>
+        <a href="../index.html#capability">完整版功能</a><br>
+        <a href="../index.html">返回首页</a>
+      </div>
+      <div class="foot-col">
+        <h4>资源</h4>
+        <a href="https://github.com/lingxuzi/hamuna-quant-desktop/releases" target="_blank" rel="noopener">更新日志</a><br>
+        <a href="https://github.com/lingxuzi/hamuna-quant-desktop" target="_blank" rel="noopener">源码仓库</a>
+      </div>
+      <div class="foot-col">
+        <h4>版本</h4>
+        <span data-ver>v—</span><br>
+      </div>
+    </div>
+    <div class="foot-note">数据来源为第三方数据源，其准确性、完整性与及时性不作保证。Lite 与完整版共用同一套数据与回测口径，仅功能范围不同。</div>
+  </div>
+</footer>
+
+<script>
+(function(){
+  "use strict";
+
+  /* Lite 有自己的一套更新清单 (latest-lite.json), 不能和完整版共用:
+     两个安装包文件名不同, 共用一份会让 Lite 用户下到完整版的包。 */
+  var MANIFEST_URL = "https://pub-ca588f64114640eba1c795d23d960d13.r2.dev/latest-lite.json";
+  var FALLBACK = "https://github.com/lingxuzi/hamuna-quant-desktop/releases";
+  var CH_LABEL = {windows:"Windows x64","macos-arm64":"macOS · Apple Silicon","linux-x64":"Linux x64"};
+  var CH_ORDER = ["windows","macos-arm64","linux-x64"];
+  var state = {url:"", size:0, sha:""};
+
+  function fmtSize(b){ if(!b) return "—"; return (b/1048576).toFixed(0)+" MB"; }
+  function fmtDate(iso){
+    if(!iso) return "—";
+    var d = new Date(iso);
+    if(isNaN(d)) return iso;
+    var p = function(x){return String(x).padStart(2,'0')};
+    return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate());
+  }
+  function setAll(sel, txt){ document.querySelectorAll(sel).forEach(function(n){n.textContent = txt;}); }
+
+  function renderChannels(channels){
+    var box = document.getElementById('platforms');
+    box.innerHTML = "";
+    var firstLive = null;
+    CH_ORDER.forEach(function(key){
+      var ch = channels && channels[key];
+      var chip = document.createElement('span');
+      if(ch && ch.url){
+        chip.className = 'pchip live';
+        chip.innerHTML = CH_LABEL[key]+' <span class="sz">'+fmtSize(ch.size)+'</span>';
+        chip.setAttribute('role','button');
+        chip.tabIndex = 0;
+        chip.addEventListener('click', function(){ window.location.href = ch.url; });
+        if(!firstLive) firstLive = ch;
+      }else{
+        chip.className = 'pchip soon';
+        chip.textContent = CH_LABEL[key]+' · 构建中';
+      }
+      box.appendChild(chip);
+    });
+    return firstLive;
+  }
+
+  function applyManifest(m){
+    var version = String(m.version || m.tag || "").trim();
+    var channels = m.channels || {};
+    var live = renderChannels(channels);
+    var primary = channels.windows || live || Object.values(channels)[0];
+    state.url = (primary && primary.url) || FALLBACK;
+    state.size = (primary && primary.size) || 0;
+    state.sha = (primary && primary.sha256) || "";
+
+    setAll('[data-ver]', version ? 'v'+version : '最新版');
+    setAll('[data-date]', fmtDate(m.released_at));
+    setAll('[data-dl-size]', state.size ? fmtSize(state.size) : '');
+    var shaEl = document.querySelector('[data-sha]');
+    if(shaEl) shaEl.textContent = state.sha || '—';
+    var pill = document.querySelector('[data-pill]');
+    if(pill) pill.textContent = m.prerelease ? '· 预发布' : '· 稳定版';
+
+    var ul = document.getElementById('verNotes');
+    var notes = Array.isArray(m.notes) ? m.notes.filter(Boolean).slice(0,6) : [];
+    ul.innerHTML = "";
+    if(notes.length){
+      notes.forEach(function(t){ var li=document.createElement('li'); li.textContent=t; ul.appendChild(li); });
+    }else{
+      var li=document.createElement('li'); li.textContent='本次发布无额外说明，可直接下载安装。'; ul.appendChild(li);
+    }
+
+    document.querySelectorAll('.dl-main span:first-of-type').forEach(function(s){
+      s.textContent = version ? ('下载 Lite 版 · v'+version) : '获取安装包';
+    });
+  }
+
+  function applyFallback(){
+    setAll('[data-ver]', '最新版');
+    setAll('[data-dl-size]', '');
+    var ul = document.getElementById('verNotes');
+    ul.innerHTML = '<li>实时清单暂不可达，请前往 GitHub Release 获取最新安装包。</li>';
+    state.url = FALLBACK;
+    document.querySelectorAll('.dl-main span:first-of-type').forEach(function(s){ s.textContent='前往 Release 下载'; });
+    var box = document.getElementById('platforms');
+    box.innerHTML = '<span class="pchip live">GitHub Release <span class="sz">→</span></span>';
+    box.querySelector('.pchip').onclick = function(){ window.location.href = FALLBACK; };
+  }
+
+  document.querySelectorAll('[data-dl]').forEach(function(btn){
+    btn.addEventListener('click', function(){ window.location.href = state.url || FALLBACK; });
+  });
+
+  fetch(MANIFEST_URL, {cache:"no-store"})
+    .then(function(r){ return r.ok ? r.json() : Promise.reject(new Error("http "+r.status)); })
+    .then(applyManifest)
+    .catch(applyFallback);
+})();
+</script>
+</body>
+</html>

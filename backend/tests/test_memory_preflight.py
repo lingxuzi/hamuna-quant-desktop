@@ -76,9 +76,15 @@ def test_watchdog_uses_physical_plus_virtual_total(monkeypatch) -> None:
     """watchdog 看的是「物理+虚拟还能再分配多少」(Windows: 提交余量)。
 
     只盯物理内存会把「页面文件还能顶」的活误杀 —— 换页只是慢, 杀掉才是白干。
+    非 Windows 没有页面文件概念, 口径就是物理可用 (Linux CI 走这条)。
     """
+    import sys
+
     from app.backtest import worker
     from app.services import memory_budget
+
+    if not sys.platform.startswith("win"):
+        pytest.skip("提交余量是 Windows 概念; 非 Windows 用物理可用")
 
     monkeypatch.setattr(memory_budget, "windows_commit_bytes", lambda: (14 * GIB, 5 * GIB))
     monkeypatch.setattr(memory_budget, "memory_budget", lambda *a, **k: memory_budget.MemoryBudget(7 * GIB, GIB))
