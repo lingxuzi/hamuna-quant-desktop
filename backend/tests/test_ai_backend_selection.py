@@ -49,9 +49,11 @@ def test_auto_prompt_lets_model_choose_backend():
     prompt = build_step1("上穿策略", "5日线上穿100日线", "long", _CROSS_DAY_RULES,
                          execution_backend="auto")
     # 自选范围被限定在可导出后端 (含分钟), 不再把历史后端交给模型
-    assert "只在 polars_expr、matrix_native、minute_filter 之间自选" in prompt
+    assert "polars_expr、matrix_native、minute_filter" in prompt
     assert "python_history_legacy" in prompt  # 明确写成「不可用」
     assert "上穿" in prompt or "多日" in prompt
+    # 判据写成一道二选一的问题 (能不能只用已注册信号拼出 filter), 而不是散落的分支
+    assert "能不能只用 ENTRY_SIGNALS 里已注册的信号列拼出来" in prompt
 
 
 def test_fixed_prompt_still_locks_backend():

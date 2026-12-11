@@ -55,20 +55,23 @@ ${BASIC_FILTER}
 }
 
 EXECUTION_BACKEND = "polars_expr"
-ENTRY_SIGNALS = []
-EXIT_SIGNALS = []
+ENTRY_SIGNALS = ["signal_n_day_high"]
+EXIT_SIGNALS = ["signal_ma20_breakdown"]
 STOP_LOSS = -0.05
 MAX_HOLD_DAYS = 20
 
 RULES = """
-一句话描述这张表在选什么票
+1. 规则一
+2. 规则二
+3. 规则三
 """
 
 
 def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
-    # 改这里才是改选股逻辑，返回 True 表示全部保留。
-    # 例：pl.col("close") > pl.col("ma20") 只留站上 20 日线的票。
-    return pl.lit(True)
+    # 这里才是选股逻辑。必须真的引用数据列 —— 返回 pl.lit(True) 等于选全市场,
+    # 回测结果和别的空策略没有区别, 引擎会判「选股逻辑为空」直接拒收。
+    # 例: pl.col("signal_n_day_high") 只留创 N 日新高的票。
+    return pl.col("signal_n_day_high")
 `
 
 const MATRIX_TEMPLATE = `"""矩阵原生策略：需要跨日状态时用它"""

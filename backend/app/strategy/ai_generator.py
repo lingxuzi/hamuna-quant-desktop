@@ -79,6 +79,7 @@ _HISTORY_ENTRYPOINT_ERROR = (
     "python_history_legacy 策略必须定义 filter_history() 入口, 且不能同时定义 filter()"
 )
 _SOURCE_CHECK_ERROR_PREFIX = "策略静态校验失败: "
+_EMPTY_FILTER_ERROR = "选股逻辑为空: "
 _QMT_EXPORT_ERROR_PREFIX = "生成结果导不出 QMT: "
 
 _POLARS_SCORING_FIELDS = frozenset(
@@ -86,15 +87,10 @@ _POLARS_SCORING_FIELDS = frozenset(
     for name in ENRICHED_COLUMNS
     if name not in {"symbol", "date", "name"} and not name.startswith("signal_")
 ) | frozenset(VIRTUAL_SCORING_DEPENDENCIES)
-_MATRIX_SCORING_FIELDS = frozenset({
-    "open", "high", "low", "close", "volume", "amount", "turnover_rate",
-    "total_shares", "float_shares", "consecutive_limit_ups",
-    "consecutive_limit_downs", "prev_close", "change_pct", "change_amount",
-    "amplitude", "ma5", "ma10", "ma20", "ma30", "ma60", "boll_upper",
-    "boll_lower", "high_60d", "low_60d", "momentum_5d", "momentum_10d",
-    "momentum_20d", "momentum_30d", "momentum_60d", "annual_vol_20d",
-    "rsi_6", "rsi_14", "rsi_24", "vol_ratio_5d", "ma20_bias",
-})
+# 矩阵与 polars 拿到的是同一批 enriched 列, 评分字段可用范围也就该一致 ——
+# 之前矩阵这张表是手写的短名单, 把 macd_hist / macd_dif 这类真实列判成「不可用」,
+# 模型于是把明明存在的字段换成编造的 price_trend / trend_strength。
+_MATRIX_SCORING_FIELDS = _POLARS_SCORING_FIELDS
 
 
 # ================================================================
@@ -541,6 +537,16 @@ class AIStrategyGenerator:
                 "error": str(e),
             }
 
+        try:
+            self._validate_filter_has_logic(code, meta)
+        except ValueError as e:
+            return {
+                "code": code,
+                "meta": meta,
+                "valid": False,
+                "error": str(e),
+            }
+
         export_problem = _qmt_export_problem(code, meta)
         if export_problem:
             return {
@@ -579,6 +585,8 @@ class AIStrategyGenerator:
             _HISTORY_ENTRYPOINT_ERROR,
         } or error.startswith((
             "META.params", "META.scoring", "生成结果执行后端", "分钟策略 META.timeframes",
+            # filter() 一个列都没引用 = 选全市场: 交回模型写出真正的选股条件。
+            _EMPTY_FILTER_ERROR,
             # 矩阵 API 参数名不合法 (臆造参数): 交回模型按真实签名改一遍。
             API_ERROR_PREFIX,
             # auto_qmt 的导出闸门: 自算条件的 polars_expr 在 QMT 侧跑不起来,
@@ -601,6 +609,29 @@ class AIStrategyGenerator:
             raise ValueError(_SOURCE_CHECK_ERROR_PREFIX + "; ".join(problems))
 
     @staticmethod
+    def _validate_filter_has_logic(code: str, meta: dict) -> None:
+        """polars 策略的 filter() 必须真的在选票 —— 一个数据列都不引用 = 选全市场。
+
+        照抄模板里的 ``pl.lit(True)`` 生成的策略, 回测结果与其它「全市场」策略
+        完全一样 (用户看到的现象: 每个策略回测都一样, 却查不出原因)。生成期直接
+        拦下并说清要写什么, 让模型重写一遍。
+        """
+        backend = _strategy_execution_backend(ast.parse(code), meta)
+        if backend != "polars_expr":
+            return
+        from app.strategy.feature_deps import collect_referenced_columns
+
+        referenced, uninferable = collect_referenced_columns([code])
+        if uninferable or referenced:
+            return
+        raise ValueError(
+            _EMPTY_FILTER_ERROR
+            + "filter() 一个数据列都没引用 (多半是照抄了模板里的 pl.lit(True)) —— "
+            "那等于选全市场, 回测结果和别的空策略没有区别。"
+            "请按策略描述写出真正的条件表达式 (引用 close / ma20 / signal_* 等列)。"
+        )
+
+    @staticmethod
     def _validate_meta_semantics(code: str, meta: dict) -> None:
         params = meta.get("params", [])
         if isinstance(params, (list, tuple)):
@@ -616,10 +647,17 @@ class AIStrategyGenerator:
 
         for name, weight in scoring.items():
             if not isinstance(name, str) or not name:
-                raise ValueError("META.scoring 字段名必须是非空字符串")
+                raise ValueError(
+                    "META.scoring 字段名必须是非空字符串; "
+                    '正确形状是扁平的 {"字段名": 权重}, 例如 {"ma20_bias": 0.6, "vol_ratio_5d": 0.4}'
+                )
             if isinstance(weight, bool) or not isinstance(weight, (int, float)) \
                     or not math.isfinite(float(weight)) or weight < 0:
-                raise ValueError(f"META.scoring[{name!r}] 权重必须是非负有限数值")
+                raise ValueError(
+                    f"META.scoring[{name!r}] 权重必须是非负有限数值; "
+                    '正确形状是扁平的 {"字段名": 权重} (不要嵌套 features/weights), '
+                    '例如 {"ma20_bias": 0.6, "vol_ratio_5d": 0.4}'
+                )
         total_weight = sum(float(weight) for weight in scoring.values())
         if not math.isclose(total_weight, 1.0, rel_tol=0.0, abs_tol=1e-6):
             raise ValueError("META.scoring 权重总和必须为 1.0")
@@ -643,7 +681,8 @@ class AIStrategyGenerator:
         if unknown:
             raise ValueError(
                 f"META.scoring 引用了不可用字段: {unknown}; "
-                "请使用真实数值字段或受控虚拟字段 ma20_bias"
+                "请使用真实数值字段或受控虚拟字段 ma20_bias; "
+                f"可用字段: {sorted(allowed)}"
             )
 
     async def repair_code(self, code: str, error: str, *, context: str = "结构校验") -> dict:

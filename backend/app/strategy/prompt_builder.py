@@ -25,17 +25,17 @@ DIRECTION_CN = {"long": "做多", "short": "做空", "monitor": "监控"}
 # 「filter() 能不能被 QMT 侧重算出来」—— QMT 没有 polars, 导出只重算
 # ENTRY_SIGNALS 里声明的已注册信号, 自算条件全部丢失 (买得比回测多)。
 # 所以 python_history_legacy / 自算 polars_expr 都不能用, 多日与自算一律走矩阵。
-_BACKEND_AUTO_QMT_RULE = """执行后端：只在 polars_expr、matrix_native、minute_filter 之间自选（不得使用其它后端）——
-- 用户要求分钟/分时/盘中条件 → minute_filter：只定义 filter_minute_history()，
-  ENTRY_SIGNALS 全是 csgi_* 盘中信号，函数里只用这些信号过滤 + 聚合（见指南）
-- polars_expr 只在「filter() 完全由 ENTRY_SIGNALS 里已注册的信号列组合而成」时可用
-  （例：ENTRY_SIGNALS = ["signal_limit_up"]，filter() 返回 pl.col("signal_limit_up")）
-- 其它一切情况（自己比较均线/量比/涨跌幅，或含「上穿/下穿/金叉/死叉、连续 N 日、
-  N 日新高、涨停后第 X 日、前高/前低、最近 N 天内出现过」等多日比较）
-  → matrix_native + MATRIX_STRATEGY，跨日用
-  `from app.backtest.matrix import valid_shift as shift` 按有效观测平移
-- 本要求优先于系统指南中「多日条件用 python_history_legacy」的通用规则：
-  python_history_legacy 不可用，不要生成 filter_history()"""
+_BACKEND_AUTO_QMT_RULE = """执行后端：只在 polars_expr、matrix_native、minute_filter 三档里选（不得用其它）——
+1) 用户要分钟/分时/盘中条件 → minute_filter：只定义 filter_minute_history()，
+   ENTRY_SIGNALS 全是 csgi_* 盘中信号，函数里只用这些信号过滤 + 聚合（见指南）
+2) 其余先答一句：filter() 能不能只用 ENTRY_SIGNALS 里已注册的信号列拼出来？
+   能 → polars_expr（例：ENTRY_SIGNALS=["signal_limit_up"]，
+   filter() 返回 pl.col("signal_limit_up")）
+   不能（自己比较均线/量比/涨跌幅，或含上穿/下穿/金叉/死叉、连续 N 日、N 日新高、
+   涨停后第 X 日、前高/前低、最近 N 天内出现过等多日比较）
+   → matrix_native + MATRIX_STRATEGY，跨日平移用
+   `from app.backtest.matrix import valid_shift as shift`
+3) python_history_legacy 不可用，不要生成 filter_history()"""
 
 _BACKEND_FIXED_RULE = "执行后端：{backend}（必须严格使用，不得自行更换）"
 

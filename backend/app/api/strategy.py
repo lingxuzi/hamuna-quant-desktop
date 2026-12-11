@@ -859,6 +859,8 @@ def _prepare_strategy_code(req: StrategyCodeValidateRequest | StrategyCodeSaveRe
     AIStrategyGenerator._validate_meta_semantics(code, meta)
     # 引用列 / 后端匹配静态校验: 运行期才炸的缺列错在这里拦下
     AIStrategyGenerator._validate_source_columns(code, meta)
+    # 注意: 这里**不**拦「空壳 filter」(一个列都没引用)。空壳闸只放在生成期 ——
+    # 用户自己存草稿 (比如先存个骨架再慢慢改) 是正当用法, 拦下来只会让人没法保存。
     return {"code": code, "meta": meta}
 
 

@@ -13,7 +13,9 @@ def test_ai_strategy_generator_uses_compact_guide():
 
     assert "AI 策略生成精简指南" in guide
     assert "策略示例" not in guide
-    assert len(guide) < 7000
+    # 上限是防「提示词无限膨胀」, 不是精确预算: 评分字段形状/空壳 filter 的说明
+    # 是模型反复犯的错对应的闸, 值得占这点长度 (7KB 出头仍是紧凑量级)。
+    assert len(guide) < 7300
 
 
 def test_guide_warns_against_hand_rolled_rolling_windows():

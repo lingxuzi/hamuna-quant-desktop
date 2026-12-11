@@ -13,13 +13,14 @@
 7. `RULES` 用中文列出至少 3 条核心逻辑。
 8. 优先 Polars 向量化；只用真实存在的方法（`rolling_mean/_sum/_std/_min/_max/_median`、`ewm_mean`；无 `rolling_count`）。
 9. `META` 须为顶层字面量字典（可用 `META: dict = {...}`），禁止改名或动态构造。
-10. 执行后端只能是 `polars_expr`、`matrix_native` 或 `minute_filter`（生成的策略必须导得进 QMT）：
-    `polars_expr` 仅当 `filter()` 完全由 `ENTRY_SIGNALS` 的已注册信号组合而成
-    （例：`ENTRY_SIGNALS = ["signal_limit_up"]`，`filter()` 返回 `pl.col("signal_limit_up")`）；
-    自算条件（比均线/量比/涨跌幅、上穿下穿、连续 N 日、N 日新高、涨停后第 X 日、
-    前高前低、最近 N 天内出现过等）一律 `matrix_native` + `MATRIX_STRATEGY`。
-    分钟/分时需求用 `minute_filter`（见下方 minute_filter 小节）。
-    不得出现 `filter_history`。
+10. 执行后端只能在 `polars_expr`、`matrix_native`、`minute_filter` 三档里选（必须导得进 QMT）：
+    ① 用户要分钟/分时/盘中条件 → `minute_filter`（见下方小节）；
+    ② 其余先答一句：**filter() 能不能只用 `ENTRY_SIGNALS` 里已注册的信号列拼出来？**
+    能 → `polars_expr`（例：`ENTRY_SIGNALS = ["signal_limit_up"]`，
+    `filter()` 返回 `pl.col("signal_limit_up")`）；
+    不能（自算均线/量比/涨跌幅，或上穿下穿/金叉死叉、连续 N 日、N 日新高、
+    涨停后第 X 日、前高前低、最近 N 天内出现过等多日比较）→ `matrix_native` + `MATRIX_STRATEGY`；
+    ③ 不得出现 `filter_history`（python_history_legacy 不可用）。
 
 ## 文件结构
 
@@ -35,7 +36,9 @@ META = {
         "amount_min": 0.5e8, "exclude_st": True, "exclude_new_days": 30,
     },
     "params": [],  # type: float/int/bool/select/date/string；float/int 带 min/max/step
-    "scoring": {}, "order_by": "score", "descending": True, "limit": 100,
+    # scoring 扁平 {字段名: 权重}，权重和=1.0；字段取 enriched 真实列或 ma20_bias
+    "scoring": {"ma20_bias": 0.6, "vol_ratio_5d": 0.4},
+    "order_by": "score", "descending": True, "limit": 100,
 }
 
 EXECUTION_BACKEND = "polars_expr"
@@ -51,8 +54,11 @@ RULES = """
 """
 
 def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
-    return pl.lit(True)
+    # 写出真正的选股条件（必须引用数据列，例：pl.col("signal_ma_golden_5_20")）
+    raise NotImplementedError("TODO: 实现选股条件")
 ```
+
+`filter()` 一个数据列都不引用（照抄 `pl.lit(True)`）= 选全市场，引擎会判「选股逻辑为空」让模型重写。
 
 `filter()` 不会先跑 `with_columns`，不能引用自造辅助列。默认只拿到「当日一行一标的」；
 声明 `LOOKBACK_DAYS = N` 后输入变成「N 个交易日 × 全市场」，跨日算子才可用且必须带
