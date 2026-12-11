@@ -3,6 +3,7 @@
 指数/ETF 日K跟随日K数据源: 生效源声明 daily 数据集时接管 (asset_type=index/etf),
 源只服务股票 (fuyao) 时空手而归, 由链上下一跳 (内置 center) 接管。
 """
+from datetime import datetime
 from types import SimpleNamespace
 
 import polars as pl
@@ -253,7 +254,6 @@ def test_etf_daily_prefers_bulk_files_when_wide(harness):
     """长窗口 + 高覆盖率: ETF 日K先走整分区 (经 center.iter_daily_files), 命中即返回。"""
     from app.services import kline_sync
 
-    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_DAYS", 1)
     harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
     bulk = _FakeProvider(bulk_frames=[_etf_df()])
     # 生效源无数据, 默认源 center 提供整文件
@@ -272,7 +272,6 @@ def test_index_daily_bulk_falls_back_to_stream_when_no_data(harness):
     """整文件拿不到数据 → 无声回落流式路径, 不丢同步。"""
     from app.services import kline_sync
 
-    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_DAYS", 1)
     harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
     fallback = _FakeProvider(frames=[_index_df()], bulk_frames=[])  # 整文件空
     _route(harness, _FakeProvider(frames=[]), fallback)
@@ -296,9 +295,8 @@ def test_stream_empty_falls_back_to_bulk(harness):
 
     from app.services import kline_sync
 
-    # 保持真实闸值不缩小窗口 —— 正是「窗口太短够不到 bulk」这个场景
-    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_DAYS", 20)
-    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
+    # 构造「整文件闸不过」的场景: 覆盖率门槛抬到不可能满足 (闸已不看窗口长度)
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 9.0)
 
     class _StreamEmptyBulkHasData(_FakeProvider):
         def iter_daily_files(self, days, symbols, asset_type="stock", on_day_done=None):
@@ -337,7 +335,6 @@ def test_bulk_frames_with_different_columns_still_concat(harness):
     """
     from app.services import kline_sync
 
-    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_DAYS", 1)
     harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
 
     plain = _index_df()  # 8 列
@@ -412,7 +409,6 @@ def test_bulk_etf_persists_once_per_year(harness):
     """
     from app.services import kline_sync
 
-    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_DAYS", 1)
     harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
 
     class _PerYearProvider(_FakeProvider):
@@ -446,7 +442,6 @@ def test_bulk_path_reports_progress_monotonically(harness):
     """
     from app.services import kline_sync
 
-    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_DAYS", 1)
     harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
 
     class _DailyProvider(_FakeProvider):
@@ -476,3 +471,98 @@ def test_bulk_path_reports_progress_monotonically(harness):
     assert all(total == seen[0][1] for _, total in seen), "总天数应固定"
     assert [d for d, _ in seen] == sorted(d for d, _ in seen), "进度必须单调不减"
     assert seen[-1][0] == seen[0][1], f"最后应拉满, 实际 {seen[-1]}"
+
+
+# ------------------------------------------------- 增量: 整文件 + 免重算历史
+def test_etf_daily_uses_bulk_files_on_short_incremental_window(harness):
+    """增量窗口只有 1 天也走整文件 —— 流式要按标的多次往返并逐帧重算。
+
+    回归点: 整文件闸曾要求窗口 ≥ 20 天, 于是每天都落到流式路径, ETF/指数
+    增量同步慢一个量级。
+    """
+    from app.services import kline_sync
+
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
+    bulk = _FakeProvider(bulk_frames=[_etf_df()])
+    _route(harness, _FakeProvider(frames=[]), bulk)
+    repo = _FakeRepo(harness.tmp_path)
+    day = datetime(2026, 10, 20)
+
+    rows = index_sync.sync_and_persist_etf_daily(
+        repo, CapabilitySet(), start_date=day, end_date=day,
+    )
+
+    assert rows == 1
+    assert bulk.bulk_calls, "1 天的增量也应走整文件"
+    assert bulk.iter_calls == []
+
+
+def test_etf_enriched_skips_history_without_new_factor_events(harness):
+    """窗口内没有除权事件 → 不回读历史 (以前每帧读全历史重算, 1000 只 ~6s)。"""
+    from app.services import kline_sync
+
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
+    factors = pl.DataFrame({"symbol": ["510300.SH"], "trade_date": ["2026-01-05"], "cum": [1.0]})
+    harness.monkeypatch.setattr(index_sync, "_load_etf_factors", lambda repo: factors)
+    # 这个事件日上次已经应用过 (标记文件里有记录) → 本次无需重算历史
+    index_sync._save_applied_markers(harness.tmp_path, {"510300.SH": "2026-01-05"})
+    calls: list[list[str]] = []
+    harness.monkeypatch.setattr(
+        index_sync, "_load_local_etf_daily",
+        lambda repo, syms: (calls.append(list(syms)) or pl.DataFrame()),
+    )
+    bulk = _FakeProvider(bulk_frames=[_etf_df()])
+    _route(harness, _FakeProvider(frames=[]), bulk)
+    repo = _FakeRepo(harness.tmp_path)
+    day = datetime(2026, 10, 20)
+
+    index_sync.sync_and_persist_etf_daily(repo, CapabilitySet(), start_date=day, end_date=day)
+
+    assert calls == [], "事件日没变时不该回读历史"
+
+
+def test_etf_enriched_skips_history_when_no_factor_file(harness):
+    """没有 ETF 因子文件 = 没有前复权可套 —— 回读全历史重算纯属浪费。
+
+    回归点: 数据页单补 ETF 时 adj_factor_etf 为空, 旧逻辑把全市场当「受除权影响」
+    回读 5 年历史重算, 实测 1882 只 ETF 卡住约 3.5 分钟。
+    """
+    from app.services import kline_sync
+
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
+    harness.monkeypatch.setattr(index_sync, "_load_etf_factors", lambda repo: pl.DataFrame())
+    calls: list[list[str]] = []
+    harness.monkeypatch.setattr(
+        index_sync, "_load_local_etf_daily",
+        lambda repo, syms: (calls.append(list(syms)) or pl.DataFrame()),
+    )
+    bulk = _FakeProvider(bulk_frames=[_etf_df()])
+    _route(harness, _FakeProvider(frames=[]), bulk)
+    repo = _FakeRepo(harness.tmp_path)
+    day = datetime(2026, 10, 20)
+
+    index_sync.sync_and_persist_etf_daily(repo, CapabilitySet(), start_date=day, end_date=day)
+
+    assert calls == [], "没有因子文件时不该回读历史重算"
+
+
+def test_etf_enriched_reloads_history_only_for_affected_symbols(harness):
+    """窗口内出现除权事件 → 只回读这些标的的历史 (前复权会改写它们的旧价)。"""
+    from app.services import kline_sync
+
+    harness.monkeypatch.setattr(kline_sync, "_BULK_FILES_MIN_COVERAGE", 0.0)
+    factors = pl.DataFrame({"symbol": ["510300.SH"], "trade_date": ["2026-10-20"], "cum": [1.0]})
+    harness.monkeypatch.setattr(index_sync, "_load_etf_factors", lambda repo: factors)
+    calls: list[list[str]] = []
+    harness.monkeypatch.setattr(
+        index_sync, "_load_local_etf_daily",
+        lambda repo, syms: (calls.append(list(syms)) or pl.DataFrame()),
+    )
+    bulk = _FakeProvider(bulk_frames=[_etf_df()])
+    _route(harness, _FakeProvider(frames=[]), bulk)
+    repo = _FakeRepo(harness.tmp_path)
+    day = datetime(2026, 10, 20)
+
+    index_sync.sync_and_persist_etf_daily(repo, CapabilitySet(), start_date=day, end_date=day)
+
+    assert calls == [["510300.SH"]]

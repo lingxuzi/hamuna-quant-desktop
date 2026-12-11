@@ -6,9 +6,11 @@
 from __future__ import annotations
 
 import gc
+import json
 import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import polars as pl
 
@@ -160,12 +162,16 @@ def _prefer_bulk_files(
     start_time: datetime,
     end_time: datetime,
 ) -> bool:
-    """整分区文件路径是否适用 (长窗口 + 覆盖率够 + 中心在链上)。"""
+    """整分区文件路径是否适用 (覆盖率够 + 中心在链上)。
+
+    不再要求窗口 ≥ N 天: 增量同样受益。增量窗口通常只有 1 天, 而整文件是
+    **一天一个分区文件**(全市场一块, 本地按标的过滤), 流式却要按标的多次往返、
+    且每帧落盘都要重算 - 实测 ETF/指数增量比整文件慢一个量级。
+    """
     from app.data_providers.capabilities import default_provider_for
 
     return (
-        (end_time - start_time) >= timedelta(days=kline_sync._BULK_FILES_MIN_DAYS)
-        and any(n == default_provider_for("daily") for n, _ in chain)
+        any(n == default_provider_for("daily") for n, _ in chain)
         and kline_sync._symbol_coverage(repo, symbols, asset_type)
         >= kline_sync._BULK_FILES_MIN_COVERAGE
     )
@@ -389,6 +395,78 @@ def sync_and_persist_index_daily(
     return rows
 
 
+def _factor_marker_path(data_dir) -> Path:
+    return Path(data_dir) / "adj_factor_etf" / "applied.json"
+
+
+def _load_applied_markers(data_dir) -> dict[str, str]:
+    """每个标的「已应用到的除权事件日」。没有记录 = 从没按新事件重算过。"""
+    try:
+        raw = json.loads(_factor_marker_path(data_dir).read_text(encoding="utf-8"))
+        return {str(k): str(v) for k, v in raw.items()} if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_applied_markers(data_dir, markers: dict[str, str]) -> None:
+    path = _factor_marker_path(data_dir)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(markers, ensure_ascii=False, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as e:  # 写不进去只是每次多算一遍, 不影响正确性
+        logger.debug("写 ETF 除权应用标记失败 (ignored): %s", e)
+
+
+def _factor_latest_events(factors: pl.DataFrame) -> dict[str, str]:
+    """每个标的最近的除权事件日 (iso)。判不出来返回空 = 调用方按全量算。"""
+    if factors.is_empty() or "symbol" not in factors.columns or "trade_date" not in factors.columns:
+        return {}
+    try:
+        rows = (
+            factors.select(
+                pl.col("symbol").cast(pl.Utf8).alias("symbol"),
+                pl.col("trade_date").cast(pl.Utf8).str.slice(0, 10).alias("d"),
+            )
+            .group_by("symbol")
+            .agg(pl.col("d").max())
+        )
+        return {str(sym): str(d) for sym, d in rows.iter_rows() if d}
+    except Exception as e:  # noqa: BLE001 — 判不出来就退回旧行为 (全部重算)
+        logger.warning("ETF 除权事件日期解析失败, 回退全量重算: %s", e)
+        return {}
+
+
+def _factor_affected_symbols(data_dir, factors: pl.DataFrame, symbols: list[str]) -> set[str]:
+    """哪些标的的前复权历史这次需要重算。
+
+    判据 = 「该标的有比上次应用过的更新的除权事件」。以前每帧都回读全部历史
+    重算 (1000 只 ~6s), 增量一天也照付; 现在只有真出了新事件的标的才回读。
+    首次运行 (没有标记) 视为全部待重算 —— 顺便修复历史遗留的未复权分区。
+    """
+    if factors.is_empty():
+        # 没有因子文件 = 没有前复权可套, compute_enriched 只会原样算 raw。
+        # 这时把全历史读回来重算等于纯浪费 (实测 1882 只 ETF 约 3.5 分钟)。
+        return set()
+    latest = _factor_latest_events(factors)
+    if not latest:
+        return set(symbols)
+    markers = _load_applied_markers(data_dir)
+    return {sym for sym in symbols if latest.get(sym, "") > markers.get(sym, "")}
+
+
+def _record_applied_markers(data_dir, factors: pl.DataFrame, symbols: list[str]) -> None:
+    latest = _factor_latest_events(factors)
+    if not latest:
+        return
+    markers = _load_applied_markers(data_dir)
+    for sym in symbols:
+        if latest.get(sym):
+            markers[sym] = latest[sym]
+    _save_applied_markers(data_dir, markers)
+
+
 def _load_etf_factors(repo: KlineRepository) -> pl.DataFrame:
     factor_path = repo.store.data_dir / "adj_factor_etf" / "all.parquet"
     if not factor_path.exists():
@@ -491,6 +569,11 @@ def sync_and_persist_etf_daily(
     start_time = start_date or (end_time - timedelta(days=365))
 
     factors = _load_etf_factors(repo)
+    # 只有拉取窗口内出现新除权事件的标的, 其历史价才会被前复权重写 —— 其余标的
+    # 只需算本次新拉到的那几天。以前每帧都把标的的完整本地历史读回来重算
+    # (实测 1000 只 ETF ~1.5s 读 + 4.9s 指标), 增量 1 天也要付这份钱。
+    affected = _factor_affected_symbols(repo.store.data_dir, factors, symbols)
+    recomputed: set[str] = set()
 
     def _persist_etf_frame(raw: pl.DataFrame) -> int:
         frame_symbols = raw["symbol"].unique().to_list()
@@ -501,7 +584,9 @@ def sync_and_persist_etf_daily(
         )
         # 前复权 ratio = cum/total, 新除权事件会改写全部历史价。只用本次拉取
         # 窗口算 enriched 时, 拆分日前的分区停在未复权价, 日K 留下跳空。
-        local = _load_local_etf_daily(repo, frame_symbols)
+        need = [sym for sym in frame_symbols if sym in affected]
+        local = _load_local_etf_daily(repo, need) if need else pl.DataFrame()
+        recomputed.update(need)
         hist = local if not local.is_empty() else raw
         # ETF 使用复权和通用技术指标; 不传 instruments, 避免套用 A股涨跌停/连板逻辑。
         enriched = compute_enriched(hist, factors=batch_factors, instruments=None)
@@ -517,6 +602,8 @@ def sync_and_persist_etf_daily(
         on_chunk_done=on_chunk_done,
         persist_frame=_persist_etf_frame,
     )
+    if recomputed:
+        _record_applied_markers(repo.store.data_dir, factors, sorted(recomputed))
     if rows < 0:
         kline_sync._log_cap_unavailable("daily", "ETF 日K同步")
         return 0

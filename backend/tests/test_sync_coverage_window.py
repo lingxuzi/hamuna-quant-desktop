@@ -28,6 +28,7 @@ from app.services.sync_window import (
 )
 from app.services.sync_window import (
     daily_backfill_window,
+    incremental_daily_start,
     minute_backfill_trading_days,
     minute_needs_backfill,
 )
@@ -124,3 +125,25 @@ def test_minute_backfill_window_covers_today():
 @pytest.mark.parametrize("days", [_DAILY_MIN_YEARS, _MINUTE_BACKFILL_DAYS])
 def test_coverages_are_positive(days):
     assert days > 0
+
+
+# ── 指数/ETF 增量: 有历史就只续拉, 不为凑满 N 年重下整段 ──────────────
+def test_incremental_start_resumes_from_latest_when_history_short():
+    """本地只有 1 年 (不足 N 年): 续拉起点 = 本地最新日, 不是 N 年前。
+
+    重拉 N 年的代价是每天重下全市场分区 + 重算指标 —— 用户实测「增量补
+    ETF/指数日K很慢」正是这里, 已有历史不该再付一次。
+    """
+    earliest = TODAY - timedelta(days=365)
+    latest = TODAY - timedelta(days=1)
+
+    begin = incremental_daily_start(earliest, latest, TODAY)
+
+    assert begin.date() == latest
+
+
+def test_incremental_start_pulls_full_window_on_first_sync():
+    """首次同步 (无任何历史) 仍按 daily_backfill_window 拉满 N 年。"""
+    begin = incremental_daily_start(None, None, TODAY)
+
+    assert begin.date() == TARGET

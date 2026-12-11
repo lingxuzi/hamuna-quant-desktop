@@ -558,29 +558,64 @@ def test_realtime_gate_ignores_old_issues_beyond_window(tmp_path, monkeypatch):
     assert result["realtime_quotes_enabled"] is True
 
 
-def test_boot_check_launches_repair_within_window(tmp_path, monkeypatch):
+def test_boot_check_launches_repair_on_checksum_mismatch(tmp_path, monkeypatch):
+    """启动自检只比校验值: 本地记录的 sha256 与云端当前值不一致 → 创建修复。
+
+    盘中快照 (quote_ts) 的识别需要读数据, 启动时不再做 —— 那一步由管道运行时的
+    完整性自愈负责 (见下方管道自愈端到端用例)。
+    """
     from types import SimpleNamespace
 
-    from app.services import data_integrity
+    from app.services import data_integrity, partition_digests
 
-    # boot_integrity_check 用真实"今天" — 往回找最近工作日造盘中快照分区
     launched = []
     monkeypatch.setattr(
         data_integrity, "launch_integrity_repair",
         lambda state, day, reason, symbols=None: (launched.append(day) or ("job-x", True)),
     )
+    monkeypatch.setattr(data_integrity, "active_daily_tables", lambda: ("kline_daily",))
 
     real_today = datetime.now(CN_TZ).date()
     probe = _recent_trading_day_before(real_today)
     data_dir = tmp_path / "boot"
-    _write_daily_partition(data_dir, "kline_daily", probe, _ts_ms(probe, time(11, 58)))
-    _write_daily_partition(data_dir, "kline_daily", real_today, _ts_ms(real_today, time(10, 0)))
+    _write_daily_partition(data_dir, "kline_daily", probe, _ts_ms(probe, time(15, 0)))
+    monkeypatch.setattr(partition_digests, "recorded", lambda *a, **k: {probe.isoformat(): "old"})
+    monkeypatch.setattr(
+        data_integrity, "_upstream_digests",
+        lambda *a, **k: {probe.isoformat(): "new"},
+    )
 
     state = SimpleNamespace(
         repo=SimpleNamespace(store=SimpleNamespace(data_dir=data_dir)),
     )
     data_integrity.boot_integrity_check(state)
     assert launched == [probe]
+
+
+def test_boot_check_skips_when_no_checksum_source(tmp_path, monkeypatch):
+    """云端不可达且没有上次校验缓存 → 判不了, 不创建修复任务。"""
+    from types import SimpleNamespace
+
+    from app.services import data_integrity
+
+    launched = []
+    monkeypatch.setattr(
+        data_integrity, "launch_integrity_repair",
+        lambda state, day, reason, symbols=None: (launched.append(day) or ("job-x", True)),
+    )
+    monkeypatch.setattr(data_integrity, "active_daily_tables", lambda: ("kline_daily",))
+    monkeypatch.setattr(data_integrity, "_upstream_digests", lambda *a, **k: {})
+
+    real_today = datetime.now(CN_TZ).date()
+    probe = _recent_trading_day_before(real_today)
+    data_dir = tmp_path / "boot"
+    _write_daily_partition(data_dir, "kline_daily", probe, _ts_ms(probe, time(15, 0)))
+
+    state = SimpleNamespace(
+        repo=SimpleNamespace(store=SimpleNamespace(data_dir=data_dir)),
+    )
+    data_integrity.boot_integrity_check(state)
+    assert launched == []
 
 
 # ── 管道自愈端到端 (钩子3, 离线集成) ────────────────────────────────

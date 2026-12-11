@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures as _cf
+from datetime import datetime as _dt
 import logging
 
 from fastapi import APIRouter, HTTPException, Request
@@ -19,6 +20,7 @@ from app.services.pipeline_jobs import (
 )
 from app.services.sync_window import (
     daily_backfill_window,
+    incremental_daily_start,
     minute_backfill_trading_days,
     minute_needs_backfill,
 )
@@ -122,6 +124,40 @@ async def _submit_job(repo, quote_service, make_run, *, long_running: bool = Fal
 
     asyncio.create_task(task())
     return {"job_id": job_id, "reused": False}
+
+
+def _sync_etf_adj(repo, capset, progress) -> None:
+    """补齐 ETF 除权因子 (失败降级为忽略)。
+
+    日K 落盘时按因子算前复权, 因子文件缺失/落后会让复权价停在旧口径 ——
+    数据页单补 ETF 也必须带上这一步, 否则补出来的历史是未复权价。
+    """
+    from app.data_providers.capabilities import Cap
+    from app.market_time import cn_now, cn_today
+    from app.services import index_sync
+
+    if not capset.has(Cap.ADJ_FACTOR):
+        return
+    try:
+        inst = repo.get_etf_instruments()
+        if inst.is_empty() or "symbol" not in inst.columns:
+            return
+        symbols = sorted(set(inst["symbol"].to_list()))
+        if not symbols:
+            return
+        progress("sync_index", 15, "补齐 ETF 除权因子…")
+        history_start = daily_backfill_window(
+            *repo.daily_date_range("etf"), cn_today(),
+        )[0]
+        adj_path = repo.store.data_dir / "adj_factor_etf" / "all.parquet"
+        adj_start = index_sync.etf_adj_factor_window_start(adj_path, history_start)
+        index_sync.sync_etf_adj_factor(
+            symbols, repo, capset,
+            start_time=adj_start,
+            end_time=cn_now().replace(tzinfo=None),
+        )
+    except Exception as e:  # noqa: BLE001 — 因子失败不影响日K补齐
+        logger.warning("ETF adj_factor skipped: %s", e)
 
 
 @router.post("/adj-factor/run")
@@ -291,22 +327,37 @@ async def run_dataset_sync(dataset: str, request: Request) -> dict:
                 from app.services import index_sync
                 # 指数与 ETF 共用 index_instruments 维表, 先确保维表就绪
                 index_sync.sync_index_instruments(repo)
-                # 指数/ETF 也是日K, 与个股同一套「至少 5 年」窗口:
-                # 不足则从 5 年前补起, 已满足只续拉增量。
+                # 与每日管道同口径: 有历史就从最新日续拉, 首次同步才拉满 N 年。
+                # (以前这里固定用 daily_backfill_window —— 历史不足 5 年时每天
+                #  都把最多 5 年全市场重下一遍, 补一次 ETF/指数要按分钟计。)
                 lo, hi = repo.daily_date_range(dataset)
-                start, end = daily_backfill_window(lo, hi, cn_today())
+                start = incremental_daily_start(lo, hi, cn_today())
+                end = _dt.combine(cn_today(), _dt.max.time())
+
+                def _chunk(cur: int, tot: int) -> None:
+                    # 长同步期间阶段进度不能停在 20% 一动不动
+                    progress(
+                        "sync_index", 20 + int(70 * cur / tot) if tot else 90,
+                        f"{'指数' if dataset == 'index' else 'ETF'}日K 批次 {cur}/{tot}",
+                        stage_pct=int(100 * cur / tot) if tot else 100,
+                        skip_log=cur < tot,
+                    )
+
                 if dataset == "index":
                     progress("sync_index", 20, "补齐指数日K…")
                     rows = index_sync.sync_and_persist_index_daily(
                         repo, capset, start_date=start, end_date=end,
+                        on_chunk_done=_chunk,
                     )
                     _refresh_single_view(repo, "kline_index_daily")
                     _refresh_single_view(repo, "kline_index_enriched")
                 else:
                     index_sync.sync_etf_instruments(repo)
+                    _sync_etf_adj(repo, capset, progress)
                     progress("sync_index", 20, "补齐 ETF 日K…")
                     rows = index_sync.sync_and_persist_etf_daily(
                         repo, capset, start_date=start, end_date=end,
+                        on_chunk_done=_chunk,
                     )
                     # append_* 只写分区, 视图要单独刷 —— 不刷则 DuckDB 仍读旧分区清单
                     _refresh_single_view(repo, "kline_etf_daily")

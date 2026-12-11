@@ -43,6 +43,20 @@ def daily_backfill_window(
     return datetime.combine(begin, time.min), datetime.combine(today, time.max)
 
 
+def incremental_daily_start(
+    earliest: date | None, latest: date | None, today: date,
+) -> datetime:
+    """指数/ETF 日K续拉起点: 有历史就从最新日续拉, 不为「凑满 N 年」重下整段。
+
+    首次同步 (latest is None) 仍按 daily_backfill_window 拉满 N 年。
+    历史不足 N 年时向前扩历史属于显式回补: 每次增量都重拉最多 5 年全市场,
+    会让 ETF/指数日K同步每天多花数分钟 —— 而这段数据本地已经有了。
+    """
+    if latest is None:
+        return daily_backfill_window(earliest, latest, today)[0]
+    return datetime.combine(latest, time.min)
+
+
 def minute_needs_backfill(earliest: date | None, today: date) -> bool:
     """本地分钟历史不足源深度 → 向前扩展, 否则走常规增量。
 

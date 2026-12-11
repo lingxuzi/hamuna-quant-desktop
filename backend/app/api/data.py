@@ -171,6 +171,9 @@ _TABLE_TTLS = {
         "instruments", "financials",
     )
 }
+# 磁盘快照只在进程内首次请求时注入一次 (之后缓存自有新鲜度语义)
+_hydrated_from_snapshot = False
+
 _status_cache = DataStatusCache(
     {**_TABLE_TTLS, "storage": _SLOW_TTL, "last_runs": float("inf")}
 )
@@ -755,7 +758,37 @@ async def status(request: Request) -> dict:
         "instruments": _safe_aggregate_instruments,
         "financials": _safe_aggregate_financials,
     }
-    loaders = {name: lambda fetch=fetch: fetch(repo) for name, fetch in aggregates.items()}
+    from app.services import status_snapshot
+
+    # 慢统计走磁盘快照: 同一批分区文件的统计结果重启后可直接复用,
+    # 不必再为 2400 个分区逐个打开 parquet footer (单表 1~2 秒)。
+    slow = set(status_snapshot.DIRS)
+
+    def _persisted(name: str, fetch):
+        def run():
+            value = fetch(repo)
+            try:
+                status_snapshot.remember(repo.store.data_dir, name, value)
+            except Exception:  # noqa: BLE001 — 落盘失败只影响下次启动速度
+                logger.debug("remember status snapshot failed: %s", name, exc_info=True)
+            return value
+        return run
+
+    loaders = {
+        name: _persisted(name, fetch) if name in slow else (lambda fetch=fetch: fetch(repo))
+        for name, fetch in aggregates.items()
+    }
+    # 冷缓存 + 磁盘快照签名一致 → 首屏直接拿到上次的统计, 不再等一轮全表扫描
+    global _hydrated_from_snapshot
+    if not _hydrated_from_snapshot:
+        _hydrated_from_snapshot = True
+        try:
+            _status_cache.hydrate(
+                status_snapshot.usable(repo.store.data_dir, slow)
+            )
+        except Exception:  # noqa: BLE001 — 快照坏了不影响正常统计路径
+            logger.debug("hydrate status snapshot failed", exc_info=True)
+
     loaders["storage"] = lambda: _compute_storage(repo.store.data_dir)
     loaders["last_runs"] = _load_last_runs
     snapshot = _status_cache.snapshot(

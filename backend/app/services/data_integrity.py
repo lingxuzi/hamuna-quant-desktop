@@ -755,6 +755,7 @@ def describe_issues(issues: list[IntegrityIssue]) -> str:
         reason = {
             "snapshot": "停机前的盘中快照", "missing": "缺失",
             "corrupt": "文件损坏或为空", "invalid": "日K数值异常", "unconfirmed": "缺失待核实",
+            "checksum": "本地记录与云端校验值不一致",
         }.get(kind, "需要检查")
         parts.append(f"{labels.get(table, '日K')}：{day_text} 的数据为{reason}")
     return "；".join(parts)
@@ -883,6 +884,96 @@ def launch_integrity_repair(
     return job_id, True
 
 
+def checksum_boot_issues(
+    data_dir: Path,
+    *,
+    today: date | None = None,
+    lookback_days: int = SCAN_WINDOW_DAYS,
+    tables: Iterable[str] | None = None,
+) -> list[IntegrityIssue] | None:
+    """启动自检的廉价版: 只比校验值, 不读本地数据。
+
+    判据 (按可信度排序):
+      1. 云端有该日、本地没有 → missing (要补数据)
+      2. 本地记录了下载时的 sha256, 与云端当前值不同 → checksum (要重下)
+      3. 云端不可达 → 只信上次完整校验的 stat 指纹: 没变即认为完好;
+         变了/没记录属于「无法判定」, 不据此创建修复任务
+    返回 None = 云端与本地缓存都给不出结论 (首次运行 / 离线且从没校验过)。
+    """
+    data_dir = Path(data_dir)
+    today = today or datetime.now(CN_TZ).date()
+    window_start = today - timedelta(days=lookback_days)
+    selected = tuple(tables) if tables is not None else active_daily_tables()
+    digest_cache: dict[str, dict[str, str]] = {}
+    fingerprints = load_fingerprints(data_dir)
+    issues: list[IntegrityIssue] = []
+    decided = False
+
+    for table in selected:
+        dataset = _UPSTREAM_DATASET.get(table)
+        if not dataset:
+            continue
+        base = data_dir / table
+        existing: set[date] = set()
+        try:
+            with os.scandir(base) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.startswith("date="):
+                        continue
+                    try:
+                        existing.add(date.fromisoformat(name[5:]))
+                    except ValueError:
+                        continue
+        except OSError:
+            continue
+        if not existing or max(existing) < window_start:
+            continue  # 近期无活动: 不判定 (与完整性扫描同口径)
+        earliest = min(existing)
+
+        try:
+            from app.services.partition_digests import recorded
+
+            mine = recorded(data_dir, dataset)
+        except Exception:  # noqa: BLE001 — 读不到就当没记录过
+            mine = {}
+
+        upstream = _upstream_digests(data_dir, table, digest_cache)
+        if upstream:
+            decided = True
+            for day_iso, sha in upstream.items():
+                try:
+                    day = date.fromisoformat(str(day_iso)[:10])
+                except ValueError:
+                    continue
+                if day < window_start or day > today:
+                    continue
+                if day not in existing:
+                    if day >= earliest:
+                        issues.append(IntegrityIssue(
+                            day=day, table=table, kind="missing",
+                            reason="云端有、本地缺",
+                        ))
+                    continue
+                mine_sha = mine.get(day.isoformat())
+                if mine_sha and mine_sha != sha:
+                    issues.append(IntegrityIssue(
+                        day=day, table=table, kind="checksum",
+                        reason="本地记录与云端校验值不一致 (需重新下载)",
+                    ))
+                # 没记录过校验值: 无法证明坏 → 不报, 交给手动完整性校验
+            continue
+
+        # 云端不可达 — 用上次完整校验的 stat 指纹证明「自那以后没动过」
+        for day in sorted(d for d in existing if window_start <= d <= today):
+            key = f"{table}/{day.isoformat()}"
+            fingerprint = partition_fingerprint(base / f"date={day}")
+            if fingerprint and fingerprints.get(key, {}).get("quick") == fingerprint:
+                decided = True
+
+    return issues if decided else None
+
+
 def boot_integrity_check(app_state) -> None:
     """启动自检 (后台线程调用): 发现窗口内的坏数据自动创建修复任务。
 
@@ -892,13 +983,21 @@ def boot_integrity_check(app_state) -> None:
     repo = getattr(app_state, "repo", None)
     if repo is None:
         return
+    # 启动时只比校验值 (云端 sha256 / 本地记录的下载校验值 / 上次完整校验的
+    # stat 指纹), 不读本地 parquet —— 全量完整性扫描留给数据页的手动「校验」。
     try:
-        issues = [i for i in scan_recent_integrity(repo.store.data_dir) if i.table in active_daily_tables()]
+        issues = checksum_boot_issues(repo.store.data_dir)
     except Exception as e:  # noqa: BLE001
-        logger.warning("boot integrity scan failed: %s", e)
+        logger.warning("boot integrity check failed: %s", e)
+        return
+    if issues is None:
+        logger.info(
+            "boot integrity check: 云端与本地校验缓存都不可用, 跳过启动核对 "
+            "(需要时在数据页手动校验)"
+        )
         return
     if not issues:
-        logger.info("boot integrity check: 近 %d 个交易日数据完整", SCAN_WINDOW_DAYS)
+        logger.info("boot integrity check: 近 %d 个交易日校验值一致", SCAN_WINDOW_DAYS)
         return
     earliest = earliest_issue_day(issues)
     logger.warning("boot integrity check: %s (共 %d 个坏分区)", describe_issues(issues), len(issues))

@@ -125,6 +125,24 @@ def _fsync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
+def _replace_with_retry(source: Path, target: Path, *, attempts: int = 20) -> None:
+    """Windows 上 os.replace 可能因目标被短暂持有而失败 (杀毒扫描 / 读句柄)。
+
+    WinError 5 是典型的「共享冲突」瞬时错误: 稍等重试即可, 不该让整条同步
+    任务因为写一个标记文件而失败 (实测数据页补 ETF 就是这样挂的)。
+    """
+    delay = 0.02
+    for attempt in range(1, attempts + 1):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt == attempts:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 1.5, 0.3)
+
+
 def _write_marker(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
@@ -133,7 +151,7 @@ def _write_marker(path: Path, payload: dict[str, Any]) -> None:
             json.dump(payload, stream, separators=(",", ":"))
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        _replace_with_retry(temporary, path)
         _fsync_directory(path.parent)
     finally:
         temporary.unlink(missing_ok=True)

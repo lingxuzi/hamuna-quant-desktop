@@ -31,6 +31,20 @@ class DataStatusCache:
                 if discard_stale:
                     self._values[key] = None
 
+    def hydrate(self, values: dict[str, Any]) -> None:
+        """启动时注入上次落盘的统计 (签名已由调用方校验过)。
+
+        只填空位: 已经有值的键不覆盖 —— 进程内已经算过的新数据更可信。
+        """
+        with self._lock:
+            now = time.monotonic()
+            for key, value in values.items():
+                if key not in self._ttls or self._values[key] is not None:
+                    continue
+                self._versions[key] += 1
+                self._values[key] = value
+                self._expires[key] = now + self._ttls[key]
+
     def snapshot(
         self,
         loaders: dict[str, Callable[[], Any]],
@@ -68,6 +82,11 @@ class DataStatusCache:
                 logger.exception("unable to start data status refresh")
         return result
 
+    # 并发度上限: 每个聚合都要打开数千个 parquet footer, 串行跑是冷启动最大
+    # 的一块等待 (5 张慢表 12s)。仓库每条 SELECT 自带独立 cursor + 读信号量
+    # (TICK_DUCKDB_READ_CONCURRENCY, 默认 3), 3 路并发实测 12s → 4s。
+    _REFRESH_WORKERS = 3
+
     def _refresh(
         self,
         loaders: dict[str, Callable[[], Any]],
@@ -75,16 +94,35 @@ class DataStatusCache:
         is_busy: Callable[[], bool],
     ) -> None:
         fresh: dict[str, Any] = {}
+
+        def run(key: str) -> tuple[str, Any] | None:
+            # 同步/预热可能在请求返回后开始, 不再启动后续重统计。
+            if is_busy():
+                return None
+            try:
+                return key, loaders[key]()
+            except Exception:
+                # 保留旧统计, 后续请求可重试。
+                logger.exception("data status refresh failed: %s", key)
+                return None
+
+        keys = list(versions)
         try:
-            for key in versions:
-                # 同步/预热可能在请求返回后开始, 不再启动后续重统计。
-                if is_busy():
-                    break
-                try:
-                    fresh[key] = loaders[key]()
-                except Exception:
-                    # 保留旧统计, 后续请求可重试。
-                    logger.exception("data status refresh failed: %s", key)
+            if len(keys) <= 1:
+                for key in keys:
+                    got = run(key)
+                    if got is not None:
+                        fresh[got[0]] = got[1]
+            else:
+                from concurrent.futures import ThreadPoolExecutor
+
+                with ThreadPoolExecutor(
+                    max_workers=min(self._REFRESH_WORKERS, len(keys)),
+                    thread_name_prefix="status-stat",
+                ) as pool:
+                    for got in pool.map(run, keys):
+                        if got is not None:
+                            fresh[got[0]] = got[1]
         finally:
             with self._lock:
                 now = time.monotonic()

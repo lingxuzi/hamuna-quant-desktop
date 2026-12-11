@@ -30,6 +30,7 @@ from app.services import index_sync, instrument_sync, kline_sync, watchlist
 from app.services import preferences as _prefs
 from app.services.sync_window import (
     daily_backfill_window,
+    incremental_daily_start,
     minute_backfill_trading_days,
     minute_needs_backfill,
 )
@@ -592,9 +593,9 @@ def run_now(
                 elif index_stale_day is not None:
                     index_start = index_stale_day
                 else:
-                    index_start = daily_backfill_window(
+                    index_start = incremental_daily_start(
                         *repo.daily_date_range("index"), today,
-                    )[0].date()
+                    ).date()
 
                 def _index_chunk(cur: int, tot: int) -> None:
                     emit("sync_index", 88, f"指数日K批次 {cur}/{tot}",
@@ -652,9 +653,9 @@ def run_now(
                 elif etf_stale_day is not None:
                     etf_start = etf_stale_day
                 else:
-                    etf_start = daily_backfill_window(
+                    etf_start = incremental_daily_start(
                         *repo.daily_date_range("etf"), today,
-                    )[0].date()
+                    ).date()
 
                 def _etf_chunk(cur: int, tot: int) -> None:
                     emit("sync_index", 88, f"ETF 日K批次 {cur}/{tot}",

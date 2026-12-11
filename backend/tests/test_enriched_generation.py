@@ -12,6 +12,7 @@ import polars as pl
 import pytest
 
 from app.backtest.engine import BacktestEngine, PanelCache
+from app.data_providers.repository import DataStore, KlineRepository
 from app.enriched_generation import (
     CLAIM_STALE_SECONDS,
     EnrichedGenerationUnavailableError,
@@ -20,7 +21,6 @@ from app.enriched_generation import (
     get_enriched_generation,
     recover_stale_publications,
 )
-from app.data_providers.repository import DataStore, KlineRepository
 
 
 def _frame(value: float = 10.0) -> pl.DataFrame:
@@ -694,3 +694,42 @@ def test_run_pipeline_abandons_claim_after_partial_write(tmp_path, monkeypatch) 
     assert get_enriched_generation(tmp_path, "stock") == json.loads(
         (tmp_path / ".matrix_generation_stock.json").read_text()
     )["generation"]
+
+
+def test_marker_write_retries_transient_permission_error(tmp_path, monkeypatch):
+    """Windows 上 os.replace 撞到共享冲突 (WinError 5) 时重试, 不让同步任务失败。
+
+    实测: 数据页补 ETF 时写 .matrix_generation_etf.json 被瞬时占用, 整个补齐
+    任务直接挂掉 —— 这种瞬时锁只需要等几毫秒。
+    """
+    from app import enriched_generation as eg
+
+    real_replace = os.replace
+    calls = {"n": 0}
+
+    def flaky(src, dst):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise PermissionError(13, "拒绝访问")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(eg.os, "replace", flaky)
+    target = tmp_path / ".matrix_generation_stock.json"
+
+    eg._write_marker(target, {"state": "ready", "generation": 1})
+
+    assert calls["n"] == 3
+    assert json.loads(target.read_text())["generation"] == 1
+
+
+def test_marker_write_gives_up_after_attempts(tmp_path, monkeypatch):
+    """持续被占用 (不是瞬时) 仍要抛错, 并清掉临时文件。"""
+    from app import enriched_generation as eg
+
+    monkeypatch.setattr(eg.os, "replace", lambda src, dst: (_ for _ in ()).throw(PermissionError(13, "拒绝访问")))
+    target = tmp_path / ".matrix_generation_stock.json"
+
+    with pytest.raises(PermissionError):
+        eg._replace_with_retry(tmp_path / "a.tmp", target, attempts=3)
+
+    assert not list(tmp_path.glob("a.tmp"))
