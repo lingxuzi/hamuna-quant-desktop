@@ -74,6 +74,7 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
   const [error, setError] = useState('')
   const [sweepMode, setSweepMode] = useState<'robust' | 'walkforward' | null>(null)
   const [evidenceOpen, setEvidenceOpen] = useState(false)
+  const [symbolsOpen, setSymbolsOpen] = useState(false)
 
   const task = backtestTask.useTask()
   // 当前任务跑的是哪个策略: 任务结果属于它, 不属于别人 —— 切策略后不能拿
@@ -304,6 +305,11 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
                 核查报告
               </button>
             )}
+            {!!result?.per_symbol_stats?.length && (
+              <button className="link-btn" onClick={() => setSymbolsOpen(true)}>
+                分标的统计
+              </button>
+            )}
             {/* 看回测结果时最常接的动作就是「改一改再跑」，入口放这里而不是回顶部栏 */}
             {selected && (
               <button
@@ -440,6 +446,10 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
       {evidenceOpen && result && (
         <EvidenceDialog runId={result.run_id} onClose={() => setEvidenceOpen(false)} />
       )}
+
+      {symbolsOpen && result && (
+        <SymbolsDialog result={result} onClose={() => setSymbolsOpen(false)} />
+      )}
     </div>
   )
 }
@@ -514,19 +524,32 @@ function ChartBlock({
  */
 function StatsBlock({ result }: { result: StrategyBacktestResult | null }) {
   const s = result?.stats ?? {}
+  // 老结果 (后端补基准统计之前存的) 没有 benchmark_return/excess —— 用曲线现算,
+  // 免得历史回测打开后这两格永远是「—」
+  const benchCloses = (result?.benchmark_curve ?? [])
+    .map((b) => b.close)
+    .filter((c): c is number => typeof c === 'number' && c > 0)
+  const benchFromCurve =
+    benchCloses.length >= 2 ? benchCloses[benchCloses.length - 1] / benchCloses[0] - 1 : undefined
+  const benchReturn = s.benchmark_return ?? benchFromCurve
+  const excess =
+    s.excess ??
+    (typeof s.total_return === 'number' && typeof benchReturn === 'number'
+      ? s.total_return - benchReturn
+      : undefined)
   const items: { label: string; value: string; cls?: string }[] = [
     { label: '累计收益', value: pct(s.total_return), cls: tone(s.total_return) },
     { label: '年化', value: pct(s.annual_return), cls: tone(s.annual_return) },
-    { label: '平均收益', value: pct(s.avg_return), cls: tone(s.avg_return) },
-    { label: '中位数', value: pct(s.median_return), cls: tone(s.median_return) },
+    { label: '平均收益', value: pct(s.avg_return ?? s.avg_pnl), cls: tone(s.avg_return ?? s.avg_pnl) },
+    { label: '中位数', value: pct(s.median_return ?? s.median_pnl), cls: tone(s.median_return ?? s.median_pnl) },
     { label: '胜率', value: rawPct(s.win_rate) },
     { label: '盈亏比', value: fixed(s.profit_factor, 2) },
     { label: '夏普', value: fixed(s.sharpe, 2) },
     { label: '索提诺', value: fixed(s.sortino, 2) },
     { label: '最大回撤', value: rawPct(s.max_drawdown), cls: 'dn' },
-    { label: '超额(vs基准)', value: pct(s.excess), cls: tone(s.excess) },
+    { label: '超额(vs基准)', value: pct(excess), cls: tone(excess) },
     { label: '最终权益', value: int(s.final_equity) },
-    { label: '平均持仓天数', value: fixed(s.avg_duration, 1) },
+    { label: '平均持仓天数', value: fixed(s.avg_duration ?? s.avg_holding_days, 1) },
     { label: '交易笔数', value: int(s.n_trades) },
   ].map((it) => ({
     // 空态的值是「—」。最大回撤的 cls 恒为 dn，会把这条破折号染成绿色，
@@ -540,7 +563,7 @@ function StatsBlock({ result }: { result: StrategyBacktestResult | null }) {
     { label: '日均候选', value: fixed(s.avg_daily_candidates, 1) },
     { label: '最佳', value: pct(s.best) },
     { label: '最差', value: pct(s.worst) },
-    { label: '基准(上证)', value: pct(s.benchmark_return) },
+    { label: '基准(上证)', value: pct(benchReturn) },
   ]
   return (
     <>
@@ -568,8 +591,46 @@ function totalTrades(result: StrategyBacktestResult): number {
   return result.stats.n_trades ?? result.trades.length
 }
 
+/** 交易明细表 —— 内嵌面板与「查看全部」弹窗共用同一份列定义 */
+function TradeRows({ rows }: { rows: StrategyBacktestResult['trades'] }) {
+  return (
+    <table>
+      <thead>
+        <tr>
+          <th style={{ width: 96 }}>代码</th>
+          <th>名称</th>
+          <th className="r">开仓</th>
+          <th className="r">平仓</th>
+          <th className="r">持仓</th>
+          <th className="r">收益率</th>
+          <th>离场原因</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((t, i) => (
+          <tr key={`${t.symbol}-${t.entry_date}-${i}`}>
+            <td className="num">{t.symbol}</td>
+            <td>{t.name ?? '—'}</td>
+            <td className="r num">{t.entry_date}</td>
+            <td className="r num">{t.exit_date}</td>
+            <td className="r num">{t.duration} 天</td>
+            <td className={'r num ' + tone(t.pnl_pct)}>{pct(t.pnl_pct)}</td>
+            <td className="dim">{reasonText(t.exit_reason)}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  )
+}
+
+/** 面板里只放最近这么多笔 —— 几千行铺在页面上既卡又没人往下翻 */
+const TRADES_INLINE = 200
+
 function TradesBlock({ result }: { result: StrategyBacktestResult | null }) {
-  const rows = result ? [...result.trades].reverse() : []
+  const [allOpen, setAllOpen] = useState(false)
+  const all = result ? [...result.trades].reverse() : []
+  const rows = all.slice(0, TRADES_INLINE)
+  const hidden = all.length - rows.length
   return (
     <div className="trades">
       <div className="trades-head">
@@ -577,39 +638,106 @@ function TradesBlock({ result }: { result: StrategyBacktestResult | null }) {
         <span className="num dim">
           {result ? `${totalTrades(result)} 笔` : '—'}
         </span>
+        {hidden > 0 && result && (
+          <button className="link-btn" onClick={() => setAllOpen(true)}>
+            查看全部（{totalTrades(result)}）
+          </button>
+        )}
       </div>
       <div className="trades-scroll">
-        <table>
-          <thead>
-            <tr>
-              <th style={{ width: 96 }}>代码</th>
-              <th>名称</th>
-              <th className="r">开仓</th>
-              <th className="r">平仓</th>
-              <th className="r">持仓</th>
-              <th className="r">收益率</th>
-              <th>离场原因</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((t, i) => (
-              <tr key={`${t.symbol}-${t.entry_date}-${i}`}>
-                <td className="num">{t.symbol}</td>
-                <td>{t.name ?? '—'}</td>
-                <td className="r num">{t.entry_date}</td>
-                <td className="r num">{t.exit_date}</td>
-                <td className="r num">{t.duration} 天</td>
-                <td className={'r num ' + tone(t.pnl_pct)}>{pct(t.pnl_pct)}</td>
-                <td className="dim">{reasonText(t.exit_reason)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <TradeRows rows={rows} />
         {!rows.length && (
           <div className="pane-empty">{result ? '本次回测没有产生交易' : '运行回测后显示交易明细'}</div>
         )}
       </div>
+
+      {allOpen && result && (
+        <Modal
+          title={`交易明细 · 全部 ${totalTrades(result)} 笔`}
+          width={980}
+          onClose={() => setAllOpen(false)}
+          footer={
+            <>
+              <span className="dim" style={{ fontSize: 11 }}>
+                按时间倒序（最近的在前）
+              </span>
+              <div className="spacer" />
+              <button className="btn" onClick={() => setAllOpen(false)}>
+                关闭
+              </button>
+            </>
+          }
+        >
+          <div className="trades-all">
+            <TradeRows rows={all} />
+          </div>
+        </Modal>
+      )}
     </div>
+  )
+}
+
+/**
+ * 分标的统计 —— 后端在每次回测里算好了 per_symbol_stats，这里只展示。
+ *
+ * 按收益率降序：一眼看出钱是哪些票赚的、又是哪些票亏的；同一标的笔数少时
+ * 单笔大赚会把排名顶上去，所以笔数也一起列出来，避免误读。
+ */
+function SymbolsDialog({
+  result,
+  onClose,
+}: {
+  result: StrategyBacktestResult
+  onClose: () => void
+}) {
+  const rows = [...(result.per_symbol_stats ?? [])].sort(
+    (a, b) => b.total_return - a.total_return,
+  )
+  return (
+    <Modal
+      title={`分标的统计 · ${rows.length} 只`}
+      width={820}
+      onClose={onClose}
+      footer={
+        <>
+          <span className="dim" style={{ fontSize: 11 }}>
+            按累计收益率降序
+          </span>
+          <div className="spacer" />
+          <button className="btn" onClick={onClose}>
+            关闭
+          </button>
+        </>
+      }
+    >
+      <div className="trades-all">
+        <table>
+          <thead>
+            <tr>
+              <th style={{ width: 110 }}>代码</th>
+              <th className="r">笔数</th>
+              <th className="r">累计收益</th>
+              <th className="r">胜率</th>
+              <th className="r">最佳</th>
+              <th className="r">最差</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((p) => (
+              <tr key={p.symbol}>
+                <td className="num">{p.symbol}</td>
+                <td className="r num">{p.n_trades}</td>
+                <td className={'r num ' + tone(p.total_return)}>{pct(p.total_return)}</td>
+                <td className="r num">{rawPct(p.win_rate)}</td>
+                <td className={'r num ' + tone(p.best)}>{pct(p.best)}</td>
+                <td className={'r num ' + tone(p.worst)}>{pct(p.worst)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {!rows.length && <div className="pane-empty">本次回测没有分标的统计</div>}
+      </div>
+    </Modal>
   )
 }
 

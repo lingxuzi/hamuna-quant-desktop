@@ -3464,6 +3464,11 @@ class BacktestEngine:
             "profit_factor": round(float(profit_factor), 2) if np.isfinite(profit_factor) else None,
             "n_trades": n_trades,
             "avg_pnl": round(float(np.mean(pnls)), 4),
+            # 别名字段: 阈值/面板按 avg_return 这一套读 (候选分析路径同口径),
+            # 两套键都发, 免得前端要按路径猜字段名
+            "avg_return": round(float(np.mean(pnls)), 4) if len(pnls) else 0.0,
+            "median_return": round(float(np.median(pnls)), 4) if len(pnls) else 0.0,
+            "avg_duration": round(float(np.mean(durations)), 1) if len(durations) else 0.0,
             "avg_win": round(avg_win, 4),
             "avg_loss": round(avg_loss, 4),
             **BacktestEngine._per_trade_block(pnls, durations),
@@ -3711,6 +3716,10 @@ class BacktestEngine:
             "profit_factor": round(float(avg_win / avg_loss), 2) if avg_loss > 0 else None,
             "n_trades": len(trades),
             "avg_pnl": round(float(np.mean(pnls)), 4) if len(pnls) else 0.0,
+            # 与 simulate() 同口径的别名 (见上)
+            "avg_return": round(float(np.mean(pnls)), 4) if len(pnls) else 0.0,
+            "median_return": round(float(np.median(pnls)), 4) if len(pnls) else 0.0,
+            "avg_duration": round(float(np.mean(durations)), 1) if len(durations) else 0.0,
             "avg_win": round(avg_win, 4),
             "avg_loss": round(avg_loss, 4),
             **BacktestEngine._per_trade_block(pnls, durations),

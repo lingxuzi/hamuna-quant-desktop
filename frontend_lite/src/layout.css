@@ -602,6 +602,22 @@
   flex: 1;
 }
 
+/* 「查看全部」弹窗里的交易明细: 自己滚, 表头吸顶 */
+.trades-all {
+  max-height: min(62vh, 620px);
+  overflow: auto;
+}
+.trades-all table {
+  width: 100%;
+  border-collapse: collapse;
+}
+.trades-all thead th {
+  position: sticky;
+  top: 0;
+  background: var(--panel);
+  z-index: 1;
+}
+
 /* 交易明细 */
 .trades {
   flex: 0 0 216px;

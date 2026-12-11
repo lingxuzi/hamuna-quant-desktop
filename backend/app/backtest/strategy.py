@@ -867,6 +867,25 @@ class PreparedPanelBacktest:
     sim_encoding: PanelMatrixEncoding | None = None
 
 
+def _attach_benchmark_stats(stats: dict, benchmark_curve: list[dict]) -> dict:
+    """把基准收益与超额并进 stats。
+
+    引擎的 _calc_stats 只管策略自身; 基准曲线是服务层拿到的, 之前只有
+    候选分析路径算过 benchmark_return/excess —— 正式回测的 stats 里没有这两个键,
+    面板就永远显示「—」。
+    """
+    closes = [b.get("close") for b in benchmark_curve if b.get("close")]
+    if len(closes) < 2 or closes[0] <= 0:
+        return stats
+    benchmark_return = closes[-1] / closes[0] - 1
+    total = stats.get("total_return")
+    merged = dict(stats)
+    merged["benchmark_return"] = round(float(benchmark_return), 4)
+    if isinstance(total, (int, float)):
+        merged["excess"] = round(float(total - benchmark_return), 4)
+    return merged
+
+
 class StrategyBacktestService:
     def __init__(
         self,
@@ -2123,7 +2142,9 @@ class StrategyBacktestService:
             ),
         } if result_policy.include_strategy_info else {}
 
-        selected_stats = result_policy.select_stats(result.stats)
+        selected_stats = _attach_benchmark_stats(
+            result_policy.select_stats(result.stats), benchmark_curve
+        )
 
         # 因子归因 (fail-open): 快照与成交按信号日关联, 失败只记日志不影响结果
         factor_attribution = None
@@ -2442,7 +2463,9 @@ class StrategyBacktestService:
             if trigger:
                 trade["entry_date"] = f"{entry_text[:10]} {trigger}"
 
-        selected_stats = result_policy.select_stats(result.stats)
+        selected_stats = _attach_benchmark_stats(
+            result_policy.select_stats(result.stats), benchmark_curve
+        )
         elapsed = (time.perf_counter() - t0) * 1000
         return StrategyBacktestResult(
             run_id=run_id,
