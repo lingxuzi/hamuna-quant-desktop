@@ -9,6 +9,11 @@
  * 排除 ST 与次新）。用户要改就在策略设置里改，不在这里再开一套输入。
  */
 import type { ExecutionBackend } from './api'
+import {
+  basicFilterPython,
+  loadDefaultBasicFilter,
+  type DefaultStrategyBasicFilter,
+} from './basicFilterDefaults'
 
 /** 写代码时的后端（必须有骨架）。auto_qmt 只在 AI 弹窗里选，编辑器不落地成代码。 */
 export type LiteBackend = Extract<ExecutionBackend, 'polars_expr' | 'matrix_native'>
@@ -26,12 +31,9 @@ export const AI_BACKENDS: readonly { value: AiBackend; label: string; hint: stri
   ...LITE_BACKENDS,
 ]
 
-const BASIC_FILTER = `        "price_min": 3, "price_max": 200,
-        "market_cap_min": None,
-        "float_cap_min": None, "float_cap_max": None,
-        "amount_min": 50000000.0, "amount_max": None,
-        "turnover_min": None, "turnover_max": None,
-        "exclude_st": True, "exclude_new_days": 30,`
+// 骨架里的 basic_filter 由默认基础参数生成 (见 basicFilterDefaults), 不在模板里
+// 写死 —— 用户在设置里改过默认参数后, 新骨架要跟着变。
+const BASIC_FILTER_PLACEHOLDER = '__BASIC_FILTER__' 
 
 const POLARS_TEMPLATE = `"""一句话说明策略逻辑"""
 
@@ -45,7 +47,7 @@ META = {
     "asset_types": ["stock"],
     "timeframes": ["1d"],
     "basic_filter": {
-${BASIC_FILTER}
+${BASIC_FILTER_PLACEHOLDER}
     },
     "params": [],
     "scoring": {},
@@ -88,7 +90,7 @@ META = {
     "asset_types": ["stock"],
     "timeframes": ["1d"],
     "basic_filter": {
-${BASIC_FILTER}
+${BASIC_FILTER_PLACEHOLDER}
     },
     "params": [],
     "scoring": {},
@@ -126,13 +128,41 @@ const TEMPLATES: Record<LiteBackend, string> = {
 }
 
 /** 后端 → 骨架。换后端时用它整份替换未改过的代码。 */
-export function templateFor(backend: LiteBackend): string {
-  return TEMPLATES[backend]
+/** 把默认基础参数填进骨架的 basic_filter 段 */
+export function applyBasicFilter(
+  code: string,
+  bf: DefaultStrategyBasicFilter = loadDefaultBasicFilter(),
+): string {
+  return code.split(BASIC_FILTER_PLACEHOLDER).join(basicFilterPython(bf))
 }
 
-/** 是否仍是某份原样骨架（用户没动过）—— 只有这种情况换后端才敢整份替换 */
+export function templateFor(
+  backend: LiteBackend,
+  bf: DefaultStrategyBasicFilter = loadDefaultBasicFilter(),
+): string {
+  return applyBasicFilter(TEMPLATES[backend], bf)
+}
+
+/**
+ * 是否仍是某份原样骨架（用户没动过）—— 只有这种情况换后端才敢整份替换。
+ * 基础参数会随用户设置变化，比较时把它整段抹掉，只比骨架本身。
+ */
 export function isPristineTemplate(code: string): boolean {
-  return Object.values(TEMPLATES).includes(code)
+  return Object.values(TEMPLATES).map(normalize).includes(normalize(code))
+}
+
+const BASIC_FILTER_LINE =
+  /^\s*"(price_min|price_max|market_cap_min|market_cap_max|float_cap_min|float_cap_max|amount_min|amount_max|turnover_min|turnover_max|exclude_st|exclude_new_days)":.*$/gm
+
+function normalize(code: string): string {
+  // 模板字面量保留了源文件的 CRLF, 而运行时填进去的行是 LF —— 先统一换行,
+  // 否则「骨架 vs 已填参数」只差一个回车就判不出是同一份骨架。
+  return code
+    .replace(/\r\n/g, '\n')
+    .replace(BASIC_FILTER_LINE, '')
+    .replace(BASIC_FILTER_PLACEHOLDER, '')
+    // 删完参数字段会留下连续空行, 折叠成一行 —— 模板里原来就只有一个占位行
+    .replace(/\n{2,}/g, '\n')
 }
 
 /** 把 META 里的 id / name 换成用户当前填的值，避免两份真相 */

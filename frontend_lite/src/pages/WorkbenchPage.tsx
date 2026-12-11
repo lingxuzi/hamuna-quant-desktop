@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
+import { useSearchParams } from 'react-router-dom'
+import type { TerminalTabKey } from '../lib/terminalTabs'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { TopBar } from '../components/TopBar'
 import { Loading } from '../components/Loading'
@@ -40,7 +41,10 @@ function tenYearsAgo(todayStr: string): string {
 const TODAY = today()
 const DEFAULT_START = tenYearsAgo(TODAY)
 
-export function WorkbenchPage() {
+export function WorkbenchPage({ embedded = false, onSwitch }: {
+  embedded?: boolean
+  onSwitch?: (tab: TerminalTabKey, extra?: Record<string, string>) => void
+} = {}) {
   const qc = useQueryClient()
   // 编辑器保存后带 ?select=<id> 回来，直接把刚写的策略选中，省得在列表里找
   const [query, setQuery] = useSearchParams()
@@ -228,7 +232,7 @@ export function WorkbenchPage() {
 
   return (
     <div className="terminal">
-      <TopBar />
+      {embedded ? null : <TopBar />}
       <main className="wb">
         {/* ── 左：策略 ── */}
         <section className="pane">
@@ -302,9 +306,12 @@ export function WorkbenchPage() {
             )}
             {/* 看回测结果时最常接的动作就是「改一改再跑」，入口放这里而不是回顶部栏 */}
             {selected && (
-              <Link className="link-btn" to={'/editor?id=' + selected.id}>
+              <button
+                className="link-btn"
+                onClick={() => onSwitch?.('strategies', { id: selected.id })}
+              >
                 编辑代码
-              </Link>
+              </button>
             )}
           </div>
 
@@ -501,14 +508,25 @@ function ChartBlock({
   )
 }
 
+/**
+ * 评估面板 —— 字段与完整版 (pages/backtest/StrategyBacktest.tsx) 同口径:
+ * 引擎产的 stats 一样, 这里只是把同一组字段都摆出来, 不做精简。
+ */
 function StatsBlock({ result }: { result: StrategyBacktestResult | null }) {
   const s = result?.stats ?? {}
   const items: { label: string; value: string; cls?: string }[] = [
     { label: '累计收益', value: pct(s.total_return), cls: tone(s.total_return) },
     { label: '年化', value: pct(s.annual_return), cls: tone(s.annual_return) },
-    { label: '最大回撤', value: rawPct(s.max_drawdown), cls: 'dn' },
+    { label: '平均收益', value: pct(s.avg_return), cls: tone(s.avg_return) },
+    { label: '中位数', value: pct(s.median_return), cls: tone(s.median_return) },
+    { label: '胜率', value: rawPct(s.win_rate) },
+    { label: '盈亏比', value: fixed(s.profit_factor, 2) },
     { label: '夏普', value: fixed(s.sharpe, 2) },
-    { label: '胜率', value: rawPct(s.win_rate), cls: '' },
+    { label: '索提诺', value: fixed(s.sortino, 2) },
+    { label: '最大回撤', value: rawPct(s.max_drawdown), cls: 'dn' },
+    { label: '超额(vs基准)', value: pct(s.excess), cls: tone(s.excess) },
+    { label: '最终权益', value: int(s.final_equity) },
+    { label: '平均持仓天数', value: fixed(s.avg_duration, 1) },
     { label: '交易笔数', value: int(s.n_trades) },
   ].map((it) => ({
     // 空态的值是「—」。最大回撤的 cls 恒为 dn，会把这条破折号染成绿色，
@@ -516,33 +534,48 @@ function StatsBlock({ result }: { result: StrategyBacktestResult | null }) {
     ...it,
     cls: it.value === '—' ? '' : it.cls,
   }))
+  const extra: { label: string; value: string }[] = [
+    { label: '候选样本', value: int(s.n_candidates) },
+    { label: '信号天数', value: int(s.n_days) },
+    { label: '日均候选', value: fixed(s.avg_daily_candidates, 1) },
+    { label: '最佳', value: pct(s.best) },
+    { label: '最差', value: pct(s.worst) },
+    { label: '基准(上证)', value: pct(s.benchmark_return) },
+  ]
   return (
-    <div className="kpis">
-      {items.map((it) => (
-        <div className="kpi" key={it.label}>
-          <label>{it.label}</label>
-          <b className={'num ' + (it.cls ?? '')}>{it.value}</b>
-        </div>
-      ))}
-    </div>
+    <>
+      <div className="kpis">
+        {items.map((it) => (
+          <div className="kpi" key={it.label}>
+            <label>{it.label}</label>
+            <b className={'num ' + (it.cls ?? '')}>{it.value}</b>
+          </div>
+        ))}
+      </div>
+      <div className="stats-extra">
+        {extra.map((it) => (
+          <span key={it.label}>
+            {it.label} <b className="num">{it.value}</b>
+          </span>
+        ))}
+      </div>
+    </>
   )
 }
 
-/** 成交总笔数: 精简版结果只带最近 200 笔, 总数在 stats.n_trades 里。 */
+/** 成交总笔数: 以引擎产出的计数为准 (与完整版同口径)。 */
 function totalTrades(result: StrategyBacktestResult): number {
   return result.stats.n_trades ?? result.trades.length
 }
 
 function TradesBlock({ result }: { result: StrategyBacktestResult | null }) {
-  const rows = result ? [...result.trades].reverse().slice(0, 200) : []
+  const rows = result ? [...result.trades].reverse() : []
   return (
     <div className="trades">
       <div className="trades-head">
         <span>交易明细</span>
         <span className="num dim">
-          {result
-            ? `${totalTrades(result)} 笔${totalTrades(result) > rows.length ? ' · 最近 200' : ''}`
-            : '—'}
+          {result ? `${totalTrades(result)} 笔` : '—'}
         </span>
       </div>
       <div className="trades-scroll">

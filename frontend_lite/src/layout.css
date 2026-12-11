@@ -426,6 +426,182 @@
   white-space: nowrap;
 }
 
+/* 评估面板的补充行 (样本量/信号天数/最佳最差/基准) —— 与完整版同一组字段 */
+.stats-extra {
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 18px;
+  padding: 8px 16px;
+  font-size: 11.5px;
+  color: var(--tx-3);
+  border-bottom: var(--hair);
+}
+.stats-extra b {
+  color: var(--tx-1);
+  font-weight: 500;
+}
+
+/* 统一工作台: 顶栏 + 标签 + 面板 (回测/策略库/编辑器/选股 同一页) */
+.terminal {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.terminal-tabs {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 2px;
+  padding: 0 12px;
+  border-bottom: var(--hair);
+}
+.terminal-tab {
+  appearance: none;
+  border: none;
+  background: none;
+  color: var(--tx-3);
+  font: inherit;
+  font-size: 12px;
+  letter-spacing: 0.06em;
+  padding: 8px 14px;
+  cursor: pointer;
+  border-bottom: 2px solid transparent;
+}
+.terminal-tab:hover {
+  color: var(--tx-1);
+}
+.terminal-tab.on {
+  color: var(--tx-1);
+  border-bottom-color: var(--accent);
+}
+.terminal-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+/* 策略工作台: 左栏全库策略, 右栏代码 (策略库 + 编辑器合并) */
+.studio {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  /* 左栏宽度由页面写进 --rail (拖拽/折叠), 中间 5px 是分隔条 */
+  grid-template-columns: var(--rail, 300px) 5px minmax(0, 1fr);
+  position: relative;
+}
+.studio.rail-collapsed {
+  grid-template-columns: minmax(0, 1fr);
+}
+.studio.rail-collapsed > .pane,
+.studio.rail-collapsed > .studio-split {
+  display: none;
+}
+.studio-split {
+  cursor: col-resize;
+  background: var(--line);
+  opacity: 0.5;
+  touch-action: none;
+}
+.studio-split:hover,
+.studio-split:active {
+  opacity: 1;
+  background: var(--accent);
+}
+.rail-toggle {
+  margin-left: auto;
+  font-size: 11px;
+}
+/* 收起后的展开把手: 贴左下角, 不压正文 (左中位置会盖住编辑器的元信息表单) */
+.rail-expand {
+  position: absolute;
+  left: 0;
+  bottom: 34px;
+  z-index: 5;
+  padding: 6px 10px;
+  font-size: 11px;
+  color: var(--tx-2);
+  background: var(--panel);
+  border: var(--hair);
+  border-left: none;
+  border-bottom-right-radius: var(--radius);
+  cursor: pointer;
+}
+.rail-expand:hover {
+  color: var(--tx-1);
+  border-color: var(--accent);
+}
+.studio-code {
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* 左栏窄: 分类段收窄内边距, 六个标签不截断 (220px 也能放下) */
+.studio .seg {
+  margin: 0 12px 8px;
+}
+.studio .seg-item {
+  padding: 0 6px;
+  font-size: 11px;
+}
+.studio-search {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 8px;
+  padding: 8px 12px;
+  align-items: center;
+}
+.studio-search .search {
+  flex: 1;
+  min-width: 0;
+}
+/* 批量删除: 勾选框在列表项左侧, 名字与元信息缩进对齐 (不可删的项留占位) */
+.studio .strat-item {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 6px;
+  align-items: start;
+}
+.studio .strat-item > .strat-check,
+.studio .strat-item > .strat-check-placeholder {
+  grid-row: 1 / span 2;
+  margin-top: 2px;
+}
+.studio .strat-item > .strat-name,
+.studio .strat-item > .strat-meta {
+  grid-column: 2;
+}
+.studio .strat-item.checked {
+  background: var(--bg-3);
+}
+.studio .pane-head .strat-check {
+  margin-right: 2px;
+}
+
+/* 列表项里的「AI 优化」: 小按钮, 靠右, 和元信息同一行 */
+.strat-ai {
+  margin-left: auto;
+  border: 0;
+  background: none;
+  padding: 0;
+  font: inherit;
+  font-size: 11px;
+  color: var(--accent);
+  cursor: pointer;
+}
+.strat-ai:hover {
+  text-decoration: underline;
+}
+.studio-foot-row {
+  display: flex;
+  gap: 8px;
+}
+.studio-foot-row .btn {
+  flex: 1;
+}
+
 /* 交易明细 */
 .trades {
   flex: 0 0 216px;
@@ -2517,6 +2693,117 @@ tr.skeleton-row td {
 .ai-dlg.form > .fld.col label {
   flex: 0 0 auto;
 }
+/* 基础参数表单 (设置页 / 新建弹窗共用): 标签 + 最小值 ~ 最大值 + 单位 */
+.bf-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.bf-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.bf-row > label:first-child {
+  width: 64px;
+  flex: 0 0 auto;
+  font-size: 12px;
+  color: var(--tx-3);
+}
+.bf-row .input {
+  width: 96px;
+}
+.bf-dash,
+.bf-unit {
+  color: var(--tx-3);
+  font-size: 12px;
+}
+.bf-check {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--tx-2);
+}
+.bf-check .bf-days {
+  width: 56px;
+}
+
+/* 编辑器左栏: 这条策略自己的基础参数 (折叠区, 改动直接写回代码) */
+.probe-bf {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: var(--hair);
+}
+.probe-bf-head {
+  background: none;
+  border: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  width: 100%;
+  text-align: left;
+}
+.probe-bf .bf-form {
+  margin-top: 8px;
+}
+.probe-bf .bf-row > label:first-child {
+  width: 56px;
+}
+.probe-bf .bf-row .input {
+  width: 68px;
+}
+
+/* 弹窗里的基础参数开合区 */
+.ai-bf {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 0 12px;
+  margin-bottom: 8px;
+  border-bottom: var(--hair);
+}
+.ai-bf > .dim {
+  font-size: 11px;
+  color: var(--tx-3);
+}
+
+/* 左栏排序下拉: 跟表头同高, 不抢「收起」的位置 */
+.bf-sort {
+  height: 22px;
+  padding: 0 4px;
+  font-size: 11px;
+  margin-left: auto;
+}
+
+/* 方向: 做多 / 做空 两个小按钮 */
+.ai-direction {
+  display: flex;
+  gap: 8px;
+}
+
+/* 新建策略弹窗的两个页签 (AI 生成 / 自己写) —— 与完整版同样的切换 */
+.ai-tabs {
+  margin-bottom: 10px;
+  align-self: flex-start;
+}
+.ai-tabs .seg {
+  height: 28px;
+}
+
+/* 「自己写」页签的代码框: 等宽字体, 可横向滚动, 不自动折行 (Python 折行会看错缩进) */
+.input.area.code {
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre;
+  overflow: auto;
+  resize: vertical;
+  min-height: 260px;
+  tab-size: 4;
+}
+
 /* 第 2 步的代码区吃掉剩余高度 */
 .ai-dlg > .ai-code.fill {
   flex: 1 1 auto;

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import type { TerminalTabKey } from '../lib/terminalTabs'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { TopBar } from '../components/TopBar'
 import { Loading } from '../components/Loading'
@@ -39,7 +39,10 @@ import { int } from '../lib/format'
  *   → 选中策略后取 cached-result，全部策略取 cached
  * 所以页面进入时不会卡在「转圈等全部算完」。
  */
-export function ScreenerPage() {
+export function ScreenerPage({ embedded = false, onSwitch }: {
+  embedded?: boolean
+  onSwitch?: (tab: TerminalTabKey, extra?: Record<string, string>) => void
+} = {}) {
   const qc = useQueryClient()
 
   const [assetType, setAssetType] = useState<'stock' | 'etf'>('stock')
@@ -348,7 +351,7 @@ export function ScreenerPage() {
 
   return (
     <div className="terminal">
-      <TopBar />
+      {embedded ? null : <TopBar />}
       <main className="wb screener">
         {/* ── 左：策略 ── */}
         <section className="pane">
@@ -452,9 +455,12 @@ export function ScreenerPage() {
                 <button className="btn sm" onClick={() => setSettingsFor(activeId)}>
                   设置
                 </button>
-                <Link className="link-btn" to={'/editor?id=' + activeId}>
+                <button
+                  className="link-btn"
+                  onClick={() => onSwitch?.('strategies', { id: activeId })}
+                >
                   编辑代码
-                </Link>
+                </button>
               </>
             )}
             <button

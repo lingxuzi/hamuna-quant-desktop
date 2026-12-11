@@ -76,10 +76,8 @@ export function TopBar() {
 
       <div className="sep" />
       {/* 按钮样式相同，位置是唯一线索 —— 当前页必须实心，否则用户不知道自己在哪 */}
-      <NavBtn to="/" path={pathname}>回测</NavBtn>
-      <NavBtn to="/strategies" path={pathname}>策略库</NavBtn>
-      <NavBtn to="/editor" path={pathname}>编辑器</NavBtn>
-      <NavBtn to="/screener" path={pathname}>选股</NavBtn>
+      {/* 回测/策略库/编辑器/选股 合并成一页 (像完整版), 顶栏只留一个入口 */}
+      <NavBtn to="/" path={pathname}>工作台</NavBtn>
       <NavBtn to="/data" path={pathname}>数据</NavBtn>
       <NavBtn to="/paper" path={pathname}>模拟盘</NavBtn>
       <NavBtn to="/settings" path={pathname}>设置</NavBtn>

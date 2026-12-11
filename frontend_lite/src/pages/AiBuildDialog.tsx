@@ -2,8 +2,22 @@ import { useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Modal } from '../components/Modal'
+import { Seg } from '../components/Seg'
+import { BasicFilterForm } from '../components/BasicFilterForm'
+import { deriveStrategyId, saveStrategyCode } from '../lib/strategySave'
+import {
+  loadDefaultBasicFilter,
+  type DefaultStrategyBasicFilter,
+} from '../lib/basicFilterDefaults'
 import { api, ApiError, type AiBuildResult } from '../lib/api'
-import { AI_BACKENDS, type AiBackend } from '../lib/strategyTemplates'
+import {
+  AI_BACKENDS,
+  isPristineTemplate,
+  LITE_BACKENDS,
+  templateFor,
+  type AiBackend,
+  type LiteBackend,
+} from '../lib/strategyTemplates'
 
 /**
  * AI 生成策略。形态对齐 frontend_v2 的 StrategyBuilderDialog，但只保留
@@ -19,6 +33,12 @@ export function AiBuildDialog({
   strategyId,
   defaultName,
   defaultDescription,
+  /** 传入 = 以这份代码起步 (AI 继续优化已有策略): 直开第 2 步, 不做全量生成 */
+  initialCode,
+  /** 从「新建策略」打开: 与 frontend_v2 一样给两个页签 (AI 生成 / 自己写) */
+  newMode = false,
+  /** 传了 = 弹窗里可以直接保存 (不用先去编辑器再点保存) */
+  onSaved,
   onAccept,
   onClose,
 }: {
@@ -26,22 +46,45 @@ export function AiBuildDialog({
   strategyId: string
   defaultName: string
   defaultDescription: string
+  initialCode?: string
+  newMode?: boolean
+  onSaved?: (id: string) => void
   onAccept: (code: string, meta: { name?: string; description?: string }) => void
   onClose: () => void
 }) {
-  const [step, setStep] = useState<1 | 2>(1)
+  // 有现有代码 → 从「继续优化」开始 (第 2 步); 全新生成仍走第 1 步
+  const [step, setStep] = useState<1 | 2>(initialCode ? 2 : 1)
+  // 两个页签只在「新建策略」时出现 (优化已有策略时没有"自己写"这回事)
+  const showTabs = newMode && !initialCode
+  const [tab, setTab] = useState<'ai' | 'custom'>('ai')
+  // 「自己写」页签: 从后端骨架起步, 保证起点就能通过校验
+  const [customBackend, setCustomBackend] = useState<LiteBackend>('polars_expr')
+  // 基础参数: 生成时随请求带给后端 (写进 META.basic_filter); 默认取设置页的值
+  const [bf, setBf] = useState<DefaultStrategyBasicFilter>(() => loadDefaultBasicFilter())
+  const [bfOpen, setBfOpen] = useState(false)
+  const [customCode, setCustomCode] = useState(() => templateFor('polars_expr'))
   const [backend, setBackend] = useState<AiBackend>('auto_qmt')
+  // 做多/做空: 直接进生成提示词 (完整版同样有此选项)
+  const [direction, setDirection] = useState<'long' | 'short'>('long')
   const [name, setName] = useState(defaultName)
   const [description, setDescription] = useState(defaultDescription)
   const [rules, setRules] = useState('')
-  const [code, setCode] = useState('')
+  const [code, setCode] = useState(initialCode ?? '')
   const [instruction, setInstruction] = useState('')
   const [loading, setLoading] = useState(false)
   const [rounds, setRounds] = useState(0)
   // 实跑冒烟结果：hits = 最近交易日按这套规则筛出的票数
   const [smoke, setSmoke] = useState<{ ok?: boolean; hits?: number; as_of?: string } | null>(null)
   const [error, setError] = useState('')
+  const [saving, setSaving] = useState(false)
+  // 中文名派生不出 ASCII slug, 兜底后缀只取一次 (与编辑器同一套)
+  const fallbackSuffix = useRef(`s${Date.now().toString(36).slice(-5)}`)
   const codeBox = useRef<HTMLPreElement>(null)
+
+  useEffect(() => {
+    if (!showTabs || tab !== 'custom') return
+    setCustomCode((prev) => (isPristineTemplate(prev) ? templateFor(customBackend, bf) : prev))
+  }, [bf, customBackend, tab, showTabs])
 
   const aiQ = useQuery({ queryKey: ['aiStatus'], queryFn: api.strategyAiStatus, staleTime: 60_000 })
   const aiConfigured = aiQ.data?.configured ?? false
@@ -67,10 +110,11 @@ export function AiBuildDialog({
           ? api.strategyBuildStream(1, {
               name: name.trim() || 'AI 策略',
               description: description.trim(),
-              direction: 'long',
+              direction,
               rules: rules.trim(),
               strategy_id: strategyId,
               execution_backend: backend,
+              basic_filter: bf,
             })
           : // step2 不传后端：后端会跟随现有代码，改代码不该顺手换执行引擎
             api.strategyBuildStream(2, {
@@ -111,16 +155,59 @@ export function AiBuildDialog({
     }
   }
 
+  /** 直接保存策略, 成功就交给调用方 (工作台会切到刚存的这条) */
+  const saveNow = async () => {
+    if (!onSaved) return
+    const isAi = !(showTabs && tab === 'custom')
+    const body = isAi ? code : customCode
+    if (!body.trim()) return
+    const nm = name.trim() || '未命名策略'
+    const id = deriveStrategyId(nm, isAi, fallbackSuffix.current)
+    setSaving(true)
+    setError('')
+    try {
+      const savedId = await saveStrategyCode({
+        code: body,
+        strategyId: id,
+        name: nm,
+        description: description.trim(),
+        targetSource: isAi ? 'ai' : 'custom',
+        mode: 'create',
+      })
+      onSaved(savedId)
+      onClose()
+    } catch (e) {
+      // 发布前要过实跑冒烟; 没过就留在这里改, 别把弹窗关掉让人以为存上了
+      setError(e instanceof ApiError ? e.message : '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
   const accept = () => {
+    if (showTabs && tab === 'custom') {
+      onAccept(customCode, {})
+      onClose()
+      return
+    }
     onAccept(code, { name: name.trim(), description: description.trim() })
     onClose()
   }
 
-  const canGenerate = !loading && aiConfigured && Boolean(rules.trim() || description.trim())
+  const canGenerate =
+    !loading &&
+    aiConfigured &&
+    (step === 2 ? Boolean(instruction.trim()) : Boolean(rules.trim() || description.trim()))
 
   return (
     <Modal
-      title={step === 1 ? 'AI 生成策略 · 第 1 步 / 2' : 'AI 生成策略 · 第 2 步 / 2'}
+      title={
+        showTabs && tab === 'custom'
+          ? '新建策略 · 自己写'
+          : step === 1
+            ? 'AI 生成策略 · 第 1 步 / 2'
+            : 'AI 生成策略 · 第 2 步 / 2'
+      }
       onClose={onClose}
       width={820}
       busy={loading}
@@ -130,35 +217,143 @@ export function AiBuildDialog({
       footer={
         <>
           {step === 2 && (
-            <button className="btn" disabled={loading} onClick={() => setStep(1)}>
+            <button className="btn" disabled={loading || saving} onClick={() => setStep(1)}>
               上一步
             </button>
           )}
           <div className="spacer" />
-          <button className="btn" disabled={loading} onClick={onClose}>
+          <button className="btn" disabled={loading || saving} onClick={onClose}>
             取消
           </button>
-          {step === 1 ? (
-            <button className="btn primary" disabled={!canGenerate} onClick={() => run(1)}>
+          {showTabs && tab === 'custom' ? (
+            <>
+              {/* 有 onSaved = 弹窗里直接落盘; 「使用此代码」退成次要动作, 去编辑器改 */}
+              {onSaved && (
+                <button
+                  className="btn primary"
+                  disabled={!customCode.trim() || saving}
+                  onClick={saveNow}
+                >
+                  {saving ? '保存中…' : '保存策略'}
+                </button>
+              )}
+              <button
+                className={'btn' + (onSaved ? '' : ' primary')}
+                disabled={!customCode.trim() || saving}
+                onClick={accept}
+              >
+                使用此代码
+              </button>
+            </>
+          ) : step === 1 ? (
+            <button className="btn primary" disabled={!canGenerate || saving} onClick={() => run(1)}>
               {loading ? '生成中…' : '生成策略'}
             </button>
           ) : (
-            <button
-              className="btn primary"
-              // 实跑没过就别让「使用此代码」把人带进保存环节再被拦一次:
-              // 3 轮回炉后仍跑不通, 只能继续用 AI 改或手动修。
-              disabled={loading || !code.trim() || smoke?.ok === false}
-              title={smoke?.ok === false ? '实跑未通过，请继续用 AI 修改' : undefined}
-              onClick={accept}
-            >
-              使用此代码
-            </button>
+            <>
+              {onSaved && (
+                <button
+                  className="btn primary"
+                  // 实跑没过就不让保存: 3 轮回炉后仍跑不通, 只能继续用 AI 改或手动修
+                  disabled={loading || !code.trim() || smoke?.ok === false || saving}
+                  title={smoke?.ok === false ? '实跑未通过，请继续用 AI 修改' : undefined}
+                  onClick={saveNow}
+                >
+                  {saving ? '保存中…' : '保存策略'}
+                </button>
+              )}
+              <button
+                className={'btn' + (onSaved ? '' : ' primary')}
+                disabled={loading || !code.trim() || smoke?.ok === false || saving}
+                title={smoke?.ok === false ? '实跑未通过，请继续用 AI 修改' : undefined}
+                onClick={accept}
+              >
+                使用此代码
+              </button>
+            </>
           )}
         </>
       }
     >
-      <div className={"ai-dlg" + (step === 1 ? " form" : "")}>
-        {step === 1 ? (
+      <div className={"ai-dlg" + (step === 1 || (showTabs && tab === 'custom') ? " form" : "")}>
+        {showTabs && (
+          <div className="ai-tabs">
+            <Seg
+              value={tab}
+              size="sm"
+              options={[
+                { value: 'ai', label: 'AI 生成' },
+                { value: 'custom', label: '自己写' },
+              ]}
+              onChange={setTab}
+            />
+          </div>
+        )}
+        {showTabs && (
+          <div className="ai-bf">
+            <button
+              type="button"
+              className="link-btn"
+              aria-expanded={bfOpen}
+              onClick={() => setBfOpen((v) => !v)}
+            >
+              基础参数 {bfOpen ? '▴' : '▾'}
+            </button>
+            <span className="dim">
+              选股前的硬过滤（不满足的票直接不进入策略），默认取设置页的值
+            </span>
+            {bfOpen && <BasicFilterForm value={bf} onChange={setBf} />}
+          </div>
+        )}
+        {showTabs && tab === 'custom' ? (
+          <>
+            <div className="fld col">
+              <label>名称</label>
+              <input
+                className="input"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="例如：均线回踩反弹"
+              />
+            </div>
+            <div className="fld col">
+              <label>执行后端</label>
+              <div className="ai-backends">
+                {LITE_BACKENDS.map((b) => (
+                  <button
+                    key={b.value}
+                    type="button"
+                    aria-pressed={customBackend === b.value}
+                    className={'ai-backend' + (customBackend === b.value ? ' on' : '')}
+                    onClick={() => {
+                      setCustomBackend(b.value)
+                      // 还是原样骨架 (没动过) 才整份换, 否则不覆盖用户已写的代码
+                      setCustomCode((prev) =>
+                        !prev.trim() || isPristineTemplate(prev) ? templateFor(b.value) : prev,
+                      )
+                    }}
+                  >
+                    <b>{b.label}</b>
+                    <span>{b.hint}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="fld col">
+              <label>策略代码</label>
+              <textarea
+                className="input area code"
+                rows={16}
+                spellCheck={false}
+                value={customCode}
+                onChange={(e) => setCustomCode(e.target.value)}
+              />
+            </div>
+            <div className="hint">
+              从骨架改起：名字/ID 进编辑器后会自动按名称生成；保存前会走同一条校验链。
+            </div>
+          </>
+        ) : step === 1 ? (
           <>
             <div className="fld col">
               <label>名称</label>
@@ -177,6 +372,26 @@ export function AiBuildDialog({
                 onChange={(e) => setDescription(e.target.value)}
                 placeholder="一句话描述这张表在选什么票"
               />
+            </div>
+
+            <div className="fld col">
+              <label>方向</label>
+              <div className="ai-direction" role="group" aria-label="策略方向">
+                {([
+                  { value: 'long', label: '做多' },
+                  { value: 'short', label: '做空' },
+                ] as const).map((d) => (
+                  <button
+                    key={d.value}
+                    type="button"
+                    aria-pressed={direction === d.value}
+                    className={'btn' + (direction === d.value ? ' primary' : '')}
+                    onClick={() => setDirection(d.value)}
+                  >
+                    {d.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="fld col">
@@ -243,7 +458,7 @@ export function AiBuildDialog({
             <div className="ai-preview-head">
               <span className="sect">策略代码</span>
               <span className="num dim">
-                {code.split('\n').length} 行{rounds ? ` · 回炉 ${rounds} 次` : ''}
+                {code.split('\n').length} 行 · 校验通过{rounds ? ` · 回炉 ${rounds} 次` : ''}
                 {smoke?.ok
                   ? ` · 实跑命中 ${smoke.hits ?? 0} 只${smoke.as_of ? `（${smoke.as_of}）` : ''}`
                   : ''}

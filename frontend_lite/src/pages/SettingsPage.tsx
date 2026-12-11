@@ -2,6 +2,12 @@ import { useEffect, useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { TopBar } from '../components/TopBar'
 import { api, ApiError } from '../lib/api'
+import { BasicFilterForm } from '../components/BasicFilterForm'
+import {
+  BUILTIN_DEFAULT_BASIC_FILTER,
+  loadDefaultBasicFilter,
+  saveDefaultBasicFilter,
+} from '../lib/basicFilterDefaults'
 
 /**
  * 设置页只做一件事：AI 配置（策略编辑器与 AI 生成必需）。
@@ -35,6 +41,21 @@ export function SettingsPage() {
     },
     onError: (e) => setMsg({ kind: 'err', text: e instanceof ApiError ? e.message : '保存失败' }),
   })
+
+  // 默认基础参数: 新建策略骨架里的 META.basic_filter 用它 (存在本地, 不进后端)
+  const [bf, setBf] = useState(() => loadDefaultBasicFilter())
+  const [bfMsg, setBfMsg] = useState('')
+
+  const saveBf = () => {
+    saveDefaultBasicFilter(bf)
+    setBfMsg('已保存，之后新建的策略会带上这些参数')
+  }
+  const resetBf = () => {
+    const next = { ...BUILTIN_DEFAULT_BASIC_FILTER }
+    setBf(next)
+    saveDefaultBasicFilter(next)
+    setBfMsg('已恢复内置默认值')
+  }
 
   const configured = settingsQ.data?.ai_configured ?? settingsQ.data?.has_ai_key
   // tracker 下发的默认端点: 真实地址/模型/密钥不回传, 三项只读并显示 Free。
@@ -114,6 +135,34 @@ export function SettingsPage() {
             {managed
               ? '当前使用默认服务, 无需配置。'
               : 'AI 配置用于策略的 AI 生成与迭代。策略编辑与 QMT 导出不依赖 AI。'}
+          </div>
+        </div>
+
+        <div className="card-pane">
+          <div className="pane-head">
+            <span>默认基础参数</span>
+            <span className="dim" style={{ fontSize: 11 }}>
+              新建策略时写进 META.basic_filter
+            </span>
+          </div>
+          <div style={{ padding: '4px 16px 0' }}>
+            <BasicFilterForm value={bf} onChange={setBf} />
+          </div>
+          {bfMsg && (
+            <div className="banner ok" style={{ margin: '0 16px 12px' }}>
+              {bfMsg}
+            </div>
+          )}
+          <div className="acts">
+            <button className="btn primary" onClick={saveBf}>
+              保存
+            </button>
+            <button className="btn" onClick={resetBf}>
+              恢复默认
+            </button>
+          </div>
+          <div className="hint" style={{ padding: '0 16px 16px' }}>
+            选股前的硬过滤（不满足的票直接不进入策略）。已保存的策略不受影响。
           </div>
         </div>
 

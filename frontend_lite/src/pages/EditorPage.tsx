@@ -6,9 +6,17 @@ import { Loading } from '../components/Loading'
 import { api, ApiError } from '../lib/api'
 import { highlightPython, type Token } from '../lib/pyHighlight'
 import { LITE_BACKENDS, templateFor, withMeta, type LiteBackend } from '../lib/strategyTemplates'
+import type { TerminalTabKey } from '../lib/terminalTabs'
 import { humanizePyError } from '../lib/pyError'
 import { replaceMetaString } from '../lib/metaPatch'
 import { QMT_BACKENDS } from '../lib/qmt'
+import { BasicFilterForm } from '../components/BasicFilterForm'
+import {
+  loadDefaultBasicFilter,
+  type DefaultStrategyBasicFilter,
+} from '../lib/basicFilterDefaults'
+import { patchBasicFilter, readBasicFilter } from '../lib/basicFilterPatch'
+import { deriveStrategyId } from '../lib/strategySave'
 import { AiBuildDialog } from './AiBuildDialog'
 
 /**
@@ -25,7 +33,14 @@ import { AiBuildDialog } from './AiBuildDialog'
  * 读数来自后端真实的 META 解析（防抖调 /code/validate），不是前端正则猜的。
  * 只有 EXECUTION_BACKEND / 风控常量在 META 之外，才用单行正则补。
  */
-export function EditorPage() {
+export function EditorPage({ embedded = false, onSwitch, onSaved, seed }: {
+  embedded?: boolean
+  onSwitch?: (tab: TerminalTabKey, extra?: Record<string, string>) => void
+  /** 传了 = 保存后留在本页 (策略工作台): 把保存后的 id 交回给外层切换选中项 */
+  onSaved?: (id: string) => void
+  /** 新建弹窗确定的初稿: 编辑器以它起步 (只用于新建, 编辑已有策略时不传) */
+  seed?: { code: string; name: string; description: string }
+} = {}) {
   const [params] = useSearchParams()
   const editId = params.get('id')
   const nav = useNavigate()
@@ -35,13 +50,15 @@ export function EditorPage() {
   // BrowserRouter，挂上就整页崩），而且拦路对「误点顶栏」只是多一次点击。
   // 落草稿后关闭/刷新/换页都能回来，比拦截更宽。
   const draftKey = `lite-editor:${editId ?? 'new'}`
-  const [dirty, setDirty] = useState(false)
+  // 弹窗带来的初稿 (seed) 是尚未保存的代码, 直接算「未保存」
+  const seeded = Boolean(seed)
+  const [dirty, setDirty] = useState(seeded)
   const [restoredDraft, setRestoredDraft] = useState(false)
   const restoredRef = useRef(false)
 
-  const [name, setName] = useState('')
-  const [description, setDescription] = useState('')
-  const [code, setCode] = useState('')
+  const [name, setName] = useState(seed?.name ?? '')
+  const [description, setDescription] = useState(seed?.description ?? '')
+  const [code, setCode] = useState(seed?.code ?? '')
   const [msg, setMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
   // 生成轮数由弹窗自己显示；编辑器这边只记一个总数给顶栏
   const [buildRounds] = useState(0)
@@ -51,12 +68,16 @@ export function EditorPage() {
   const [sidTouched, setSidTouched] = useState(false)
   const [sid, setSid] = useState('')
 
+  // 策略库的「AI 优化」带 ?ai=1 进来: 源码载入后自动打开 AI 优化弹窗
+  const wantAi = params.get('ai') === '1'
+
   const sourceQ = useQuery({
     queryKey: ['strategySource', editId],
     queryFn: () => api.strategySource(editId as string),
     enabled: Boolean(editId),
     staleTime: 0,
   })
+  const autoAiRef = useRef(false)
   useEffect(() => {
     if (!sourceQ.data || restoredRef.current) return
     restoredRef.current = true
@@ -66,7 +87,13 @@ export function EditorPage() {
       setDirty(true)
       setRestoredDraft(true)
     }
-  }, [sourceQ.data, draftKey])
+    // ?ai=1: 源码到了再开弹窗 —— 先开的话 AiBuildDialog 拿不到 initialCode
+    if (wantAi && !autoAiRef.current) {
+      autoAiRef.current = true
+      setAiSid(editId ?? '')
+      setAiOpen(true)
+    }
+  }, [sourceQ.data, draftKey, wantAi, editId])
 
   // 编辑模式要名字描述：详情接口没有 source 字段，从列表里取
   const listQ = useQuery({
@@ -88,7 +115,7 @@ export function EditorPage() {
   // 之后用户手动改过 ID 就完全听用户的。
   const [aiOrigin, setAiOrigin] = useState(false)
   const derived =
-    editId ?? (sidTouched ? sid : derivedId(name, aiOrigin, fallbackSuffix.current))
+    editId ?? (sidTouched ? sid : deriveStrategyId(name, aiOrigin, fallbackSuffix.current))
 
   // AI 弹窗里的策略 ID 必须与「点开弹窗那一刻」的 derived 一致：生成中用户
   // 改了左栏名称，derived 会变，但后端已按旧 ID 覆写过 META.id，两边会分叉。
@@ -122,26 +149,28 @@ export function EditorPage() {
 
   // 新建时预先放一份能通过校验的骨架：空白代码区既没信息也没着手点。
   // pristine 为真表示用户还没动过它，此时 ID/名称跟着左栏走，不出现两份真相。
-  const pristine = useRef(true)
+  // 弹窗带来的初稿不参与骨架重建 (它不是骨架, 是用户确定的代码)。
+  const pristine = useRef(!seeded)
   // 执行后端：换后端时整份换骨架，但只在用户没动过代码时敢换
   const [templateBackend, setTemplateBackend] = useState<LiteBackend>('polars_expr')
   useEffect(() => {
-    if (editId || !pristine.current) return
+    if (editId || seeded || !pristine.current) return
     setCode(withMeta(templateFor(templateBackend), derived, name))
-  }, [editId, derived, name, templateBackend])
+  }, [editId, seeded, derived, name, templateBackend])
 
   const switchBackend = (b: LiteBackend) => setTemplateBackend(b)
 
   // 新建页的草稿要在骨架之后落回：上面那个 effect 每次改名都会重设代码。
   useEffect(() => {
-    if (editId) return
+    // 弹窗刚给了初稿: 旧草稿不能盖掉它
+    if (editId || seeded) return
     const d = loadDraft(draftKey)
     if (!d) return
     pristine.current = false
     setCode(d)
     setDirty(true)
     setRestoredDraft(true)
-  }, [editId, draftKey])
+  }, [editId, seeded, draftKey])
 
   // ── 实时体检：防抖调后端权威解析 ──
   const [probe, setProbe] = useState<Probe | null>(null)
@@ -163,6 +192,25 @@ export function EditorPage() {
     }, 700)
     return () => window.clearTimeout(t)
   }, [code])
+
+  // 这条策略自己的基础参数: 从后端解析出的 META 回填, 改动直接写回代码
+  const [bfDraft, setBfDraft] = useState<DefaultStrategyBasicFilter>(() => loadDefaultBasicFilter())
+  const [bfOpen, setBfOpen] = useState(false)
+  useEffect(() => {
+    const m = readBasicFilter(probe?.meta)
+    if (m) setBfDraft({ ...loadDefaultBasicFilter(), ...m })
+  }, [probe])
+  const hasBasicFilter = code.includes('"basic_filter"')
+  const applyBasicFilter = (next: DefaultStrategyBasicFilter) => {
+    setBfDraft(next)
+    const patched = patchBasicFilter(code, next)
+    if (patched === code) return
+    setRestoredDraft(false)
+    setDirty(true)
+    pristine.current = false
+    saveDraft(draftKey, patched)
+    setCode(patched)
+  }
 
   const validate = useMutation({
     mutationFn: () => api.strategyValidateCode({ code, name, description }),
@@ -215,8 +263,16 @@ export function EditorPage() {
       }
       void qc.invalidateQueries({ queryKey: ['strategies'] })
       void qc.invalidateQueries({ queryKey: ['strategySource'] })
+      // 策略工作台里: 留在本页, 只是把选中的 id 切成刚存的这条 (新建 → 转为编辑)
+      if (onSaved) {
+        setMsg({ kind: 'ok', text: '已保存' })
+        onSaved(derived)
+        return
+      }
       // saved=1 让工作台弹一次「已保存」：回到列表后没有任何反馈，用户会怀疑没存上
-      nav('/?select=' + encodeURIComponent(derived) + '&saved=1')
+      // 统一工作台: 回到回测面板并选中新策略 (嵌入态直接换 tab, 不整页跳转)
+      onSwitch?.('backtest', { select: derived, saved: '1' })
+      nav('/?tab=backtest&select=' + encodeURIComponent(derived) + '&saved=1', { replace: true })
     },
     onError: (e) => setMsg({ kind: 'err', text: errText(e) }),
   })
@@ -236,7 +292,7 @@ export function EditorPage() {
 
   return (
     <div className="terminal">
-      <TopBar />
+      {embedded ? null : <TopBar />}
       <main className="editor">
         {/* ── 顶部动作条：主动作在这里，不在屏底 ── */}
         <header className="editor-bar">
@@ -266,7 +322,8 @@ export function EditorPage() {
               setAiOpen(true)
             }}
           >
-            AI 生成
+            {/* 有代码 = 让 AI 在现有代码上继续改 (step2); 没代码 = 全新生成 */}
+            {code ? 'AI 优化' : 'AI 生成'}
           </button>
           <button
             className="btn"
@@ -365,6 +422,18 @@ export function EditorPage() {
                 </span>
               </div>
               <ProbeBlock probe={probe} code={code} backend={backend} exportable={exportable} />
+              {hasBasicFilter && (
+                <div className="probe-bf">
+                  <button
+                    className="probe-sub probe-bf-head"
+                    aria-expanded={bfOpen}
+                    onClick={() => setBfOpen((v) => !v)}
+                  >
+                    基础参数 {bfOpen ? '▴' : '▾'}
+                  </button>
+                  {bfOpen && <BasicFilterForm value={bfDraft} onChange={applyBasicFilter} />}
+                </div>
+              )}
             </div>
           </aside>
 
@@ -412,6 +481,7 @@ export function EditorPage() {
           strategyId={aiSid || derived}
           defaultName={name}
           defaultDescription={description}
+          initialCode={code || undefined}
           onClose={() => setAiOpen(false)}
           onAccept={(next, meta) => {
             // 名称/说明只更新左栏状态：后端生成时已把这两项写进返回代码的 META，
@@ -819,14 +889,4 @@ function dropDraft(key: string) {
 
 // ── 工具 ────────────────────────────────────────────────
 
-/**
- * 名称 → 合法 ID。后端只接受 [A-Za-z0-9_-]，且 create 时前缀必须是 custom_ 或 ai_。
- */
-function derivedId(name: string, isAi: boolean, fallback: string): string {
-  const slug = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, '_')
-    .replace(/^_+|_+$/g, '')
-  return `${isAi ? 'ai' : 'custom'}_${slug || fallback}`
-}
+
