@@ -765,7 +765,7 @@ function AutoRules({
         </div>
       )}
 
-      <div className="acct-rule-list">
+      <div className="acct-rule-list scroll-col">
         {rules.map((r) => (
           <div key={r.id} className={'acct-rule' + (r.enabled ? '' : ' off')}>
             <div className="switch" data-on={String(r.enabled)} role="switch"

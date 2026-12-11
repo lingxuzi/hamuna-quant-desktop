@@ -180,7 +180,7 @@ export function SweepDialog({
     >
       <div className="sweep-grid">
         {/* ── 配置 ── */}
-        <div className="sweep-cfg">
+        <div className="sweep-cfg scroll-col">
           <div className="fld">
             <label>优化目标</label>
             <select className="input" value={objective} onChange={(e) => setObjective(e.target.value)}>

@@ -212,6 +212,7 @@ The project has repository caches, enriched history caches, realtime aggregation
 - New interactions must cover loading, empty data, error, disabled, and no-permission states.
 - Changes should be checked at common desktop and narrow-screen sizes for text truncation, overlap, scroll regions, and dialog operability.
 - Do not use frontend patches to mask backend unit or contract errors. Contract issues must be fixed at the data boundary.
+- `frontend_lite` is plain CSS, not Tailwind: any scrolling side pane gets the `.scroll-col` class (`frontend_lite/src/layout.css`) — a scrollable flex column whose children never shrink. Do not hand-write `flex: 0 0 auto` per child or copy the rule per page; without it, flex shrinks inputs and rows into overlapping-looking layouts at short viewport heights.
 
 ## 8. Security, Compatibility, and User Data
 
@@ -657,6 +658,7 @@ The measure of following this guide is not how much documentation is written, bu
 - 新增交互必须覆盖加载、空数据、错误、禁用和无权限状态。
 - 改动应在常用桌面和窄屏尺寸下检查文字截断、遮挡、滚动区域和弹窗可操作性。
 - 不用前端补丁掩盖后端单位或契约错误；契约问题应在数据边界修正。
+- `frontend_lite` 用原生 CSS（不是 Tailwind）：任何需要滚动的侧栏/列表容器挂 `.scroll-col` 类（`frontend_lite/src/layout.css`）—— 可滚动的 flex 列，子项不压缩。不要逐个手写 `flex: 0 0 auto`，也不要每页复制一份规则；缺了它，窄屏高度下 flex 会把输入框和读数行压扁，看起来像互相重叠。
 
 ## 8. 安全、兼容与用户数据
 

@@ -626,11 +626,18 @@ function TradeRows({ rows }: { rows: StrategyBacktestResult['trades'] }) {
 /** 面板里只放最近这么多笔 —— 几千行铺在页面上既卡又没人往下翻 */
 const TRADES_INLINE = 200
 
+/** 弹窗里每次加载的条数 —— 滚动到底再续一页, 几千行一次渲染会卡 */
+const TRADES_PAGE = 200
+
 function TradesBlock({ result }: { result: StrategyBacktestResult | null }) {
   const [allOpen, setAllOpen] = useState(false)
+  // 弹窗内已加载条数: 打开时重置为一页, 滚动到底部追加一页
+  const [shown, setShown] = useState(TRADES_PAGE)
   const all = result ? [...result.trades].reverse() : []
   const rows = all.slice(0, TRADES_INLINE)
   const hidden = all.length - rows.length
+  const allShown = all.slice(0, shown)
+  const hasMore = shown < all.length
   return (
     <div className="trades">
       <div className="trades-head">
@@ -639,7 +646,13 @@ function TradesBlock({ result }: { result: StrategyBacktestResult | null }) {
           {result ? `${totalTrades(result)} 笔` : '—'}
         </span>
         {hidden > 0 && result && (
-          <button className="link-btn" onClick={() => setAllOpen(true)}>
+          <button
+            className="link-btn"
+            onClick={() => {
+              setShown(TRADES_PAGE) // 每次打开从第一页开始, 不带上一次的滚动深度
+              setAllOpen(true)
+            }}
+          >
             查看全部（{totalTrades(result)}）
           </button>
         )}
@@ -659,7 +672,8 @@ function TradesBlock({ result }: { result: StrategyBacktestResult | null }) {
           footer={
             <>
               <span className="dim" style={{ fontSize: 11 }}>
-                按时间倒序（最近的在前）
+                按时间倒序（最近的在前）· 已显示 {allShown.length}/{all.length}
+                {hasMore ? '，继续滚动加载' : ''}
               </span>
               <div className="spacer" />
               <button className="btn" onClick={() => setAllOpen(false)}>
@@ -668,8 +682,22 @@ function TradesBlock({ result }: { result: StrategyBacktestResult | null }) {
             </>
           }
         >
-          <div className="trades-all">
-            <TradeRows rows={all} />
+          <div
+            className="trades-all"
+            // 滚动接近底部时追加一页; 用函数式更新避免闭包里拿到旧的 shown
+            onScroll={(e) => {
+              const el = e.currentTarget
+              if (el.scrollHeight - el.scrollTop - el.clientHeight < 160) {
+                setShown((n) => Math.min(all.length, n + TRADES_PAGE))
+              }
+            }}
+          >
+            <TradeRows rows={allShown} />
+            {hasMore && (
+              <div className="trades-more">
+                已显示 {allShown.length}/{all.length}，继续滚动加载…
+              </div>
+            )}
           </div>
         </Modal>
       )}
@@ -765,7 +793,7 @@ function EvidenceDialog({ runId, onClose }: { runId: string; onClose: () => void
   })
 
   const ev: BacktestEvidence | undefined = q.data
-  const failed = ev?.lookahead.status === 'failed'
+  const failed = ev?.lookahead?.status === 'failed'
 
   return (
     <Modal
@@ -798,7 +826,7 @@ function EvidenceDialog({ runId, onClose }: { runId: string; onClose: () => void
       {ev && (
         <div className="evidence">
           <div className={'banner ' + (failed ? '' : 'ok')}>
-            <span>未来数据检查：{EVIDENCE_STATUS[ev.lookahead.status] ?? ev.lookahead.status}</span>
+            <span>未来数据检查：{EVIDENCE_STATUS[ev.lookahead?.status ?? ''] ?? ev.lookahead?.status ?? '—'}</span>
           </div>
           {failed && (
             <p className="evidence-note">
@@ -807,39 +835,39 @@ function EvidenceDialog({ runId, onClose }: { runId: string; onClose: () => void
           )}
           {ev.execution_timing?.status === 'failed' && (
             <p className="evidence-note">
-              信号与成交时间关系异常，共 {ev.execution_timing.differences} 处。
+              信号与成交时间关系异常，共 {ev.execution_timing?.differences ?? 0} 处。
             </p>
           )}
-          {ev.strategy.changed_during_run && (
+          {ev.strategy?.changed_during_run && (
             <p className="evidence-note">策略定义在回测期间发生变化，请重新回测确认。</p>
           )}
 
           <dl className="bind-kv-grid">
             <div>
               <dt>数据版本</dt>
-              <dd className="num">{ev.data.sha256.slice(0, 20)}</dd>
+              <dd className="num">{ev.data?.sha256?.slice(0, 20) ?? '—'}</dd>
             </div>
             <div>
               <dt>策略版本</dt>
-              <dd className="num">{ev.strategy.sha256.slice(0, 20)}</dd>
+              <dd className="num">{ev.strategy?.sha256?.slice(0, 20) ?? '—'}</dd>
             </div>
             <div>
               <dt>参数版本</dt>
-              <dd className="num">{ev.config_sha256.slice(0, 20)}</dd>
+              <dd className="num">{ev.config_sha256?.slice(0, 20) ?? '—'}</dd>
             </div>
             <div>
               <dt>执行后端</dt>
-              <dd className="num">{ev.strategy.backend}</dd>
+              <dd className="num">{ev.strategy?.backend ?? '—'}</dd>
             </div>
             <div className="wide">
               <dt>本次数据范围</dt>
               <dd>
-                {Object.entries(ev.data.datasets)
+                {Object.entries(ev.data?.datasets ?? {})
                   .slice(0, 8)
                   .map(([name, d]) => `${name} ${int(d.rows)} 行${d.start ? ` · ${d.start}~${d.end}` : ''}`)
                   .join('　')}
-                {Object.keys(ev.data.datasets).length > 8 &&
-                  `　共 ${Object.keys(ev.data.datasets).length} 批，完整范围见导出`}
+                {Object.keys(ev.data?.datasets ?? {}).length > 8 &&
+                  `　共 ${Object.keys(ev.data?.datasets ?? {}).length} 批，完整范围见导出`}
               </dd>
             </div>
           </dl>

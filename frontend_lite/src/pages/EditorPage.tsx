@@ -345,7 +345,7 @@ export function EditorPage({ embedded = false, onSwitch, onSaved, seed }: {
           {/* ── 左：元信息（输入）+ 代码体检（读数） ──
               两段分开是结构性的：输入段按内容收口，诊断段吃掉剩余高度。
               否则所有块顶对齐后，栏底会空出三分之一，看起来像没加载完。 */}
-          <aside className="editor-side">
+          <aside className="editor-side scroll-col">
             <div className="params">
               <div className="sect">元信息</div>
               <div className="fld col">

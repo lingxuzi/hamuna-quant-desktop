@@ -221,7 +221,7 @@ export function CompareChart({ rows }: { rows: CompareRow[] }) {
 
   return (
     <div className="cmp-chart">
-      <div className="cmp-legend">
+      <div className="cmp-legend scroll-col">
         {ranked.map((r, i) => {
           const last = r.nav[r.nav.length - 1]?.nav
           const first = r.nav[0]?.nav || 1
