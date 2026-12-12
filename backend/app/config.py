@@ -80,12 +80,25 @@ def _project_root() -> Path:
 
 _PROJECT_ROOT = _project_root()
 _RESOURCE_ROOT = _resource_root()
-_ENV_FILE = Path(
-    os.environ.get(
-        "TICKFLOW_ENV_FILE",
-        str(_RESOURCE_ROOT / ".env") if not _IS_FROZEN else ".env",
-    )
-)
+
+
+def _env_file() -> Path:
+    """定位 .env。
+
+    打包版: 优先读 exe 同目录的 .env (安装目录固定, 不依赖启动时的 CWD ——
+    从别处双击启动时 CWD 可能是 System32, 读不到 .env 就等于没配 AI 密钥);
+    找不到再退回 CWD 相对路径, 保持旧行为可用。
+    """
+    override = os.environ.get("TICKFLOW_ENV_FILE")
+    if override:
+        return Path(override)
+    if _IS_FROZEN:
+        beside = Path(sys.executable).resolve().parent / ".env"
+        return beside if beside.is_file() else Path(".env")
+    return _RESOURCE_ROOT / ".env"
+
+
+_ENV_FILE = _env_file()
 
 
 class Settings(BaseSettings):

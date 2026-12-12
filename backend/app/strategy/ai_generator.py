@@ -30,6 +30,22 @@ logger = logging.getLogger(__name__)
 # 策略开发精简指南路径 (随 backend/app 打包进 Docker, 避免 .dockerignore 排除 docs/ 导致运行时缺失)
 GUIDE_PATH = Path(__file__).resolve().parent / "prompts" / "strategy-guide-compact.md"
 
+
+def _resolve_guide_path() -> Path | None:
+    """定位精简指南; frozen 下 __file__ 指向 PYZ, 额外兜底 _MEIPASS。
+
+    打包漏收 prompts/ 时返回 None —— 调用方必须明确报错 (缺规范生成的策略必被拒),
+    不能静默用空规范继续生成。
+    """
+    candidates = [GUIDE_PATH]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / "app" / "strategy" / "prompts" / GUIDE_PATH.name)
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
 # QMT 可导出的后端白名单 —— 与 app/services/qmt_export.py 的 _supported() 同源。
 # 受限自选 (auto_qmt) 只在这几档之间挑, 保证生成的策略都能导出 QMT 脚本。
 _QMT_EXPORTABLE_BACKENDS = frozenset({"polars_expr", "matrix_native", "minute_filter"})
@@ -498,11 +514,15 @@ class AIStrategyGenerator:
 
     def _get_guide(self) -> str:
         if self._guide_cache is None:
-            if GUIDE_PATH.exists():
-                self._guide_cache = GUIDE_PATH.read_text(encoding="utf-8")
-            else:
-                logger.warning("strategy guide not found at %s", GUIDE_PATH)
-                self._guide_cache = ""
+            path = _resolve_guide_path()
+            if path is None:
+                # 打包漏收 prompts/ 时, 模型只拿到系统前缀、没有文件结构与字段规范,
+                # 生成的策略必然被校验拒绝; 静默降级只会让用户看到一连串莫名报错。
+                raise RuntimeError(
+                    "策略编写规范缺失 (prompts/strategy-guide-compact.md); "
+                    "当前安装包不完整, 请重新安装或升级到最新版本"
+                )
+            self._guide_cache = path.read_text(encoding="utf-8")
         return self._guide_cache
 
     async def generate(self, user_prompt: str) -> dict:

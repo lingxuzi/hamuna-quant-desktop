@@ -210,6 +210,16 @@ datas += [(str(ROOT / "frontend_v2" / "package.json"), ".")]
 datas += [(RESEARCH_TEMPLATE, "app/strategy/research")]
 # 策略种子 → app/strategy/seeds/ (启动时按路径读取种入 custom, 不进 PYZ)
 datas += [(str(ROOT / "backend" / "app" / "strategy" / "seeds"), "app/strategy/seeds")]
+# AI 策略编写规范 → app/strategy/prompts/ (ai_generator / prompt_builder / 助手
+# 都按 __file__ 相对路径读取)。漏收时生成链路只拿到系统前缀、没有文件结构/
+# 字段/矩阵 API 规范, 模型产出的策略必被校验拒绝 —— 必须落盘。
+_PROMPTS_DIR = ROOT / "backend" / "app" / "strategy" / "prompts"
+if not (_PROMPTS_DIR / "strategy-guide-compact.md").is_file():
+    raise SystemExit(
+        "打包失败: 缺少 backend/app/strategy/prompts/strategy-guide-compact.md; "
+        "AI 策略生成依赖该规范, 不能产出不完整的安装包"
+    )
+datas += [(str(_PROMPTS_DIR), "app/strategy/prompts")]
 
 # 组网组件不再打进安装包: 约 25MB 的无签名 PE + Npcap 组件 (Packet.dll) 会让
 # 整个 Setup.exe 被杀软重点扫描/误报, 且多数用户用不到组网。改为首次使用时

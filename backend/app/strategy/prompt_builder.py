@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 # 运行时依赖的提示词文档（随 backend/app 打包进 Docker，避免 .dockerignore 排除 docs/ 导致运行时缺失）
@@ -12,10 +13,28 @@ _DOCS_DIR = Path(__file__).resolve().parent / "prompts"
 _cache: dict[str, str] = {}
 
 
-def _load_doc(name: str) -> str:
+def _doc_paths(name: str) -> list[Path]:
+    """提示词文档候选路径; frozen 下 __file__ 指向 PYZ, 额外兜底 _MEIPASS。"""
+    paths = [_DOCS_DIR / name]
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        paths.append(Path(meipass) / "app" / "strategy" / "prompts" / name)
+    return paths
+
+
+def _load_doc(name: str, *, required: bool = False) -> str:
     if name not in _cache:
-        path = _DOCS_DIR / name
-        _cache[name] = path.read_text(encoding="utf-8") if path.exists() else ""
+        path = next((item for item in _doc_paths(name) if item.is_file()), None)
+        if path is None:
+            if required:
+                # 与 ai_generator._get_guide 同口径: 打包漏收 prompts/ 时直接报错,
+                # 不让模型在没有修改规范的情况下瞎改代码。
+                raise RuntimeError(
+                    f"策略编写规范缺失 ({name}); 当前安装包不完整, 请重新安装或升级到最新版本"
+                )
+            _cache[name] = ""
+        else:
+            _cache[name] = path.read_text(encoding="utf-8")
     return _cache[name]
 
 
@@ -94,7 +113,7 @@ def build_step1(
 
 def build_step2(current_code: str, instruction: str) -> str:
     """步骤2：修改策略任意部分"""
-    guide = _load_doc("strategy-builder-step2.md")
+    guide = _load_doc("strategy-builder-step2.md", required=True)
 
     return f"""{guide}
 

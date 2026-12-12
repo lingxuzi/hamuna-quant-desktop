@@ -18,6 +18,26 @@ def test_ai_strategy_generator_uses_compact_guide():
     assert len(guide) < 8000
 
 
+def test_missing_guide_fails_closed(monkeypatch, tmp_path):
+    """打包漏收 prompts/ 时必须明确报错, 不能空着规范让模型瞎生成。"""
+    from app.strategy import ai_generator
+
+    monkeypatch.setattr(ai_generator, "GUIDE_PATH", tmp_path / "missing.md")
+
+    with pytest.raises(RuntimeError, match="策略编写规范缺失"):
+        ai_generator.AIStrategyGenerator()._get_guide()
+
+
+def test_missing_step2_guide_fails_closed(monkeypatch, tmp_path):
+    from app.strategy import prompt_builder
+
+    monkeypatch.setattr(prompt_builder, "_DOCS_DIR", tmp_path)
+    monkeypatch.setattr(prompt_builder, "_cache", {})
+
+    with pytest.raises(RuntimeError, match="策略编写规范缺失"):
+        prompt_builder.build_step2("META = {}", "改一下")
+
+
 def test_guide_warns_against_hand_rolled_rolling_windows():
     """回归: 模型手搓 `np.cumsum` 差分算动态均线, 必然差一行 → 形状广播失败。
 
