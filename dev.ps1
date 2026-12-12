@@ -38,12 +38,20 @@ switch ($FrontendApp) {
     'v2' { $FrontendDir = Join-Path $Root 'frontend_v2'; $FrontendDefaultPort = 3012 }
     'v1' { $FrontendDir = Join-Path $Root 'frontend';    $FrontendDefaultPort = 3011 }
     # lite: 只保留策略/回测/QMT导出/模拟盘, 产物 dist-lite (见 docs/lite-build-plan.md)
-    'lite' { $FrontendDir = Join-Path $Root 'frontend_lite'; $FrontendDefaultPort = 3013
-              $env:PROFILE = 'lite' }
+    'lite' { $FrontendDir = Join-Path $Root 'frontend_lite'; $FrontendDefaultPort = 3013 }
     default {
         Write-Host "[dev] unknown FRONTEND_APP: $FrontendApp (v1 / v2 / lite)" -ForegroundColor Red
         exit 1
     }
+}
+
+# 环境变量在同一 PowerShell 会话里会残留: 跑过一次 lite 后再跑 ./dev.ps1,
+# PROFILE=lite 仍在 → 后端会按 lite 注册路由/用 lite 数据目录。这里按本次
+# 选择显式覆盖, 不让上一次启动的档位污染这一次。
+if ($FrontendApp -eq 'lite') {
+    $env:PROFILE = 'lite'
+} else {
+    Remove-Item Env:PROFILE -ErrorAction SilentlyContinue
 }
 
 # Read only launcher-owned keys. Do not execute .env as PowerShell code.
@@ -318,9 +326,11 @@ $env:BACKEND_PORT = [string]$BackendPort
 # STATIC_DIR 决定三件事: 托管哪份 SPA、源码扩展根目录(frontend_root =
 # static_dir.parent)、esbuild 发现路径。必须与本次启动的前端同源 —— 否则 v2
 # 模式下「源码导入 / 从项目导入 / 删除源码扩展」会去编译 v1 的扩展源码。
-if (-not $env:STATIC_DIR) {
-    # lite 的产物目录是 dist-lite, 与 v2 的 dist 不同名。
-    $env:STATIC_DIR = if ($FrontendApp -eq 'lite') { Join-Path $FrontendDir 'dist-lite' } else { Join-Path $FrontendDir 'dist' }
+# 每次都显式覆盖: 上一次 lite 启动留下的 dist-lite 不能带进这次 v2 启动。
+$env:STATIC_DIR = if ($FrontendApp -eq 'lite') {
+    Join-Path $FrontendDir 'dist-lite'
+} else {
+    Join-Path $FrontendDir 'dist'
 }
 $pnpmExe = (Get-Command 'pnpm.cmd' -ErrorAction SilentlyContinue).Source
 if (-not $pnpmExe) { $pnpmExe = (Get-Command 'pnpm' -ErrorAction SilentlyContinue).Source }

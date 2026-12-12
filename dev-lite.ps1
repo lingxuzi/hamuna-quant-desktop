@@ -18,9 +18,20 @@ param(
     [switch]$NoReload
 )
 
+$previousFrontendApp = $env:FRONTEND_APP
 $env:FRONTEND_APP = 'lite'
-& (Join-Path $PSScriptRoot 'dev.ps1') `
-    -BackendPort  $BackendPort  `
-    -FrontendPort $FrontendPort `
-    -Force:$Force `
-    -NoReload:$NoReload
+try {
+    & (Join-Path $PSScriptRoot 'dev.ps1') `
+        -BackendPort  $BackendPort  `
+        -FrontendPort $FrontendPort `
+        -Force:$Force `
+        -NoReload:$NoReload
+} finally {
+    # 环境变量是进程级的: 不还原的话, 同一窗口里下一次 ./dev.ps1 也会被
+    # 当成 lite 启动 (用户看到的现象: 明明跑的是 dev.ps1, 起的是 lite)。
+    if ($null -eq $previousFrontendApp) {
+        Remove-Item Env:FRONTEND_APP -ErrorAction SilentlyContinue
+    } else {
+        $env:FRONTEND_APP = $previousFrontendApp
+    }
+}
