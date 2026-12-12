@@ -98,14 +98,19 @@ def main() -> int:
     dist = _pick_dist(args.dist)
     internal = dist / "_internal"
     app_dir = internal / "app" if (internal / "app").is_dir() else dist / "app"
+    print(f"检查目录: {dist}")
+    print(f"  _internal 存在: {internal.is_dir()} / app 存在: {app_dir.is_dir()}")
     if not app_dir.is_dir():
-        raise SystemExit(f"找不到打包产物的 app 目录: {app_dir}")
+        print(f"找不到打包产物的 app 目录: {app_dir}")
+        print("dist 下现有目录: " + ", ".join(
+            sorted(p.name for p in dist.parent.iterdir() if p.is_dir())
+        ) if dist.parent.is_dir() else "dist 父目录不存在")
+        return 1
 
     expected = _expected()
     actual = _iter_files(app_dir, app_dir)
 
     missing = sorted(expected - actual)
-    print(f"打包产物: {dist}")
     print(f"app 资源: 期望 {len(expected)} 个, 实到 {len(actual & expected)} 个")
     if missing:
         print(f"缺失 {len(missing)} 个运行时资源 (打包版会少这些能力):")

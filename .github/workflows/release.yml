@@ -29,7 +29,7 @@ on:
       version:
         description: '版本号 (如 v0.1.33, 用作 Release tag 和标题; 必须与 frontend_v2/package.json 的 version 一致, 否则流水线直接失败)'
         required: true
-        default: 'v0.3.52'
+        default: 'v0.3.53'
       platforms:
         description: '要构建的平台 (逗号分隔: windows,macos,linux)'
         required: true
@@ -241,9 +241,30 @@ jobs:
         # 不在 PyInstaller 的静态分析里 —— 漏收一个, 打包版就少一块能力, 且只在
         # 运行期暴露 (典型: 缺 strategy-guide-compact.md → AI 生成策略必失败)。
         # 这里用源码树与产物的文件清单做差集, 缺一个就失败, 发版前拦住。
+        #
+        # 直接用 backend/.venv 的解释器, 不走 uv run --no-project: 那会临时建环境、
+        # 可能要联网, 校验步骤必须离线可跑、结果可复现。报告同时写进 job summary,
+        # 失败时不用登录 GitHub 也能看到缺了哪些文件。
         working-directory: backend
         shell: bash
-        run: uv run --no-project python ../scripts/check_package_parity.py --dist "dist/${{ matrix.appdir }}"
+        run: |
+          set -uo pipefail
+          if [ -x ".venv/Scripts/python.exe" ]; then
+            PY=".venv/Scripts/python.exe"
+          else
+            PY=".venv/bin/python"
+          fi
+          report="$RUNNER_TEMP/parity_report.txt"
+          "$PY" ../scripts/check_package_parity.py --dist "dist/${{ matrix.appdir }}" > "$report" 2>&1
+          status=$?
+          cat "$report"
+          {
+            echo "### 打包资源一致性校验 (dist/${{ matrix.appdir }})"
+            echo '```'
+            cat "$report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit $status
 
       - name: 生成升级保护清单
         # 二次开发升级对比基线: 对打包产出的 _internal 全量文件做 sha256。
