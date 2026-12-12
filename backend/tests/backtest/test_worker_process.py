@@ -453,13 +453,75 @@ def test_worker_terminates_child_after_cancel_grace(monkeypatch, tmp_path):
     cancel_event = threading.Event()
     cancel_event.set()
 
-    with pytest.raises(BacktestWorkerError, match="after cancellation"):
+    with pytest.raises(BacktestWorkerError, match="cancelled"):
         run_worker_task(
             {"kind": "mining", "data_dir": str(tmp_path), "config": {}},
             cancel_event=cancel_event,
         )
 
     assert process.exitcode == -15
+
+
+def test_worker_escalates_to_kill_when_terminate_is_ignored(monkeypatch, tmp_path):
+    """原生代码可能把 SIGTERM 延后到调用返回: 杀不掉要继续 SIGKILL, 不能只报错。"""
+
+    class FakeQueue:
+        def get(self, timeout):
+            raise queue.Empty
+
+        def close(self):
+            pass
+
+        def join_thread(self):
+            pass
+
+    class FakeEvent:
+        def set(self):
+            pass
+
+    class FakeProcess:
+        def __init__(self):
+            self.alive = True
+            self.exitcode = None
+            self.killed = False
+
+        def start(self):
+            pass
+
+        def is_alive(self):
+            return self.alive
+
+        def join(self, timeout=None):
+            pass
+
+        def terminate(self):
+            pass  # 模拟忽略 SIGTERM
+
+        def kill(self):
+            self.alive = False
+            self.killed = True
+            self.exitcode = -9
+
+    process = FakeProcess()
+    context = SimpleNamespace(
+        Queue=FakeQueue,
+        Event=FakeEvent,
+        Process=lambda **_kwargs: process,
+    )
+    clock = iter([0.0, 0.0, 6.0])
+    monkeypatch.setattr(worker_module.mp, "get_context", lambda _method: context)
+    monkeypatch.setattr(worker_module.time, "monotonic", lambda: next(clock))
+    cancel_event = threading.Event()
+    cancel_event.set()
+
+    with pytest.raises(BacktestWorkerError, match="cancelled"):
+        run_worker_task(
+            {"kind": "mining", "data_dir": str(tmp_path), "config": {}},
+            cancel_event=cancel_event,
+        )
+
+    assert process.killed is True
+    assert process.exitcode == -9
 
 
 def test_worker_reports_memory_evidence_when_child_killed(monkeypatch, tmp_path):

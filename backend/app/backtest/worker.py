@@ -523,6 +523,19 @@ def _worker_entry(task: dict[str, Any], event_queue, cancel_event) -> None:
         os._exit(0)
 
 
+def _stop_worker(process, *, timeout: float = 5.0) -> bool:
+    """先 SIGTERM 再 SIGKILL; 返回进程是否已退出。
+
+    原生代码 (DuckDB/polars) 会把 SIGTERM 延后到当前调用返回, 只发一次可能杀不掉。
+    """
+    process.terminate()
+    process.join(timeout=timeout)
+    if process.is_alive():
+        process.kill()
+        process.join(timeout=timeout)
+    return not process.is_alive()
+
+
 def run_worker_task(
     task: dict[str, Any],
     progress_cb: Callable[[dict], None] | None = None,
@@ -563,11 +576,11 @@ def run_worker_task(
                 if cancel_started is None:
                     cancel_started = now
                 elif now - cancel_started >= _CANCEL_GRACE_SECONDS:
-                    process.terminate()
-                    process.join(timeout=5.0)
-                    raise BacktestWorkerError(
-                        "backtest worker did not stop within 5 seconds after cancellation"
-                    )
+                    if not _stop_worker(process):
+                        raise BacktestWorkerError(
+                            "backtest worker did not stop within 5 seconds after cancellation"
+                        )
+                    raise BacktestWorkerError("backtest worker cancelled")
             if now - last_rss_check >= _RSS_CHECK_INTERVAL_S:
                 last_rss_check = now
                 # getattr: 测试替身进程可能没有 pid 属性, 缺失时按 0 处理 (不触发)
@@ -589,8 +602,7 @@ def run_worker_task(
                         footprint / 1024**3, rss / 1024**3, swap / 1024**3,
                         commit / 1024**3, rss_limit_bytes / 1024**3,
                     )
-                    process.terminate()
-                    process.join(timeout=5.0)
+                    _stop_worker(process)
                     swap_note = (
                         f", 常驻 {rss / 1024**3:.1f}GiB + 换出到 swap {swap / 1024**3:.1f}GiB"
                         if swap > 0
@@ -618,8 +630,7 @@ def run_worker_task(
                         available_bytes / 1024**3, total_bytes / 1024**3,
                         footprint / 1024**3,
                     )
-                    process.terminate()
-                    process.join(timeout=5.0)
+                    _stop_worker(process)
                     raise BacktestWorkerError(
                         f"系统可用内存不足 (物理+虚拟合计还能再给 {_gib(available_bytes)} / "
                         f"上限 {_gib(total_bytes)}), 已主动中止回测, 避免被系统强制杀掉。"
@@ -662,8 +673,7 @@ def run_worker_task(
         if process.is_alive():
             # 终态消息 (result/error) 已完整送达, 子进程只是退出收尾慢:
             # 强制结束并继续走结果/错误处理, 不把已送达的成功结果当失败丢弃。
-            process.terminate()
-            process.join(timeout=5.0)
+            _stop_worker(process)
             worker_exit_forcibly = True
             logger.warning(
                 "%s worker delivered its terminal message but did not exit within "
@@ -718,8 +728,7 @@ def run_worker_task(
             result.setdefault("worker", {}).update(parent_metrics)
         return result
     finally:
-        if process.is_alive():
-            process.terminate()
-            process.join(timeout=5.0)
+        if process.is_alive() and not _stop_worker(process):
+            logger.error("%s worker survived terminate+kill", task["kind"])
         events.close()
         events.join_thread()

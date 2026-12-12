@@ -853,7 +853,7 @@ async def strategy_stream(
                 except HeavyJobCancelledError:
                     _finish_job(job, error="回测已取消")
                 except Exception as e:
-                    _finish_job(job, error=str(e))
+                    _finish_job(job, error="回测已取消" if job.cancel_event.is_set() else str(e))
 
             # 启动后台线程 (不阻塞事件循环)
             _start_job_thread(job, _run_backtest)
@@ -1241,7 +1241,7 @@ async def optimize_robust_stream(
                     except HeavyJobCancelledError:
                         _finish_job(job, error="优化已取消")
                     except Exception as e:
-                        _finish_job(job, error=str(e))
+                        _finish_job(job, error="优化已取消" if job.cancel_event.is_set() else str(e))
 
                 _start_job_thread(job, _run_robust)
 
@@ -1453,7 +1453,7 @@ async def walkforward_stream(
                     except HeavyJobCancelledError:
                         _finish_job(job, error="walk-forward 已取消")
                     except Exception as e:
-                        _finish_job(job, error=str(e))
+                        _finish_job(job, error="walk-forward 已取消" if job.cancel_event.is_set() else str(e))
 
                 _start_job_thread(job, _run_wf)
 
