@@ -30,6 +30,11 @@ META = {"id": "custom_minute", "name": "分钟策略", "asset_types": ["stock"],
 EXECUTION_BACKEND = "minute_filter"
 ENTRY_SIGNALS = ["csgi_breakout"]
 EXIT_SIGNALS = []
+RULES = """
+1. 盘中信号触发入场
+2. 只做 A 股
+3. 按触发分钟收盘价成交
+"""
 def filter_minute_history(df, params):
     hit = df.filter(pl.col("csgi_breakout").fill_null(False))
     return hit.group_by("symbol").agg(close=pl.col("close").last(),
@@ -54,6 +59,38 @@ def test_ai_generation_rejects_minute_self_computed_condition():
     )
     result = AIStrategyGenerator(execution_backend="minute_filter").validate_code(bad)
     assert not result["valid"]
+
+
+def test_ai_generation_rejects_minute_non_stock_asset_types():
+    """分钟回测/导出当前只支持 A 股; META.asset_types 写错在生成期就拦。"""
+    bad = EXPORTABLE_MINUTE_CODE.replace('"asset_types": ["stock"]', '"asset_types": ["etf"]')
+
+    result = AIStrategyGenerator(execution_backend="minute_filter").validate_code(bad)
+
+    assert not result["valid"]
+    assert "asset_types" in (result["error"] or "")
+
+
+def test_minute_export_requires_close_and_last_datetime():
+    """回测按触发分钟收盘价入场、用 last_datetime 记录触发时间, 缺列不能导出。"""
+    from types import SimpleNamespace
+
+    from app.services.qmt_export import _minute_filter_equivalence_error
+
+    def fn(df, params):
+        return df.filter(pl.col("csgi_x")).group_by("symbol").agg(
+            close=pl.col("close").last()
+        )
+
+    strategy = SimpleNamespace(
+        filter_minute_history_fn=fn,
+        meta={"scoring": {}},
+        execution_backend="minute_filter",
+    )
+
+    error = _minute_filter_equivalence_error(strategy, {}, ["csgi_x"])
+
+    assert "last_datetime" in (error or "")
 
 
 @pytest.fixture

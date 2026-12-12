@@ -231,6 +231,8 @@ import polars as pl
 META = {
     "id": "ai_sd",
     "name": "均线多头放量",
+    "asset_types": ["stock"],
+    "timeframes": ["1d"],
     "params": [],
     "scoring": {},
 }
@@ -238,6 +240,11 @@ META = {
 EXECUTION_BACKEND = "polars_expr"
 ENTRY_SIGNALS = []
 EXIT_SIGNALS = []
+RULES = """
+1. 均线多头
+2. 放量
+3. 只做 A 股
+"""
 
 def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
     return (pl.col("ma5") > pl.col("ma20")) & (pl.col("vol_ratio_5d") > 1.5)
@@ -280,8 +287,14 @@ _MATRIX_CLASS_NOT_INSTANCE = '''"""矩阵策略 (入口写成类名)"""
 import numpy as np
 from app.backtest.matrix import make_signal_matrix
 
-META = {"id": "ai_mx", "name": "矩阵", "params": [], "scoring": {}}
+META = {"id": "ai_mx", "name": "矩阵", "asset_types": ["stock"],
+        "timeframes": ["1d"], "params": [], "scoring": {}}
 EXECUTION_BACKEND = "matrix_native"
+RULES = """
+1. 收盘价为正
+2. 只做 A 股
+3. 矩阵原生实现
+"""
 
 class MyStrategy:
     def required_fields(self):

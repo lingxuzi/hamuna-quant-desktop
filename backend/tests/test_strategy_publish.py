@@ -33,6 +33,8 @@ META = {{
     "name": "{name}",
     "description": "测试描述",
     "tags": ["测试"],
+    "asset_types": ["stock"],
+    "timeframes": ["1d"],
     "params": [],
     "scoring": {{}},
 }}

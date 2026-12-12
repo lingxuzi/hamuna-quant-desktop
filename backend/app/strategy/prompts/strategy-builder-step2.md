@@ -20,11 +20,11 @@
 
 ## 你应该做的事
 
-- 增/删/改参数 → 更新 META["params"]，同步修改当前执行后端对应的 `filter()`、`filter_history()` 或 `MATRIX_STRATEGY`；分钟策略使用 `filter_minute_history()`
+- 增/删/改参数 → 更新 META["params"]，同步修改当前执行后端对应的 `filter()`、`filter_minute_history()` 或 `MATRIX_STRATEGY`；不得引入 `filter_history()`（AI 生成链路只允许可导出 QMT 的三档后端）
 - 调整信号 → 更新 ENTRY_SIGNALS / EXIT_SIGNALS
 - 修改止损/持有 → 更新 STOP_LOSS / MAX_HOLD_DAYS
-- 调整评分 → 更新 META["scoring"]；日线使用真实数值字段或 `ma20_bias`，分钟使用函数返回的数值列，非空权重总和保持 1.0
-- 修改筛选逻辑 → 更新唯一公式；日线策略新增历史回溯时仍是 `polars_expr` + `filter()`，在模块顶层加 `LOOKBACK_DAYS = <最大滚动窗口>` 并给跨日算子加 `.over("symbol")`（只有要物化自造辅助列或按行丢行时才换 `python_history_legacy` + `filter_history()`）；分钟策略叠加日线条件时用 `daily_history_bars` 与 `daily` 注入，不得改成日线入口
+- 调整评分 → 更新 META["scoring"]；日线使用真实数值字段或 `ma20_bias`，分钟只能用盘中特征列，非空权重总和保持 1.0
+- 修改筛选逻辑 → 更新唯一公式；日线策略新增历史回溯时仍是 `polars_expr` + `filter()`，在模块顶层加 `LOOKBACK_DAYS = <最大滚动窗口>` 并给跨日算子加 `.over("symbol")`；分钟策略不得声明 `daily_history_bars`（QMT 导出只重算盘中信号，日线上下文导出后不存在）
 
 ## 规则
 

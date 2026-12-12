@@ -26,6 +26,7 @@ from app.strategy.ai_generator import (
     AIStrategyGenerator,
     _strategy_execution_backend,
     find_meta_assignment,
+    flatten_single_wrapper_scoring,
 )
 from app.strategy.ai_verify import verify_and_repair
 from app.strategy.engine import StrategyDef, StrategyEngine
@@ -856,9 +857,24 @@ def _prepare_strategy_code(req: StrategyCodeValidateRequest | StrategyCodeSaveRe
     # 安全校验始终执行 (此前 strict 字段可被客户端设 false 绕过, 已移除)
     AIStrategyGenerator._validate_safety(code)
     meta = AIStrategyGenerator._extract_meta(code)
+    # 生成链路已展平单层 features/weights; 手写/助手直接保存也走同一口径。
+    code, meta = flatten_single_wrapper_scoring(code, meta)
     AIStrategyGenerator._validate_meta_semantics(code, meta)
     # 引用列 / 后端匹配静态校验: 运行期才炸的缺列错在这里拦下
     AIStrategyGenerator._validate_source_columns(code, meta)
+    # AI 生成/保存额外对齐完整规范 (入口签名/后端 import/矩阵契约/RULES 等);
+    # 手写 custom 策略保持既有宽松行为。
+    if getattr(req, "target_source", None) == "ai":
+        from app.strategy.ai_spec_check import validate_ai_strategy_spec
+
+        validate_ai_strategy_spec(
+            code,
+            meta,
+            _strategy_execution_backend(ast.parse(code), meta),
+            # 历史 AI 策略可能没有 RULES/asset_types: 更新时只校验运行期契约,
+            # 新建 (含助手 create_strategy) 才按完整规范卡。
+            strict_meta=getattr(req, "mode", "create") == "create",
+        )
     # 注意: 这里**不**拦「空壳 filter」(一个列都没引用)。空壳闸只放在生成期 ——
     # 用户自己存草稿 (比如先存个骨架再慢慢改) 是正当用法, 拦下来只会让人没法保存。
     return {"code": code, "meta": meta}

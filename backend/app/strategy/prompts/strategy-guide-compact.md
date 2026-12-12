@@ -7,13 +7,14 @@
 1. polars 策略限用 `polars/datetime/math`；矩阵策略限用 `numpy/app.backtest.matrix`。
 2. AI 策略位于 `data/strategies/ai/`，`META.id` 用指定的 `ai_` ID。
 3. 禁止文件读写和 `open/exec/eval/__import__/getattr/…` 等危险调用；含 `__x__` 的名字/字符串(含拼接)与 `pl.os/np.lib` 等模块句柄一律禁用。
-4. `META.params` 只放可调项：必填 `id/label/type/default`；数值项加 `min/max/step`，select 加 `options`。
-5. `META.scoring` 使用真实数值字段或 `ma20_bias`；非空时权重和为 1.0。
+4. `META.params` 只放可调项：必填 `id/label/type/default`；float/int 必须给 `min/max/step`，select 必须给 `options`。
+5. `META.scoring` 必须是扁平的 `{"字段名": 权重}`，禁止嵌套成 `{"features": {...}}` / `{"weights": {...}}`；使用真实数值字段或 `ma20_bias`；非空时权重和为 1.0。
 6. `ENTRY_SIGNALS/EXIT_SIGNALS` 只选相关信号，无匹配项可为空。
 7. `RULES` 用中文列出至少 3 条核心逻辑。
-8. 优先 Polars 向量化；只用真实存在的方法（`rolling_mean/_sum/_std/_min/_max/_median`、`ewm_mean`；无 `rolling_count`）。
-9. `META` 须为顶层字面量字典（可用 `META: dict = {...}`），禁止改名或动态构造。
-10. 执行后端只能在 `polars_expr`、`matrix_native`、`minute_filter` 三档里选（必须导得进 QMT）：
+8. `META.asset_types` 必须声明（如 `["stock"]`）；`META.timeframes` 必须声明：日线 `["1d"]`、分钟 `["1m"]`。
+9. 优先 Polars 向量化；只用真实存在的方法（`rolling_mean/_sum/_std/_min/_max/_median`、`ewm_mean`；无 `rolling_count`）。
+10. `META` 须为顶层字面量字典（可用 `META: dict = {...}`），禁止改名或动态构造。
+11. 执行后端只能在 `polars_expr`、`matrix_native`、`minute_filter` 三档里选（必须导得进 QMT）：
     ① 用户要分钟/分时/盘中条件 → `minute_filter`（见下方小节）；
     ② 其余先答一句：**filter() 能不能只用 `ENTRY_SIGNALS` 里已注册的信号列拼出来？**
     能 → `polars_expr`（例：`ENTRY_SIGNALS = ["signal_limit_up"]`，
@@ -63,6 +64,7 @@ def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
 `filter()` 不会先跑 `with_columns`，不能引用自造辅助列。默认只拿到「当日一行一标的」；
 声明 `LOOKBACK_DAYS = N` 后输入变成「N 个交易日 × 全市场」，跨日算子才可用且必须带
 `.over("symbol")`（不带会串票，静默算错）。`signal_*` 已含跨日语义，可直接引用。
+`ENTRY_SIGNALS` 最多 8 个（QMT 导出真值表校验上限），`filter()` 只能引用这些信号列。
 
 enriched 只内置 ma5/10/20/30/60，没有 MA100 等其它均线：窗口内自行计算，
 `pl.col("close").rolling_mean(100).over("symbol")`（跨日算子必须带 `.over("symbol")`）。
@@ -85,6 +87,11 @@ META = {
     "order_by": "score", "descending": True, "limit": 100,
 }
 EXECUTION_BACKEND = "matrix_native"
+RULES = """
+1. MA5 上穿 MA20
+2. 只做 A 股
+3. 矩阵原生实现
+"""
 
 class ExampleMatrixStrategy:
     def required_fields(self) -> frozenset[str]:
@@ -104,6 +111,9 @@ MATRIX_STRATEGY = ExampleMatrixStrategy()
 只有 OHLCV 是属性 `market.close/open/high/low/volume`（没有 `.data`），其它 enriched
 列一律 `matrix_feature(market, "change_pct")`；有效掩码 `valid =
 np.isfinite(market.close)`（没有 `"valid"` 特征），可交易看 `market.tradable`。
+矩阵轴序是 **（交易日 × 标的）**，`market.shape == (T, A)`；不要写成（标的 × 交易日）。
+`required_fields()` 必须列出 `compute_signals` 用到的所有非 OHLCV 字段；
+`required_warmup_bars()` 必须 ≥ 用到的最大 rolling/shift 窗口（不足会静默丢早期信号）。
 自定义窗口均线/极值用 `valid_rolling_mean/max/min/std/sum(values, valid, N)`；手搓
 `np.cumsum` 差分必差一行。`valid_shift` 返回 float32（无效位 NaN），布尔序列平移后
 要 `shift(b, 1) > 0.5` 再取反，直接 `~` 会报 ufunc invert 不支持。params 里的日期是
@@ -121,12 +131,14 @@ valid_mask, window)` —— 参数名照抄，别改成 `valid`/`N`。
 
 ## minute_filter 分钟策略
 
-`META.timeframes` 必须是 `["1m"]`，只定义 `filter_minute_history(df, params)`。
+`META.timeframes` 必须是 `["1m"]`，`META.asset_types` 必须是 `["stock"]`，只定义
+`filter_minute_history(df, params)`，返回值必须包含 `symbol/close/last_datetime`
+（回测按触发分钟收盘价入场、按 last_datetime 记录触发时间）。
 输入是当日分钟 K（`symbol/datetime/open/high/low/close/volume/amount`），引擎已注入
 盘中信号列 `csgi_*`（当日条件上升沿）。导出 QMT 时函数不随脚本运行：入场只按
 `ENTRY_SIGNALS` 里声明的 `csgi_*` 重算，所以：
 
-- `ENTRY_SIGNALS` 必须非空且全是 `csgi_*`（「自定义信号」里 timeframe=intraday 的信号）；
+- `ENTRY_SIGNALS` 必须非空且全是 `csgi_*`（「自定义信号」里 timeframe=intraday 的信号），最多 6 个（导出真值表校验上限）；
 - 函数里只用 `pl.col("csgi_xxx")` 过滤和 `symbol/datetime/close` 等聚合列，
   不得写价格、量比、涨跌幅等自算条件（导出后会丢，买得比回测多）；
 - `META.scoring` 只能用盘中特征：`price/vwap/pct_vs_prev_close/pct_from_open/
@@ -138,6 +150,11 @@ valid_mask, window)` —— 参数名照抄，别改成 `valid`/`N`。
 EXECUTION_BACKEND = "minute_filter"
 ENTRY_SIGNALS = ["csgi_xxx"]
 EXIT_SIGNALS = []
+RULES = """
+1. 盘中信号触发入场
+2. 只做 A 股
+3. 按触发分钟收盘价成交
+"""
 
 def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
     hit = df.filter(pl.col("csgi_xxx").fill_null(False))

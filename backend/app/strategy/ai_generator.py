@@ -15,6 +15,7 @@ import types
 from pathlib import Path
 
 from app.indicators.pipeline import ENRICHED_COLUMNS
+from app.strategy.ai_spec_check import AI_SPEC_ERROR_PREFIX, validate_ai_strategy_spec
 from app.strategy.column_guard import check_strategy_source
 from app.strategy.matrix_api_check import (
     API_ERROR_PREFIX,
@@ -52,7 +53,7 @@ _SYSTEM_PREFIX = """你是A股量化策略设计专家。根据用户描述的�
 1. 用户可能调整的策略阈值通过 META["params"] 暴露，每项使用 id/label/type/default/min/max/step（type 支持 float/int/bool/select/date/string）；公式常数、固定窗口边界、布尔开关不必强行参数化
 2. 遵循指南中的文件结构，但优先贴合用户规则，不要为了套模板歪曲策略含义
 3. ENTRY_SIGNALS/EXIT_SIGNALS 根据策略逻辑自行选择匹配的信号列，不要照搬示例
-4. scoring 权重根据策略核心逻辑定制，总和 = 1.0；日线键使用真实数值字段或 ma20_bias，分钟键可使用 filter_minute_history 返回的数值列，不得创造未输出的评分列
+4. scoring 必须是扁平的 {"字段名": 权重} 字典（禁止嵌套成 {"features": {...}} / {"weights": {...}}），权重根据策略核心逻辑定制，总和 = 1.0；日线键使用真实数值字段或 ma20_bias，分钟键只能使用盘中特征列（见指南，不能用 filter_minute_history 自造的列，QMT 导出只重算盘中特征），不得创造未输出的评分列
 5. 优先使用 Polars 表达式、窗口函数、聚合和 with_columns/filter 实现，避免逐行/逐股 Python 循环；只有表达式难以描述的复杂状态机才使用 partition_by/to_dicts
 6. 直接输出Python代码，不要输出其他内容
 7. 元数据必须使用模块顶层的 META = {...} 或 META: dict = {...}，不得省略或改名；并且必须定义所选执行后端要求的策略入口
@@ -67,7 +68,11 @@ _FENCED_CODE_RE = re.compile(
     re.DOTALL,
 )
 _POLARS_ENTRYPOINT_ERROR = "找不到策略入口函数 filter() 或 filter_history()"
+_POLARS_EXTRA_HISTORY_ERROR = "polars_expr 策略只能定义 filter()，不能定义 filter_history()"
 _MATRIX_ENTRYPOINT_ERROR = "找不到 Matrix 策略入口 MATRIX_STRATEGY"
+_MATRIX_EXTRA_ENTRYPOINT_ERROR = (
+    "matrix_native strategy must not declare filter/filter_history/filter_minute_history"
+)
 # MatrixStrategy 是 runtime_checkable Protocol: isinstance 对「类对象」只查属性在不在,
 # 于是 MATRIX_STRATEGY = MyStrategy (漏了括号) 能通过引擎的 isinstance 检查, 直到
 # 调用 required_fields() 才炸 "missing 1 required positional argument: 'self'"。
@@ -241,6 +246,63 @@ def find_meta_assignment(code: str) -> tuple[ast.Name, ast.Dict] | None:
     return None
 
 
+def _replace_meta_value(code: str, key: str, value_repr: str) -> str:
+    """把 META 里某个键的值整段替换为给定源码 (按 AST 字节偏移切, 支持多行)。"""
+    found = find_meta_assignment(code)
+    if found is None:
+        return code
+    _target, meta_node = found
+    for key_node, value_node in zip(meta_node.keys, meta_node.values, strict=True):
+        if not isinstance(key_node, ast.Constant) or key_node.value != key:
+            continue
+        lines = code.splitlines(keepends=True)
+        start = value_node.lineno - 1
+        end = (value_node.end_lineno or value_node.lineno) - 1
+        start_col = value_node.col_offset
+        end_col = value_node.end_col_offset or value_node.col_offset
+        first = lines[start].encode("utf-8")
+        if start == end:
+            lines[start] = (
+                first[:start_col] + value_repr.encode("utf-8") + first[end_col:]
+            ).decode("utf-8")
+        else:
+            last = lines[end].encode("utf-8")
+            lines[start:end + 1] = [
+                (first[:start_col] + value_repr.encode("utf-8") + last[end_col:]).decode("utf-8")
+            ]
+        return "".join(lines)
+    return code
+
+
+def flatten_single_wrapper_scoring(code: str, meta: dict) -> tuple[str, dict]:
+    """把 ``{"features": {字段: 权重}}`` / ``{"weights": {...}}`` 展平为扁平评分。
+
+    模型偶尔会把评分包一层 features/weights。单层包装且内层是合法权重时形状
+    无歧义, 直接改写源码; 其它嵌套形状原样返回, 交给校验报错并回炉。
+    """
+    scoring = meta.get("scoring")
+    if not isinstance(scoring, dict) or len(scoring) != 1:
+        return code, meta
+    wrapper, inner = next(iter(scoring.items()))
+    if wrapper not in {"features", "weights"} or not isinstance(inner, dict) or not inner:
+        return code, meta
+    if not all(
+        isinstance(weight, (int, float)) and not isinstance(weight, bool)
+        and math.isfinite(float(weight)) and weight >= 0
+        for weight in inner.values()
+    ):
+        return code, meta
+    if not math.isclose(
+        sum(float(weight) for weight in inner.values()), 1.0, rel_tol=0.0, abs_tol=1e-6
+    ):
+        return code, meta
+    flat = {str(name): float(weight) for name, weight in inner.items()}
+    new_code = _replace_meta_value(code, "scoring", repr(flat))
+    if new_code == code:
+        return code, meta
+    return new_code, AIStrategyGenerator._extract_meta(new_code)
+
+
 def _strategy_execution_backend(tree: ast.Module, meta: dict | None = None) -> str:
     found = _top_level_assignment(tree, "EXECUTION_BACKEND")
     if found is not None:
@@ -264,6 +326,10 @@ def _strategy_execution_backend(tree: ast.Module, meta: dict | None = None) -> s
 def _strategy_entrypoint_error(code: str, meta: dict | None = None) -> str | None:
     tree = ast.parse(code)
     backend = _strategy_execution_backend(tree, meta)
+    entry_names = {
+        node.name for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
     if backend == "matrix_native":
         found = _top_level_assignment(tree, "MATRIX_STRATEGY")
         if found is None:
@@ -272,27 +338,29 @@ def _strategy_entrypoint_error(code: str, meta: dict | None = None) -> str | Non
         # 报错拖到回测/导出时才出现, 那时用户已经以为生成成功了。
         if not isinstance(found[1], ast.Call):
             return _MATRIX_INSTANCE_ERROR
+        if entry_names & {"filter", "filter_history", "filter_minute_history"}:
+            return _MATRIX_EXTRA_ENTRYPOINT_ERROR
         return None
     if backend == "minute_filter":
         if (meta or {}).get("timeframes") != ["1m"]:
             return '分钟策略 META.timeframes 必须为 ["1m"]'
-        entries = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
-        if "filter_minute_history" not in entries or entries & {"filter", "filter_history"} \
+        asset_types = (meta or {}).get("asset_types")
+        if asset_types is not None and list(asset_types) != ["stock"]:
+            return '分钟策略 META.asset_types 必须为 ["stock"] (分钟回测/导出当前仅支持 A 股)'
+        if "filter_minute_history" not in entry_names or entry_names & {"filter", "filter_history"} \
                 or _top_level_assignment(tree, "MATRIX_STRATEGY"):
             return _MINUTE_ENTRYPOINT_ERROR
         return None
-    entry_names = {
-        node.name for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-    }
-    has_polars_entrypoint = bool(entry_names & {"filter", "filter_history"})
     if backend == "python_history_legacy":
         # 引擎加载期要求 python_history_legacy 只定义 filter_history ——
         # 生成期就拦, 否则代码过了校验却在加载时被拒 (smoke 只能报 unknown strategy)。
         if "filter_history" not in entry_names or "filter" in entry_names:
             return _HISTORY_ENTRYPOINT_ERROR
         return None
-    if not has_polars_entrypoint:
+    # polars_expr: 引擎加载期要求只定义 filter, 不能混入 filter_history。
+    if "filter_history" in entry_names:
+        return _POLARS_EXTRA_HISTORY_ERROR
+    if "filter" not in entry_names:
         return _POLARS_ENTRYPOINT_ERROR
     return None
 
@@ -499,6 +567,9 @@ class AIStrategyGenerator:
                 "error": f"解析META失败: {e}",
             }
 
+        # 单层 features/weights 包装的评分形状无歧义, 先展平再校验。
+        code, meta = flatten_single_wrapper_scoring(code, meta)
+
         backend = _strategy_execution_backend(ast.parse(code), meta)
         if self._execution_backend is not None and backend != self._execution_backend:
             return {"code": code, "meta": meta, "valid": False,
@@ -567,6 +638,17 @@ class AIStrategyGenerator:
                 "error": api_error_message(api_problems),
             }
 
+        # 后端专属 import / 入口签名 / 矩阵静态契约 / RULES 等规范闸。
+        try:
+            validate_ai_strategy_spec(code, meta, backend)
+        except ValueError as e:
+            return {
+                "code": code,
+                "meta": meta,
+                "valid": False,
+                "error": str(e),
+            }
+
         return {
             "code": code,
             "meta": meta,
@@ -579,8 +661,10 @@ class AIStrategyGenerator:
         error = result.get("error") or ""
         return error.startswith("解析META失败:") or error in {
             _POLARS_ENTRYPOINT_ERROR,
+            _POLARS_EXTRA_HISTORY_ERROR,
             _MATRIX_ENTRYPOINT_ERROR,
             _MATRIX_INSTANCE_ERROR,
+            _MATRIX_EXTRA_ENTRYPOINT_ERROR,
             _MINUTE_ENTRYPOINT_ERROR,
             _HISTORY_ENTRYPOINT_ERROR,
         } or error.startswith((
@@ -598,6 +682,8 @@ class AIStrategyGenerator:
             # 安全白名单拦截 (禁止 import/引用/访问...): 模型常顺手 import 越界模块,
             # 直接报错给用户不如让模型自己改一遍。
             "禁止",
+            # AI 规范闸 (后端 import / 入口签名 / 矩阵契约 / RULES/params 等)。
+            AI_SPEC_ERROR_PREFIX,
         ))
 
     @staticmethod
@@ -621,7 +707,37 @@ class AIStrategyGenerator:
             return
         from app.strategy.feature_deps import collect_referenced_columns
 
-        referenced, uninferable = collect_referenced_columns([code])
+        tree = ast.parse(code)
+        filter_node = next(
+            (node for node in tree.body
+             if isinstance(node, ast.FunctionDef) and node.name == "filter"),
+            None,
+        )
+        if filter_node is None:
+            return  # 入口缺失由 _strategy_entrypoint_error 负责
+        # 只扫 filter() 及其调用的本文件辅助函数: 其它函数里的 pl.col 不能掩盖
+        # filter 返回 pl.lit(True)。辅助函数递归收集, 避免把合法委托误判为空壳。
+        module_functions = {
+            node.name: node for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        segments: list[str] = []
+        visited: set[str] = set()
+        stack = [filter_node]
+        while stack:
+            current = stack.pop()
+            if current.name in visited:
+                continue
+            visited.add(current.name)
+            segment = ast.get_source_segment(code, current)
+            if segment:
+                segments.append(segment)
+            for child in ast.walk(current):
+                if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+                    callee = module_functions.get(child.func.id)
+                    if callee is not None and callee.name not in visited:
+                        stack.append(callee)
+        referenced, uninferable = collect_referenced_columns(segments)
         if uninferable or referenced:
             return
         raise ValueError(
@@ -772,12 +888,21 @@ class AIStrategyGenerator:
             entrypoint_requirement = (
                 "保留原执行后端，并定义对应的 filter() 或 filter_history()"
             )
+        # 模型常把评分写成 {"features": {...}} / {"weights": {...}}; 只说
+        # 「权重必须是非负数值」它未必知道该展平成什么, 这里直接给目标形状。
+        scoring_requirement = ""
+        if error.startswith("META.scoring"):
+            scoring_requirement = (
+                '\nMETA.scoring 必须直接写成扁平字典 {"字段名": 权重}，例如 '
+                '{"ma20_bias": 0.6, "vol_ratio_5d": 0.4}；'
+                '不要写成 {"features": {...}} 或 {"weights": {...}}。'
+            )
         prompt = f"""上一次生成的策略代码未通过{context}。
 
 校验错误：{error}
 
 请输出修复后的完整策略 Python 文件。必须保留原策略意图和参数，使用模块顶层
-META = {{...}}，{entrypoint_requirement}。只输出完整 Python 代码。
+META = {{...}}，{entrypoint_requirement}。{scoring_requirement}只输出完整 Python 代码。
 
 上一次代码：
 ```python

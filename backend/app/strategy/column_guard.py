@@ -20,8 +20,7 @@ from app.strategy.scoring import VIRTUAL_SCORING_DEPENDENCIES
 logger = logging.getLogger(__name__)
 
 # 信号列前缀: 内置种子 signal_* / 用户自定义 csg_* / 盘中 csgi_*。
-# csg_/csgi_ 是用户数据, 静态不可知 → 按前缀放行 (运行期由引擎校验缺列)。
-_SIGNAL_PREFIXES = ("csg_", "csgi_")
+# csg_/csgi_ 是用户数据, 静态不可知 → 按后端前缀放行 (运行期由引擎校验缺列)。
 
 # signal_ 前缀曾整体放行, 导致模型编造 signal_ma_golden_5_60 这类不存在的列
 # 也能过校验; filter() 里那条件永远是 False, 策略静默退化成「买全市场」
@@ -266,11 +265,14 @@ def check_strategy_source(code: str, backend: str, meta: dict | None = None) -> 
     local = set() if backend == "polars_expr" else _local_columns(tree)
     allowed = _allowed_columns(backend, meta)
     registered_signals = _registered_signal_columns()
+    # 自定义信号前缀按后端区分: 日线用 csg_*, 分钟用 csgi_*。混用会在运行期
+    # 才炸 (日线帧没有 csgi_、分钟帧没有 csg_), 生成/保存期提前拦。
+    signal_prefixes = ("csgi_",) if backend == "minute_filter" else ("csg_",)
     missing = sorted(
         name
         for name in referenced
         if name not in allowed
-        and not name.startswith(_SIGNAL_PREFIXES)
+        and not name.startswith(signal_prefixes)
         and name not in local
         and not (name.startswith(_BUILTIN_SIGNAL_PREFIX) and name in registered_signals)
     )

@@ -51,6 +51,11 @@ META = {"id": "ai_ok", "name": "好策略", "description": "d",
         "asset_types": ["stock"], "timeframes": ["1d"], "params": [], "scoring": {},
         "order_by": "score", "descending": True, "limit": 100}
 EXECUTION_BACKEND = "matrix_native"
+RULES = """
+1. 收盘价为正
+2. 只做 A 股
+3. 矩阵原生实现
+"""
 
 class OkMatrixStrategy:
     def required_fields(self):

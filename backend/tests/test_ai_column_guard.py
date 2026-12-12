@@ -110,6 +110,34 @@ def test_valid_polars_strategy_passes():
     assert _source_problems(VALID_POLARS_CODE) == ""
 
 
+def test_polars_rejects_intraday_signal_prefix():
+    """csgi_* 只注入分钟帧; 日线 filter() 引用它运行期才炸, 生成期提前拦。"""
+    code = VALID_POLARS_CODE.replace('pl.col("volume")', 'pl.col("csgi_intraday")')
+
+    error = _source_problems(code)
+
+    assert "csgi_intraday" in error
+
+
+def test_minute_rejects_daily_custom_signal_prefix():
+    """csg_* 是日线自定义信号; 分钟帧只注入 csgi_*, 混用会运行期缺列。"""
+    code = '''import polars as pl
+META = {"id": "ai_minute", "name": "分钟", "asset_types": ["stock"],
+        "timeframes": ["1m"], "params": [], "scoring": {}}
+EXECUTION_BACKEND = "minute_filter"
+ENTRY_SIGNALS = ["csgi_ok"]
+
+def filter_minute_history(df, params):
+    hit = df.filter(pl.col("csg_daily"))
+    return hit.group_by("symbol").agg(
+        close=pl.col("close").last(), last_datetime=pl.col("datetime").max())
+'''
+
+    error = _source_problems(code)
+
+    assert "csg_daily" in error
+
+
 def test_valid_history_strategy_passes():
     assert _source_problems(VALID_HISTORY_CODE) == ""
 

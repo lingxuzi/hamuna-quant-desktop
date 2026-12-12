@@ -270,6 +270,12 @@ def _minute_filter_equivalence_error(strategy, params: dict, entry_columns: list
         return "filter_minute_history() 在导出校验时无法求值: %s" % exc
     if not isinstance(out, pl.DataFrame) or "symbol" not in out.columns:
         return "filter_minute_history() 必须返回含 symbol 列的 DataFrame"
+    missing_columns = [name for name in ("close", "last_datetime") if name not in out.columns]
+    if missing_columns:
+        return (
+            "filter_minute_history() 返回值缺少列 " + ", ".join(missing_columns)
+            + " (分钟回测按触发分钟收盘价入场, 用 last_datetime 记录触发时间)"
+        )
     actual = set(str(value) for value in out["symbol"].to_list())
     expected = {symbol for index, symbol in enumerate(symbols) if index}
     if actual != expected:

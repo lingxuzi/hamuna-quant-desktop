@@ -13,9 +13,9 @@ def test_ai_strategy_generator_uses_compact_guide():
 
     assert "AI 策略生成精简指南" in guide
     assert "策略示例" not in guide
-    # 上限是防「提示词无限膨胀」, 不是精确预算: 评分字段形状/空壳 filter 的说明
-    # 是模型反复犯的错对应的闸, 值得占这点长度 (7KB 出头仍是紧凑量级)。
-    assert len(guide) < 7300
+    # 上限是防「提示词无限膨胀」, 不是精确预算: 评分字段形状/空壳 filter/矩阵轴序/
+    # 分钟返回值这些模型反复犯的错对应的闸, 值得占这点长度 (7.5KB 出头仍是紧凑量级)。
+    assert len(guide) < 8000
 
 
 def test_guide_warns_against_hand_rolled_rolling_windows():
@@ -76,7 +76,9 @@ def test_build_step2_uses_runtime_meta_constraints():
 
     assert "权重总和保持 1.0" in prompt
     assert "权重总和保持 100" not in prompt
-    assert "filter()`、`filter_history()` 或 `MATRIX_STRATEGY" in prompt
+    assert "filter()`、`filter_minute_history()` 或 `MATRIX_STRATEGY" in prompt
+    assert "不得引入 `filter_history()`" in prompt
+    assert "不得声明 `daily_history_bars`" in prompt
     assert "没有匹配信号时允许为空" in prompt
     assert "模块顶层字面量字典" in prompt
 

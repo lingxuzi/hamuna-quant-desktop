@@ -16,6 +16,8 @@ META = {
     "name": "English Placeholder",
     "description": "model desc",
     "tags": ["AI"],
+    "asset_types": ["stock"],
+    "timeframes": ["1d"],
     "params": [],
     "scoring": {},
 }
@@ -24,6 +26,11 @@ ENTRY_SIGNALS = []
 EXIT_SIGNALS = []
 STOP_LOSS = -0.05
 MAX_HOLD_DAYS = 20
+RULES = """
+1. 规则一
+2. 规则二
+3. 规则三
+"""
 
 def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
     return pl.lit(True)
@@ -225,9 +232,29 @@ def test_validate_code_rejects_missing_strategy_entrypoint():
 def test_validate_code_accepts_matrix_strategy_entrypoint():
     from app.strategy.ai_generator import AIStrategyGenerator
 
-    code = '''META = {"id": "matrix", "execution_backend": "matrix_native"}
+    code = '''import numpy as np
+from app.backtest.matrix import MarketDataMatrix, SignalMatrix, make_signal_matrix
+
+META = {"id": "matrix", "name": "矩阵", "asset_types": ["stock"],
+        "timeframes": ["1d"], "params": [], "scoring": {}}
 EXECUTION_BACKEND = "matrix_native"
-MATRIX_STRATEGY = object()
+RULES = """
+1. 规则一
+2. 规则二
+3. 规则三
+"""
+
+class MyMatrixStrategy:
+    def required_fields(self):
+        return frozenset({"close"})
+
+    def required_warmup_bars(self, params):
+        return 60
+
+    def compute_signals(self, market, params):
+        return make_signal_matrix(market.shape, entry=(market.close > 0))
+
+MATRIX_STRATEGY = MyMatrixStrategy()
 '''
 
     result = AIStrategyGenerator().validate_code(code)

@@ -44,6 +44,8 @@ run_backtest 验证; 条件字段拿不准时先查询核实再生成。\
 声明式条件表达不了的复杂逻辑(多因子评分、自定义列计算、跨日时序)才用 create_strategy, \
 且必须两步: 先调 create_strategy(show_guide=true) 拿编写规范, 再按规范写出完整代码调用 \
 create_strategy(name, description, code) 保存。不要跳过第一步凭印象写。\
+策略 META.scoring 必须写成扁平的 {{"字段名": 权重}} 字典, 禁止嵌套成 {{"features": {{...}}}} 或 \
+{{"weights": {{...}}}}; 保存校验失败时按报错修正后重试一次, 不要原样重复提交。\
 保存后是草稿态, 提示用户去策略页发布。
 - 分钟策略已有 minute_filter 执行后端，入口 filter_minute_history(df, params)，\
 META.timeframes=["1m"]，当前仅支持 A 股。遇到分钟涨幅、分钟均量、分钟滚动窗口等需求，\
