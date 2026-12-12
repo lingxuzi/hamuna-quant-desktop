@@ -91,6 +91,15 @@ def _pick_dist(explicit: str | None) -> Path:
 
 
 def main() -> int:
+    # Windows 控制台默认 cp936/cp1252, 打印中文会 UnicodeEncodeError → 退出码 1。
+    # GitHub Actions 的 windows runner 正是这种环境 (步骤 0 秒失败就是它)。
+    # 与 app/__init__.py 同一手法: 强制 UTF-8 + 替换不可编码字符。
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 - 老解释器没有 reconfigure
+            pass
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dist", default="", help="打包产物目录 (默认取 backend/dist 下最新的)")
     args = parser.parse_args()
