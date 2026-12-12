@@ -29,7 +29,7 @@ on:
       version:
         description: '版本号 (如 v0.1.33, 用作 Release tag 和标题; 必须与 frontend_v2/package.json 的 version 一致, 否则流水线直接失败)'
         required: true
-        default: 'v0.3.51'
+        default: 'v0.3.52'
       platforms:
         description: '要构建的平台 (逗号分隔: windows,macos,linux)'
         required: true
@@ -235,6 +235,15 @@ jobs:
           # packaging/lite_runtime_hook.py, 在进程启动前写 PROFILE=lite。
           HQUANT_FRONTEND: ${{ matrix.edition }}
         run: uv run pyinstaller ../packaging/hquant.spec --noconfirm
+
+      - name: 校验打包资源与源码一致 (防漏收运行时文件)
+        # 按路径读取的资源 (prompts/ 编写规范、research 模板、seeds、custom 扩展)
+        # 不在 PyInstaller 的静态分析里 —— 漏收一个, 打包版就少一块能力, 且只在
+        # 运行期暴露 (典型: 缺 strategy-guide-compact.md → AI 生成策略必失败)。
+        # 这里用源码树与产物的文件清单做差集, 缺一个就失败, 发版前拦住。
+        working-directory: backend
+        shell: bash
+        run: uv run --no-project python ../scripts/check_package_parity.py --dist "dist/${{ matrix.appdir }}"
 
       - name: 生成升级保护清单
         # 二次开发升级对比基线: 对打包产出的 _internal 全量文件做 sha256。

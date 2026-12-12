@@ -206,6 +206,8 @@ datas += [(FRONTEND_DIST, "static")]
 # frontend_v2/package.json → 包根 (app/__init__.py frozen 模式读 _MEIPASS/package.json,
 # __version__ 与安装包 AppVersion / 页面显示同源, 版本号只改 package.json 一处)
 datas += [(str(ROOT / "frontend_v2" / "package.json"), ".")]
+# VERSION → 包根 (config_backup 的 manifest 记来源版本; dev 读仓库根 VERSION)
+datas += [(str(ROOT / "VERSION"), ".")]
 # 研究模板 → app/strategy/research/ (importlib 动态加载, 不能进 PYZ; 挖掘功能依赖)
 datas += [(RESEARCH_TEMPLATE, "app/strategy/research")]
 # 策略种子 → app/strategy/seeds/ (启动时按路径读取种入 custom, 不进 PYZ)
