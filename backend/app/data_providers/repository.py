@@ -836,6 +836,16 @@ class KlineRepository:
             logger.warning("repository refresh callback failed", exc_info=True)
 
     @property
+    def enriched_warming(self) -> bool:
+        """后台 enriched 预热是否进行中 (只读)。
+
+        预热中 get_enriched_latest / get_enriched_range 会返回空, 重计算调用方
+        (选股等) 若立刻自己再算一遍, 会和预热线程并发做同一份全市场指标计算。
+        上层用本属性决定「有界等待」还是「接受降级」。
+        """
+        return self._enriched_warming
+
+    @property
     def enriched_ready(self) -> bool:
         """enriched 缓存是否已就绪 (非 None 且不在后台预热中)。"""
         return (

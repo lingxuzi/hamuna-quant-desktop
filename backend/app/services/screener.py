@@ -63,6 +63,10 @@ _HISTORY_CACHE_TTL = 120.0  # 秒
 # load_prior_consecutive 最多回看多少个已存在的日分区 (缺列时继续往前找的上限)
 _PRIOR_PARTITION_SCAN = 10
 
+# 后台 enriched 预热中等待其完成的上限。预热在低配机上可达数十秒; 超时后
+# 仍走原来的慢路径 (不与预热线程无限互相等待)。
+_ENRICHED_WARMUP_WAIT_S = 30.0
+
 
 @dataclass
 class ScreenerResult:
@@ -100,6 +104,25 @@ class ScreenerService:
         if root is not None:
             assert_usable(root, self.asset_type, end=end, enriched_only=enriched_only)
 
+    def _wait_for_enriched_warmup(self) -> None:
+        """后台预热中时有界等待, 复用预热结果而不是并发重算。
+
+        选股首次进入常在应用启动预热期间发生: 此时 repo 缓存为空, 慢路径会再跑
+        一遍 150 天全市场指标 (实测 ~8.5s), 与预热线程抢 CPU/内存, 首次结果
+        反而更慢。等预热完成后直接命中缓存; 超时按原逻辑降级到慢路径。
+        """
+        if not getattr(self.repo, "enriched_warming", False):
+            return
+        deadline = time.monotonic() + _ENRICHED_WARMUP_WAIT_S
+        while getattr(self.repo, "enriched_warming", False):
+            if time.monotonic() >= deadline:
+                logger.info(
+                    "enriched warmup still running after %.0fs, using fallback path",
+                    _ENRICHED_WARMUP_WAIT_S,
+                )
+                return
+            time.sleep(0.2)
+
     def _load_enriched_for_date(self, target_date: date) -> pl.DataFrame:
         """从 enriched parquet 读取指定日期的基础数据并即时计算完整指标+信号。
 
@@ -107,6 +130,7 @@ class ScreenerService:
         对于最新日, 优先使用内存缓存 (已包含完整指标)。
         """
         self._assert_integrity(target_date, enriched_only=True)
+        self._wait_for_enriched_warmup()
         # 优先使用 repo 最新日缓存
         cache, cache_date = self.repo.get_enriched_latest_asset(self.asset_type)
         if cache is not None and not cache.is_empty() and cache_date == target_date:
@@ -286,6 +310,7 @@ class ScreenerService:
         缓存 miss 时走 scan_parquet + compute_indicators 慢路径。
         """
         self._assert_integrity(target_date, enriched_only=True)
+        self._wait_for_enriched_warmup()
         # 优先级 1: repo 级预计算缓存 (启动时 _refresh_enriched 已计算完整历史; 仅 stock)
         t0 = time.perf_counter()
         if self.asset_type == "stock":
@@ -566,6 +591,27 @@ class ScreenerService:
                 df = self.repo.get_minute_by_dates(symbols, [fallback])
         return df
 
+    def _latest_partition_date(self) -> date | None:
+        """enriched 目录里最新的工作日分区。用于 repo 内存缓存未就绪的冷启动。
+
+        与旧 DuckDB ``max(date)`` 回退同口径: 排除周末残留分区 (历史版本在非交易日
+        落盘留下的)。
+        """
+        latest: date | None = None
+        try:
+            for part in (self.repo.store.data_dir / self._enriched_dirname).glob("date=*"):
+                try:
+                    value = date.fromisoformat(part.name.removeprefix("date="))
+                except ValueError:
+                    continue
+                if value.weekday() >= 5:
+                    continue
+                if latest is None or value > latest:
+                    latest = value
+        except OSError:
+            return None
+        return latest
+
     def latest_date(self) -> date | None:
         if self.asset_type != "stock":
             _, d = self.repo.get_enriched_latest_asset(self.asset_type)
@@ -573,7 +619,12 @@ class ScreenerService:
         d = self.repo.enriched_latest_date()
         if d:
             return d
-        # 回退 DuckDB
+        # 回退 1: 枚举分区目录 (O(天数))。旧实现先走 DuckDB max(date) 全表扫描
+        # (214MB enriched, 实测 ~0.8s), 冷启动每次选股都白付一次。
+        d = self._latest_partition_date()
+        if d is not None:
+            return d
+        # 回退 2: DuckDB (目录不可读/为空时的兜底)
         try:
             # 与 repo._latest_enriched_date_duckdb 同口径: 排除周末残留分区
             res = self.repo.execute_one(
