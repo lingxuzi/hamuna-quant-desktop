@@ -78,6 +78,9 @@ def _raise_if_matrix_cancelled(cancel_event: threading.Event | None) -> None:
 _MATRIX_DISK_CACHE_LOCK = threading.RLock()
 _MATRIX_DISK_CACHE_LEASES: dict[str, int] = {}
 _MATRIX_DISK_CACHE_PENDING_DELETE: set[str] = set()
+# 进程启动时刻: 早于它的 .tmp 缓存目录不可能是本进程创建的 (见 _prune_stale_staging_dirs)
+_PROCESS_STARTED_NS = time.time_ns()
+_STALE_STAGING_GRACE_NS = 10 * 60 * 1_000_000_000
 _ACTIVE_MATRIX_CACHE: ContextVar[MatrixComputeCache | None] = ContextVar(
     "active_matrix_compute_cache",
     default=None,
@@ -755,6 +758,7 @@ def load_market_data_matrix_from_parquet(
 
     cache_dir = Path(cache_root)
     cache_dir.mkdir(parents=True, exist_ok=True)
+    _prune_stale_staging_dirs(cache_dir)
     requested_partitions = (
         {}
         if source_generation
@@ -1910,6 +1914,26 @@ def _slice_and_project_market_data_matrix(
         vector_fields=frozenset(),
         cache_timing_ms=sliced.cache_timing_ms,
     )
+
+
+def _prune_stale_staging_dirs(root: Path) -> None:
+    """清理被强杀的回测留下的半成品缓存目录。
+
+    正常异常路径会 rmtree 自己的临时目录, 但 worker 被 SIGKILL (取消宽限、内存
+    上限、OOM) 时 except 不执行, ``.<digest>.<uuid>.tmp`` 会永久留在磁盘上 ——
+    单次构建可达数百 MiB, 且按字节裁剪只匹配 ``v*-*``, 永远清不到它。连续取消/
+    重跑回测时磁盘被一点点吃掉, 回测越来越慢。
+
+    只删「本进程启动前就已存在」且 10 分钟没有写入的目录: 本进程的临时目录一定
+    晚于启动时间; 同机其它实例正在构建的目录 mtime 仍在更新, 也不会被误删。
+    """
+    cutoff = min(_PROCESS_STARTED_NS, time.time_ns() - _STALE_STAGING_GRACE_NS)
+    for path in root.glob(".*.tmp"):
+        try:
+            if path.is_dir() and path.stat().st_mtime_ns < cutoff:
+                shutil.rmtree(path, ignore_errors=True)
+        except OSError:
+            continue
 
 
 def _prune_matrix_disk_cache(

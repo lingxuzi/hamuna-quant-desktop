@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import logging
+import os
 import threading
 from dataclasses import replace
 from datetime import date, timedelta
@@ -1242,3 +1243,21 @@ def test_strategy_engine_run_all_builds_one_shared_matrix():
     assert build.call_count == 1
     assert results["macd_golden"].total == 1
     assert results["macd_copy"].total == 1
+
+
+def test_stale_staging_dirs_from_killed_workers_are_pruned(tmp_path):
+    """被 SIGKILL 的回测 worker 不会走 except 清理, 残留 .tmp 缓存必须由下次加载清掉。"""
+    cache_root = tmp_path / "matrix_cache"
+    cache_root.mkdir()
+    stale = cache_root / ".v6-deadbeef.0123456789abcdef.tmp"
+    stale.mkdir()
+    (stale / "matrix.bin").write_bytes(b"x" * 1024)
+    fresh = cache_root / ".v6-cafe.0123456789abcdef.tmp"
+    fresh.mkdir()
+    old_ns = matrix_module._PROCESS_STARTED_NS - 3_600 * 10**9
+    os.utime(stale, ns=(old_ns, old_ns))
+
+    matrix_module._prune_stale_staging_dirs(cache_root)
+
+    assert not stale.exists()
+    assert fresh.exists()
