@@ -2436,20 +2436,6 @@ class BacktestEngine:
                 return True
             return config.minute_fill and bool(minute_cache)
 
-        def _can_buy(time_id: int, asset_id: int) -> tuple[bool, str]:
-            if not matrix.tradable[time_id, asset_id]:
-                return False, "buy_suspended"
-            if not _valid_price(entry_prices[time_id, asset_id]):
-                return False, "buy_invalid_price"
-            if config.entry_fill == "close_t" and bool(matrix.limit_up_locked[time_id, asset_id]):
-                # close_t 按信号日收盘价成交: 收盘封板(含一字)在收盘价的买队排队
-                # 现实中排不进, 一律拦截 — 旧实现只拦一字板, 尾盘封板股按涨停价
-                # "成交"导致回测收益虚高。open_t+1 按次日开盘成交, 不受此限。
-                return False, "buy_limit_up"
-            if _one_price_limit(time_id, asset_id, "up"):
-                return False, "buy_limit_up"
-            return True, ""
-
         def _can_sell(time_id: int, asset_id: int, override: float | None = None) -> tuple[bool, str]:
             if not matrix.tradable[time_id, asset_id]:
                 return False, "sell_suspended"
@@ -2653,25 +2639,73 @@ class BacktestEngine:
 
             if time_id < time_count - 1 and max_positions > 0:
                 candidates: list[tuple[int, float]] = []
-                for asset_id in np.flatnonzero(matrix.entry[time_id]):
-                    asset = int(asset_id)
-                    if asset in positions:
-                        continue
-                    if asset in sold_today:
-                        _count("buy_same_day_reentry")
-                        continue
-                    ok, blocked = _can_buy(time_id, asset)
-                    if not ok:
-                        _count(blocked)
-                        continue
-                    score = _matrix_entry_score(matrix, time_id, asset)
-                    if config.score_min is not None and score < config.score_min:
-                        _count("buy_score_filter")
-                        continue
-                    if config.score_max is not None and score > config.score_max:
-                        _count("buy_score_filter")
-                        continue
-                    candidates.append((asset, score))
+                row_candidates = np.flatnonzero(matrix.entry[time_id])
+                if row_candidates.size:
+                    # 持仓/当日卖出是状态相关的, 留在 Python 查表; 可交易、价格
+                    # 有效、涨跌停这些闸门一次向量化 —— 逐候选调 numpy 标量读
+                    # 一年要开十几万次, 是撮合环节最大的一块开销。
+                    kept: list[int] = []
+                    reentry = 0
+                    for asset in row_candidates.tolist():
+                        if asset in positions:
+                            continue
+                        if asset in sold_today:
+                            reentry += 1
+                            continue
+                        kept.append(asset)
+                    if reentry:
+                        execution_stats["buy_same_day_reentry"] += reentry
+                    if kept:
+                        idx = np.asarray(kept, dtype=np.intp)
+                        # tradable / limit_up_locked 是 uint8 0/1 不是 bool, 直接取反
+                        # 会把 0 变成 255 全判真, 必须显式转 bool。
+                        tradable = matrix.tradable[time_id, idx] != 0
+                        prices = entry_prices[time_id, idx]
+                        price_ok = (prices > 0) & (prices < math.inf)
+                        blocked_suspended = ~tradable
+                        blocked_invalid = ~blocked_suspended & ~price_ok
+                        # 价格判等按 float64 算, 与逐候选 Python float 口径逐位一致
+                        # (float32 减法会舍入, 边界上可能翻转比较结果)。
+                        open_ = matrix.open[time_id, idx].astype(np.float64)
+                        high = matrix.high[time_id, idx].astype(np.float64)
+                        low = matrix.low[time_id, idx].astype(np.float64)
+                        close = matrix.close[time_id, idx].astype(np.float64)
+                        valid_prices = (
+                            (open_ > 0) & (open_ < math.inf)
+                            & (high > 0) & (high < math.inf)
+                            & (low > 0) & (low < math.inf)
+                            & (close > 0) & (close < math.inf)
+                        )
+                        same_price = (
+                            np.maximum(np.maximum(open_, high), np.maximum(low, close))
+                            - np.minimum(np.minimum(open_, high), np.minimum(low, close))
+                            <= np.maximum(np.abs(close) * 1e-4, 0.01)
+                        )
+                        locked = matrix.limit_up_locked[time_id, idx] != 0
+                        one_price_limit = tradable & valid_prices & same_price & locked
+                        limit_up = locked if config.entry_fill == "close_t" else one_price_limit
+                        blocked_limit = ~blocked_suspended & price_ok & limit_up
+                        execution_stats["buy_suspended"] += int(blocked_suspended.sum())
+                        execution_stats["buy_invalid_price"] += int(blocked_invalid.sum())
+                        execution_stats["buy_limit_up"] += int(blocked_limit.sum())
+                        passable = ~(blocked_suspended | blocked_invalid | blocked_limit)
+
+                        source_time = matrix.entry_signal_time[time_id, idx]
+                        scores = np.where(
+                            source_time < 0,
+                            np.float32(0.0),
+                            matrix.score[np.maximum(source_time, 0), idx],
+                        ).astype(np.float64)
+                        score_blocked = np.zeros(idx.shape, dtype=bool)
+                        if config.score_min is not None:
+                            score_blocked |= scores < config.score_min
+                        if config.score_max is not None:
+                            score_blocked |= scores > config.score_max
+                        score_blocked &= passable
+                        execution_stats["buy_score_filter"] += int(score_blocked.sum())
+
+                        for position in np.flatnonzero(passable & ~score_blocked).tolist():
+                            candidates.append((kept[position], float(scores[position])))
                 candidates.sort(key=lambda item: item[1], reverse=True)
                 slots = max_positions - len(positions)
                 if slots <= 0:

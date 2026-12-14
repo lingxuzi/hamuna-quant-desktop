@@ -89,8 +89,8 @@ class MACDGoldenMatrixStrategy:
             market.shape,
             entry=entry.astype(np.uint8),
             exit=dead.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(dead, 0, -1).astype(np.int16),
+            entry_signal_code=np.where(entry, np.int16(0), np.int16(-1)),
+            exit_signal_code=np.where(dead, np.int16(0), np.int16(-1)),
             entry_signal_ids=("signal_macd_golden",),
             exit_signal_ids=("signal_macd_dead",),
         )

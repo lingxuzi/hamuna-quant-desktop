@@ -71,8 +71,8 @@ class VolumePriceSurgeMatrixStrategy:
             market.shape,
             entry=entry.astype(np.uint8),
             exit=breakdown.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(breakdown, 0, -1).astype(np.int16),
+            entry_signal_code=np.where(entry, np.int16(0), np.int16(-1)),
+            exit_signal_code=np.where(breakdown, np.int16(0), np.int16(-1)),
             entry_signal_ids=("signal_ma20_breakout",),
             exit_signal_ids=("signal_ma20_breakdown",),
         )

@@ -88,8 +88,8 @@ class RSIMidlinePullbackMatrixStrategy:
             market.shape,
             entry=entry.astype(np.uint8),
             exit=exit_.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
-            exit_signal_code=np.where(exit_, 0, -1).astype(np.int16),
+            entry_signal_code=np.where(entry, np.int16(0), np.int16(-1)),
+            exit_signal_code=np.where(exit_, np.int16(0), np.int16(-1)),
             entry_signal_ids=("signal_rsi_midline_pullback",),
             exit_signal_ids=("signal_rsi_midline_fail",),
         )

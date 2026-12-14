@@ -67,7 +67,7 @@ class LimitUpMomentumMatrixStrategy:
         return make_signal_matrix(
             market.shape,
             entry=entry.astype(np.uint8),
-            entry_signal_code=np.where(entry, 0, -1).astype(np.int16),
+            entry_signal_code=np.where(entry, np.int16(0), np.int16(-1)),
             entry_signal_ids=("signal_limit_up",),
         )
 

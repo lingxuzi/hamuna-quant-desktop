@@ -60,6 +60,9 @@ _DIRECT_MATRIX_LOADER_VERSION = 6   # 6: 涨跌停锁改用带宽自证 + 注册
 _MATRIX_AXIS_INDEX_VERSION = 1
 _ARROW_BATCH_SIZE = 131_072
 _SCORE_ASSET_CHUNK_SIZE = 256
+# 指标 kernel 的分块宽度 (标的数): 每行读一段连续的列, 256 个 float32 = 1KB,
+# 正好 16 条 cache line; 再窄反而会因为每行的循环开销掉速。
+_KERNEL_ASSET_TILE = 256
 _ROLLING_MATERIALIZED_WINDOW_BUDGET_BYTES = 32 * 1024 * 1024
 _MATRIX_DISK_CACHE_DEFAULT_MAX_BYTES = 512 * 1024 * 1024
 
@@ -85,10 +88,41 @@ _ACTIVE_MATRIX_CACHE: ContextVar[MatrixComputeCache | None] = ContextVar(
     "active_matrix_compute_cache",
     default=None,
 )
-_ACTIVE_VALID_BAR_INDEX: ContextVar[Any] = ContextVar(
-    "active_valid_bar_index",
+
+
+class _FeatureMemo:
+    """一次 pipeline 运行内的特征复用表。
+
+    特征是 (行情, 名字) 的纯函数, 一次运行里行情不变, 所以策略算过的特征
+    (比如量比) 不用在打分阶段再算一遍 —— 10 年全市场下重算一次要 300ms+。
+    """
+
+    __slots__ = ("market", "storing", "values", "wanted")
+
+    def __init__(self, market: MarketDataMatrix, wanted: frozenset[str]) -> None:
+        self.market = market
+        self.wanted = wanted
+        self.values: dict[str, np.ndarray] = {}
+        self.storing = True
+
+
+_ACTIVE_FEATURE_MEMO: ContextVar[_FeatureMemo | None] = ContextVar(
+    "active_feature_memo",
     default=None,
 )
+
+
+@contextmanager
+def _feature_memo_scope(
+    market: MarketDataMatrix,
+    wanted: frozenset[str],
+) -> Iterator[_FeatureMemo]:
+    memo = _FeatureMemo(market, wanted)
+    token = _ACTIVE_FEATURE_MEMO.set(memo)
+    try:
+        yield memo
+    finally:
+        _ACTIVE_FEATURE_MEMO.reset(token)
 
 
 def _freeze_cache_value(value: Any) -> Any:
@@ -352,15 +386,6 @@ class MatrixComputeCache:
 
 def active_matrix_compute_cache() -> MatrixComputeCache | None:
     return _ACTIVE_MATRIX_CACHE.get()
-
-
-@contextmanager
-def _activate_valid_bar_index(index: ValidBarIndex) -> Iterator[None]:
-    token = _ACTIVE_VALID_BAR_INDEX.set(index)
-    try:
-        yield
-    finally:
-        _ACTIVE_VALID_BAR_INDEX.reset(token)
 
 
 def _cached_matrix_operation(
@@ -3207,10 +3232,20 @@ def _delay_signal_matrix(
     delay_bars: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     shape = raw.shape
-    output = np.zeros(shape, dtype=np.uint8)
     # 行号上限 32767 时用 int16 (10 年日线 2429 行, 连 30 年也放得下);
     # 超了就退回 int32 —— 一张 time×asset 场差一半就是几十 MiB。
     time_dtype = np.int16 if shape[0] <= np.iinfo(np.int16).max else np.int32
+    if delay_bars == 0:
+        # 不延迟时逐标的循环要开 5585 次 numpy (每次扫一列 2434 行, 还是跨步
+        # 访问), 全市场一次就是几百毫秒; 这里整场向量化, 结果逐值一致。
+        active = (raw != 0) & present
+        output = active.astype(np.uint8)
+        signal_time = np.where(
+            active, np.arange(shape[0], dtype=time_dtype)[:, None], np.int16(-1)
+        )
+        signal_code = np.where(active, codes, np.int16(-1))
+        return output, signal_time, signal_code
+    output = np.zeros(shape, dtype=np.uint8)
     signal_time = np.full(shape, -1, dtype=time_dtype)
     signal_code = np.full(shape, -1, dtype=np.int16)
     for asset_id in range(shape[1]):
@@ -3266,56 +3301,71 @@ def shift(values: np.ndarray, periods: int = 1) -> np.ndarray:
     return out
 
 
-def _resolve_valid_bar_index(
+@njit(cache=True, nogil=True)
+def _shift_tile(
     source: np.ndarray,
     valid: np.ndarray,
-    bar_index: ValidBarIndex | None,
-) -> ValidBarIndex:
-    if bar_index is not None:
-        if bar_index.shape != source.shape:
-            raise ValueError("valid bar index shape does not match values")
-        return bar_index
-    active = _ACTIVE_VALID_BAR_INDEX.get()
-    if isinstance(active, ValidBarIndex) and active.shape == source.shape:
-        return active
-    return _build_valid_bar_index(valid)
+    out: np.ndarray,
+    ring: np.ndarray,
+    slot: np.ndarray,
+    seen: np.ndarray,
+    row: int,
+    first: int,
+    width: int,
+    distance: int,
+) -> None:
+    """推进一个分块里的一行: 记下这一行的有效观测, 并回填窗口前的取值。"""
+    for k in range(width):
+        asset = first + k
+        if not valid[row, asset]:
+            continue
+        if not np.isfinite(source[row, asset]):
+            continue
+        position = slot[k]
+        if seen[k] >= distance:
+            out[row, asset] = source[ring[k, position], asset]
+        ring[k, position] = row
+        if position + 1 == distance:
+            slot[k] = 0
+        else:
+            slot[k] = position + 1
+        seen[k] += 1
 
 
 @njit(cache=True, nogil=True, parallel=True)
 def _valid_shift_kernel(
     source: np.ndarray,
     valid: np.ndarray,
-    offsets: np.ndarray,
-    rows: np.ndarray,
     periods: int,
 ) -> np.ndarray:
+    """行主序分块的位移: 环形缓冲按标的存行号, 取值仍按行推进。
+
+    分块宽度固定 256 个标的, 每行读的是一段连续的列, 访存量与矩阵同阶。
+    """
+    rows = source.shape[0]
+    assets = source.shape[1]
     out = np.full(source.shape, np.nan, dtype=np.float32)
     distance = abs(periods)
-    for asset_id in prange(source.shape[1]):
-        start = int(offsets[asset_id])
-        stop = int(offsets[asset_id + 1])
-        ring = np.empty(distance, dtype=np.int32)
-        seen = 0
+    tiles = (assets + _KERNEL_ASSET_TILE - 1) // _KERNEL_ASSET_TILE
+    for tile_index in prange(tiles):
+        first = tile_index * _KERNEL_ASSET_TILE
+        stop = min(first + _KERNEL_ASSET_TILE, assets)
+        width = stop - first
+        ring = np.full((width, distance), -1, dtype=np.int32)
+        slot = np.zeros(width, dtype=np.int32)
+        seen = np.zeros(width, dtype=np.int64)
         if periods > 0:
-            for position in range(start, stop):
-                row = int(rows[position])
-                if not valid[row, asset_id] or not np.isfinite(source[row, asset_id]):
-                    continue
-                slot = seen % distance
-                if seen >= distance:
-                    out[row, asset_id] = source[int(ring[slot]), asset_id]
-                ring[slot] = row
-                seen += 1
+            for row in range(rows):
+                _shift_tile(
+                    source, valid, out, ring, slot, seen,
+                    row, first, width, distance,
+                )
         else:
-            for position in range(stop - 1, start - 1, -1):
-                row = int(rows[position])
-                if not valid[row, asset_id] or not np.isfinite(source[row, asset_id]):
-                    continue
-                slot = seen % distance
-                if seen >= distance:
-                    out[row, asset_id] = source[int(ring[slot]), asset_id]
-                ring[slot] = row
-                seen += 1
+            for row in range(rows - 1, -1, -1):
+                _shift_tile(
+                    source, valid, out, ring, slot, seen,
+                    row, first, width, distance,
+                )
     return out
 
 
@@ -3323,8 +3373,6 @@ def valid_shift(
     values: np.ndarray,
     periods: int = 1,
     valid_mask: np.ndarray | None = None,
-    *,
-    bar_index: ValidBarIndex | None = None,
 ) -> np.ndarray:
     """Shift by effective observations, skipping missing market bars.
 
@@ -3344,20 +3392,13 @@ def valid_shift(
         out = np.full(source.shape, np.nan, dtype=np.float32)
         out[valid] = source[valid]
         return out
-    index = _resolve_valid_bar_index(source, valid, bar_index)
 
     return _cached_matrix_operation(
         "valid_shift",
-        (source, valid, index.offsets, index.rows),
+        (source, valid),
         {"periods": int(periods)},
         lambda: run_numba_parallel(
-            lambda: _valid_shift_kernel(
-                source,
-                valid,
-                index.offsets,
-                index.rows,
-                int(periods),
-            )
+            lambda: _valid_shift_kernel(source, valid, int(periods))
         ),
     )
 
@@ -3424,63 +3465,108 @@ _VALID_REDUCE_STD = 3
 _VALID_REDUCE_SUM = 4
 
 
+@njit(cache=True, nogil=True)
+def _rolling_tile(
+    source: np.ndarray,
+    valid: np.ndarray,
+    out: np.ndarray,
+    ring: np.ndarray,
+    slot: np.ndarray,
+    seen: np.ndarray,
+    row: int,
+    first: int,
+    width: int,
+    window: int,
+    operation: int,
+    window_value: float,
+    denominator: float,
+) -> None:
+    """推进一个分块里的一行: 维护环形窗口, 窗口满了才算统计量。"""
+    for k in range(width):
+        asset = first + k
+        if not valid[row, asset]:
+            continue
+        value = source[row, asset]
+        if not np.isfinite(value):
+            continue
+        position = slot[k]
+        ring[k, position] = value
+        seen[k] += 1
+        if seen[k] >= window:
+            head = position + 1
+            if head == window:
+                head = 0
+            if operation in (_VALID_REDUCE_MIN, _VALID_REDUCE_MAX):
+                result = ring[k, head]
+                cursor = head
+                for _ in range(1, window):
+                    cursor += 1
+                    if cursor == window:
+                        cursor = 0
+                    candidate = ring[k, cursor]
+                    if operation == _VALID_REDUCE_MIN:
+                        if candidate < result:
+                            result = candidate
+                    else:
+                        if candidate > result:
+                            result = candidate
+                out[row, asset] = result
+            else:
+                total = 0.0
+                cursor = head
+                for _ in range(window):
+                    total += float(ring[k, cursor])
+                    cursor += 1
+                    if cursor == window:
+                        cursor = 0
+                if operation == _VALID_REDUCE_MEAN:
+                    out[row, asset] = total / window_value
+                elif operation == _VALID_REDUCE_SUM:
+                    out[row, asset] = total
+                else:
+                    mean = total / window_value
+                    squared = 0.0
+                    cursor = head
+                    for _ in range(window):
+                        delta = float(ring[k, cursor]) - mean
+                        squared += delta * delta
+                        cursor += 1
+                        if cursor == window:
+                            cursor = 0
+                    out[row, asset] = np.sqrt(squared / denominator)
+        if position + 1 == window:
+            slot[k] = 0
+        else:
+            slot[k] = position + 1
+
+
 @njit(cache=True, nogil=True, parallel=True)
 def _valid_rolling_kernel(
     source: np.ndarray,
     valid: np.ndarray,
-    offsets: np.ndarray,
-    rows: np.ndarray,
     window: int,
     operation: int,
     ddof: int,
 ) -> np.ndarray:
+    """行主序分块的滚动统计: 窗口环形缓冲留在 L1, 求和顺序与旧实现一致。"""
+    rows = source.shape[0]
+    assets = source.shape[1]
     out = np.full(source.shape, np.nan, dtype=np.float32)
     window_value = float(window)
     denominator = float(window - ddof)
-    for asset_id in prange(source.shape[1]):
-        start = int(offsets[asset_id])
-        stop = int(offsets[asset_id + 1])
-        ring = np.empty(window, dtype=np.float32)
-        seen = 0
-        for position in range(start, stop):
-            row = int(rows[position])
-            value = source[row, asset_id]
-            if not valid[row, asset_id] or not np.isfinite(value):
-                continue
-            ring[seen % window] = value
-            seen += 1
-            if seen < window:
-                continue
-            first = seen - window
-            if operation == _VALID_REDUCE_MIN:
-                result = ring[first % window]
-                for offset in range(1, window):
-                    candidate = ring[(first + offset) % window]
-                    if candidate < result:
-                        result = candidate
-                out[row, asset_id] = result
-            elif operation == _VALID_REDUCE_MAX:
-                result = ring[first % window]
-                for offset in range(1, window):
-                    candidate = ring[(first + offset) % window]
-                    if candidate > result:
-                        result = candidate
-                out[row, asset_id] = result
-            else:
-                total = 0.0
-                for offset in range(window):
-                    total += float(ring[(first + offset) % window])
-                mean = total / window_value
-                if operation == _VALID_REDUCE_MEAN:
-                    out[row, asset_id] = mean
-                elif operation == _VALID_REDUCE_SUM:
-                    out[row, asset_id] = total
-                else:
-                    squared = 0.0
-                    for offset in range(window):
-                        delta = float(ring[(first + offset) % window]) - mean
-                        squared += delta * delta
-                    out[row, asset_id] = np.sqrt(squared / denominator)
+    tiles = (assets + _KERNEL_ASSET_TILE - 1) // _KERNEL_ASSET_TILE
+    for tile_index in prange(tiles):
+        first = tile_index * _KERNEL_ASSET_TILE
+        stop = min(first + _KERNEL_ASSET_TILE, assets)
+        width = stop - first
+        ring = np.empty((width, window), dtype=np.float32)
+        slot = np.zeros(width, dtype=np.int32)
+        seen = np.zeros(width, dtype=np.int64)
+        for row in range(rows):
+            _rolling_tile(
+                source, valid, out, ring, slot, seen,
+                row, first, width, window, operation, window_value, denominator,
+            )
     return out
 
 
@@ -3491,7 +3577,6 @@ def _valid_rolling_reduce(
     operation: int,
     *,
     ddof: int = 0,
-    bar_index: ValidBarIndex | None = None,
 ) -> np.ndarray:
     source = np.asarray(values, dtype=np.float32)
     valid = np.asarray(valid_mask, dtype=bool)
@@ -3501,13 +3586,10 @@ def _valid_rolling_reduce(
         raise ValueError("valid rolling window must be positive")
     if ddof < 0 or ddof >= window:
         raise ValueError("valid rolling ddof must be in [0, window)")
-    index = _resolve_valid_bar_index(source, valid, bar_index)
     return run_numba_parallel(
         lambda: _valid_rolling_kernel(
             source,
             valid,
-            index.offsets,
-            index.rows,
             int(window),
             int(operation),
             int(ddof),
@@ -3519,22 +3601,18 @@ def valid_rolling_min(
     values: np.ndarray,
     valid_mask: np.ndarray,
     window: int,
-    *,
-    bar_index: ValidBarIndex | None = None,
 ) -> np.ndarray:
     source = np.asarray(values, dtype=np.float32)
     valid = np.asarray(valid_mask, dtype=bool) & np.isfinite(source)
-    index = _resolve_valid_bar_index(source, valid, bar_index)
     return _cached_matrix_operation(
         "valid_rolling_min",
-        (source, valid, index.offsets, index.rows),
+        (source, valid),
         {"window": int(window)},
         lambda: _valid_rolling_reduce(
             source,
             valid,
             window,
             _VALID_REDUCE_MIN,
-            bar_index=index,
         ),
     )
 
@@ -3543,22 +3621,18 @@ def valid_rolling_max(
     values: np.ndarray,
     valid_mask: np.ndarray,
     window: int,
-    *,
-    bar_index: ValidBarIndex | None = None,
 ) -> np.ndarray:
     source = np.asarray(values, dtype=np.float32)
     valid = np.asarray(valid_mask, dtype=bool) & np.isfinite(source)
-    index = _resolve_valid_bar_index(source, valid, bar_index)
     return _cached_matrix_operation(
         "valid_rolling_max",
-        (source, valid, index.offsets, index.rows),
+        (source, valid),
         {"window": int(window)},
         lambda: _valid_rolling_reduce(
             source,
             valid,
             window,
             _VALID_REDUCE_MAX,
-            bar_index=index,
         ),
     )
 
@@ -3567,22 +3641,18 @@ def valid_rolling_mean(
     values: np.ndarray,
     valid_mask: np.ndarray,
     window: int,
-    *,
-    bar_index: ValidBarIndex | None = None,
 ) -> np.ndarray:
     source = np.asarray(values, dtype=np.float32)
     valid = np.asarray(valid_mask, dtype=bool) & np.isfinite(source)
-    index = _resolve_valid_bar_index(source, valid, bar_index)
     return _cached_matrix_operation(
         "valid_rolling_mean",
-        (source, valid, index.offsets, index.rows),
+        (source, valid),
         {"window": int(window)},
         lambda: _valid_rolling_reduce(
             source,
             valid,
             window,
             _VALID_REDUCE_MEAN,
-            bar_index=index,
         ),
     )
 
@@ -3593,14 +3663,12 @@ def valid_rolling_std(
     window: int,
     *,
     ddof: int = 0,
-    bar_index: ValidBarIndex | None = None,
 ) -> np.ndarray:
     source = np.asarray(values, dtype=np.float32)
     valid = np.asarray(valid_mask, dtype=bool) & np.isfinite(source)
-    index = _resolve_valid_bar_index(source, valid, bar_index)
     return _cached_matrix_operation(
         "valid_rolling_std",
-        (source, valid, index.offsets, index.rows),
+        (source, valid),
         {"window": int(window), "ddof": int(ddof)},
         lambda: _valid_rolling_reduce(
             source,
@@ -3608,7 +3676,6 @@ def valid_rolling_std(
             window,
             _VALID_REDUCE_STD,
             ddof=int(ddof),
-            bar_index=index,
         ),
     )
 
@@ -3617,22 +3684,18 @@ def valid_rolling_sum(
     values: np.ndarray,
     valid_mask: np.ndarray,
     window: int,
-    *,
-    bar_index: ValidBarIndex | None = None,
 ) -> np.ndarray:
     source = np.asarray(values, dtype=np.float32)
     valid = np.asarray(valid_mask, dtype=bool) & np.isfinite(source)
-    index = _resolve_valid_bar_index(source, valid, bar_index)
     return _cached_matrix_operation(
         "valid_rolling_sum",
-        (source, valid, index.offsets, index.rows),
+        (source, valid),
         {"window": int(window)},
         lambda: _valid_rolling_reduce(
             source,
             valid,
             window,
             _VALID_REDUCE_SUM,
-            bar_index=index,
         ),
     )
 
@@ -3712,28 +3775,39 @@ def ewm_adjust_false(
 def _valid_ewm_kernel(
     source: np.ndarray,
     valid: np.ndarray,
-    offsets: np.ndarray,
-    rows: np.ndarray,
     alpha: float,
 ) -> np.ndarray:
+    """行主序分块的 EWM: 每个分块按行推进, 标的状态留在 L1。
+
+    原来的实现按标的迭代, 取 source[row, asset] 的步长是整行宽度 (10 年全市场
+    约 22KB), 每次取值都要拉一条 cache line, 实际访存量是矩阵的十几倍。
+    改成按行推进后每行读一段连续的标的列, 访存量回到矩阵本身。
+    """
+    rows = source.shape[0]
+    assets = source.shape[1]
     out = np.full(source.shape, np.nan, dtype=np.float32)
     decay = 1.0 - alpha
-    for asset_id in prange(source.shape[1]):
-        start = int(offsets[asset_id])
-        stop = int(offsets[asset_id + 1])
-        initialized = False
-        state = 0.0
-        for position in range(start, stop):
-            row = int(rows[position])
-            value = source[row, asset_id]
-            if not valid[row, asset_id] or not np.isfinite(value):
-                continue
-            if initialized:
-                state = decay * state + alpha * float(value)
-            else:
-                state = float(value)
-                initialized = True
-            out[row, asset_id] = np.float32(state)
+    tiles = (assets + _KERNEL_ASSET_TILE - 1) // _KERNEL_ASSET_TILE
+    for tile_index in prange(tiles):
+        first = tile_index * _KERNEL_ASSET_TILE
+        stop = min(first + _KERNEL_ASSET_TILE, assets)
+        width = stop - first
+        state = np.zeros(width, dtype=np.float64)
+        started = np.zeros(width, dtype=np.uint8)
+        for row in range(rows):
+            for k in range(width):
+                asset = first + k
+                if not valid[row, asset]:
+                    continue
+                value = source[row, asset]
+                if not np.isfinite(value):
+                    continue
+                if started[k]:
+                    state[k] = decay * state[k] + alpha * float(value)
+                else:
+                    state[k] = float(value)
+                    started[k] = 1
+                out[row, asset] = np.float32(state[k])
     return out
 
 
@@ -3743,7 +3817,6 @@ def valid_ewm_adjust_false(
     *,
     span: int | None = None,
     alpha: float | None = None,
-    bar_index: ValidBarIndex | None = None,
 ) -> np.ndarray:
     """Pandas-compatible EWM that advances only on effective observations."""
     if alpha is None:
@@ -3757,20 +3830,13 @@ def valid_ewm_adjust_false(
     if valid.shape != source.shape:
         raise ValueError("valid_ewm mask shape does not match values")
     alpha_value = float(alpha)
-    index = _resolve_valid_bar_index(source, valid, bar_index)
 
     return _cached_matrix_operation(
         "valid_ewm_adjust_false",
-        (source, valid, index.offsets, index.rows),
+        (source, valid),
         {"alpha": alpha_value},
         lambda: run_numba_parallel(
-            lambda: _valid_ewm_kernel(
-                source,
-                valid,
-                index.offsets,
-                index.rows,
-                alpha_value,
-            )
+            lambda: _valid_ewm_kernel(source, valid, alpha_value)
         ),
     )
 
@@ -3864,72 +3930,66 @@ class MatrixStrategyPipeline:
         config: MatrixPipelineConfig,
         timing_ms: dict[str, float] | None = None,
     ) -> SignalMatrix:
-        with _activate_valid_bar_index(market.valid_bars):
-            return self._run_with_valid_bars(
-                strategy,
-                market,
-                params,
-                config,
-                timing_ms,
-            )
-
-    def _run_with_valid_bars(
-        self,
-        strategy: MatrixStrategy,
-        market: MarketDataMatrix,
-        params: dict,
-        config: MatrixPipelineConfig,
-        timing_ms: dict[str, float] | None,
-    ) -> SignalMatrix:
         strategy_started = time.perf_counter()
-        signals = strategy.compute_signals(market, params)
-        validate_signal_matrix(signals, market.shape)
-        if timing_ms is not None:
-            timing_ms["strategy_signals"] = round(
-                (time.perf_counter() - strategy_started) * 1000,
-                1,
-            )
+        wanted = frozenset(
+            name for name, weight in config.scoring.items() if float(weight) != 0.0
+        ) | (
+            frozenset({config.order_by})
+            if config.order_by and config.order_by != "score"
+            else frozenset()
+        )
+        with _feature_memo_scope(market, wanted):
+            signals = strategy.compute_signals(market, params)
+            validate_signal_matrix(signals, market.shape)
+            if timing_ms is not None:
+                timing_ms["strategy_signals"] = round(
+                    (time.perf_counter() - strategy_started) * 1000,
+                    1,
+                )
 
-        filter_started = time.perf_counter()
-        cache = active_matrix_compute_cache()
-        protect_cache = (
-            cache is not None
-            and config.protect_strategy_cache
-            and not cache.has_cached_operation("basic_filter_mask")
-            and cache.current_bytes + _estimate_pipeline_cache_bytes(market, config)
-            > cache.max_bytes
-        )
-        cache_scope = (
-            cache.suspend()
-            if protect_cache
-            else nullcontext()
-        )
-        with cache_scope:
-            basic_mask = build_pipeline_filter_mask(market, config)
-            entry = (signals.entry.astype(bool) & basic_mask).astype(np.uint8)
-            score = build_matrix_score(
-                market,
-                entry.astype(bool),
-                config.scoring,
-                config.order_by,
-                config.descending,
-                fallback=signals.score,
-                directions=config.scoring_directions,
+            filter_started = time.perf_counter()
+            cache = active_matrix_compute_cache()
+            protect_cache = (
+                cache is not None
+                and config.protect_strategy_cache
+                and not cache.has_cached_operation("basic_filter_mask")
+                and cache.current_bytes + _estimate_pipeline_cache_bytes(market, config)
+                > cache.max_bytes
             )
-            entry_codes = np.where(entry != 0, signals.entry_signal_code, -1).astype(np.int16)
-            exit_codes = np.where(signals.exit != 0, signals.exit_signal_code, -1).astype(np.int16)
-        if timing_ms is not None:
-            timing_ms["filter_score"] = round(
-                (time.perf_counter() - filter_started) * 1000,
-                1,
+            cache_scope = (
+                cache.suspend()
+                if protect_cache
+                else nullcontext()
             )
-        return make_signal_matrix(
-            market.shape,
-            entry=entry,
-            exit=signals.exit,
-            score=score,
-            entry_signal_code=entry_codes,
-            exit_signal_code=exit_codes,
+            with cache_scope:
+                basic_mask = build_pipeline_filter_mask(market, config)
+                entry = (signals.entry.astype(bool) & basic_mask).astype(np.uint8)
+                score = build_matrix_score(
+                    market,
+                    entry.astype(bool),
+                    config.scoring,
+                    config.order_by,
+                    config.descending,
+                    fallback=signals.score,
+                    directions=config.scoring_directions,
+                )
+                # 用 int16 标量让 np.where 直接出 int16: 走 Python int 会先算一份
+                # int64 中间结果 (全市场矩阵下多出 109MB 临时数组, 单这一项几百毫秒)。
+                entry_codes = np.where(entry, signals.entry_signal_code, np.int16(-1))
+                exit_codes = np.where(signals.exit, signals.exit_signal_code, np.int16(-1))
+            if timing_ms is not None:
+                timing_ms["filter_score"] = round(
+                    (time.perf_counter() - filter_started) * 1000,
+                    1,
+                )
+        # entry/score/信号码都是这里现算出来的新数组, 再走一遍 make_signal_matrix
+        # 会把它们整份复制一遍 (全市场矩阵下 130MB+ 的无用拷贝), 直接定稿即可。
+        return _finalize_signal_matrix(
+            entry,
+            signals.exit,
+            score,
+            entry_codes,
+            exit_codes,
             entry_signal_ids=signals.entry_signal_ids,
             exit_signal_ids=signals.exit_signal_ids,
         )
@@ -4102,7 +4162,7 @@ def build_matrix_score(
         row_min = np.empty(row_count, dtype=np.float32)
         row_max = np.empty(row_count, dtype=np.float32)
         for name, weight in weights.items():
-            values = matrix_feature(market, name)
+            values = _memoized_feature(market, name)
             run_numba_parallel(
                 lambda v=values: _score_row_range_kernel(
                     v, universe, row_min, row_max
@@ -4127,7 +4187,7 @@ def build_matrix_score(
         return score
 
     if order_by and order_by != "score":
-        values = matrix_feature(market, order_by)
+        values = _memoized_feature(market, order_by)
         result = np.zeros(market.shape, dtype=np.float32)
         direction = np.float32(1.0 if descending else -1.0)
         for start in range(0, market.shape[1], _SCORE_ASSET_CHUNK_SIZE):
@@ -4191,13 +4251,36 @@ def matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
             "有效掩码用 valid = np.isfinite(market.close) (没有 valid 特征), "
             "可交易用 market.tradable"
         )
-    with _activate_valid_bar_index(market.valid_bars):
-        return _cached_matrix_operation(
-            "matrix_feature",
-            (market.close,),
-            {"name": name},
-            lambda: _compute_matrix_feature(market, name),
-        )
+    memo = _ACTIVE_FEATURE_MEMO.get()
+    reusable = memo is not None and memo.market is market and memo.storing
+    if reusable and name in memo.values:
+        return memo.values[name]
+    result = _cached_matrix_operation(
+        "matrix_feature",
+        (market.close,),
+        {"name": name},
+        lambda: _compute_matrix_feature(market, name),
+    )
+    if reusable and name in memo.wanted:
+        # 留一份副本给打分阶段复用: 调用方可能就地改写自己那份, 不能让打分
+        # 阶段拿到被改过的数组。
+        memo.values[name] = result.copy()
+    return result
+
+
+def _memoized_feature(market: MarketDataMatrix, name: str) -> np.ndarray:
+    """打分阶段取特征: 优先用策略阶段算过的, 没有再自己算。"""
+    memo = _ACTIVE_FEATURE_MEMO.get()
+    if memo is None or memo.market is not market:
+        return matrix_feature(market, name)
+    cached = memo.values.get(name)
+    if cached is not None:
+        return cached
+    memo.storing = False
+    try:
+        return matrix_feature(market, name)
+    finally:
+        memo.storing = True
 
 
 def _compute_matrix_feature(market: MarketDataMatrix, name: str) -> np.ndarray:

@@ -215,6 +215,7 @@ def test_matrix_features_skip_missing_asset_bars_like_polars_groups():
 
 
 def test_matrix_pipeline_builds_and_reuses_one_compact_valid_bar_index():
+    """指标 kernel 改成行主序分块后不再要行索引, 属性按需建一次并复用。"""
     panel = _panel_with_missing_asset_bar()
     market = build_market_data_matrix(panel)
     base_bytes = market.nbytes
@@ -242,9 +243,9 @@ def test_matrix_pipeline_builds_and_reuses_one_compact_valid_bar_index():
                 descending=True,
             ),
         )
+        assert build_index.call_count == 0, "行主序 kernel 不该再触发行索引构建"
 
     index = market.valid_bars
-    assert build_index.call_count == 1
     assert index.rows.size == panel.height
     assert index.offsets.tolist() == [0, 109, 219]
     assert market.valid_bars is index
