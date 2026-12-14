@@ -3225,6 +3225,48 @@ def _scatter_bool_series(
     return out
 
 
+# 延迟信号 kernel: 用 ring 记每个标的最近 delay_bars 个有效行号 (行主序分块,
+# 与 rolling/shift 同一套访存布局)。
+@njit(cache=True, nogil=True, parallel=True)
+def _delay_signal_kernel(
+    raw: np.ndarray,
+    codes: np.ndarray,
+    present: np.ndarray,
+    delay_bars: int,
+    output: np.ndarray,
+    signal_time: np.ndarray,
+    signal_code: np.ndarray,
+) -> None:
+    rows = raw.shape[0]
+    assets = raw.shape[1]
+    tiles = (assets + _KERNEL_ASSET_TILE - 1) // _KERNEL_ASSET_TILE
+    for tile_index in prange(tiles):
+        first = tile_index * _KERNEL_ASSET_TILE
+        stop = min(first + _KERNEL_ASSET_TILE, assets)
+        width = stop - first
+        ring = np.zeros((width, delay_bars), dtype=np.int32)
+        slot = np.zeros(width, dtype=np.int32)
+        seen = np.zeros(width, dtype=np.int64)
+        for row in range(rows):
+            for k in range(width):
+                asset = first + k
+                if not present[row, asset]:
+                    continue
+                position = slot[k]
+                if seen[k] >= delay_bars:
+                    source_row = ring[k, position]
+                    if raw[source_row, asset] != 0:
+                        output[row, asset] = 1
+                        signal_time[row, asset] = source_row
+                        signal_code[row, asset] = codes[source_row, asset]
+                ring[k, position] = row
+                if position + 1 == delay_bars:
+                    slot[k] = 0
+                else:
+                    slot[k] = position + 1
+                seen[k] += 1
+
+
 def _delay_signal_matrix(
     raw: np.ndarray,
     codes: np.ndarray,
@@ -3248,20 +3290,11 @@ def _delay_signal_matrix(
     output = np.zeros(shape, dtype=np.uint8)
     signal_time = np.full(shape, -1, dtype=time_dtype)
     signal_code = np.full(shape, -1, dtype=np.int16)
-    for asset_id in range(shape[1]):
-        rows = np.flatnonzero(present[:, asset_id])
-        if len(rows) <= delay_bars:
-            continue
-        source_rows = rows[: len(rows) - delay_bars] if delay_bars else rows
-        target_rows = rows[delay_bars:] if delay_bars else rows
-        active = raw[source_rows, asset_id] != 0
-        if not active.any():
-            continue
-        sources = source_rows[active]
-        targets = target_rows[active]
-        output[targets, asset_id] = 1
-        signal_time[targets, asset_id] = sources.astype(time_dtype)
-        signal_code[targets, asset_id] = codes[sources, asset_id]
+    # delay_bars=1 (open_t+1) 是最常用路径: 原逐标的 Python 循环一次全市场
+    # 要跑 5585 轮 numpy 跨步扫列, 两场 (entry+exit) 能吃掉一两百毫秒。
+    _delay_signal_kernel(
+        raw, codes, present, delay_bars, output, signal_time, signal_code
+    )
     return output, signal_time, signal_code
 
 
@@ -4640,17 +4673,48 @@ def _matrix_macd(values: np.ndarray, valid: np.ndarray) -> tuple[np.ndarray, np.
     return dif, dea
 
 
-def _matrix_ratio(numerator: np.ndarray, denominator: np.ndarray) -> np.ndarray:
-    out = np.full(numerator.shape, np.nan, dtype=np.float32)
-    valid = np.isfinite(numerator) & np.isfinite(denominator) & (denominator != 0)
-    np.divide(numerator, denominator, out=out, where=valid)
+@njit(cache=True, nogil=True, parallel=True)
+def _ratio_kernel(
+    numerator: np.ndarray,
+    denominator: np.ndarray,
+    check_numerator: bool,
+    subtract_one: bool,
+) -> np.ndarray:
+    """比值/相对变化一次过: 读两份写一份, 不再生成布尔掩码 + 两次整场写。
+
+    check_numerator=True 对应 _matrix_ratio (分子无效直接 NaN); False 对应
+    收益率 (只看分母有效, 分子 NaN 由 IEEE 除法自然传播)。
+    """
+    rows = numerator.shape[0]
+    assets = numerator.shape[1]
+    out = np.empty(numerator.shape, dtype=np.float32)
+    tiles = (assets + _KERNEL_ASSET_TILE - 1) // _KERNEL_ASSET_TILE
+    for tile_index in prange(tiles):
+        first = tile_index * _KERNEL_ASSET_TILE
+        stop = min(first + _KERNEL_ASSET_TILE, assets)
+        for row in range(rows):
+            for asset in range(first, stop):
+                num = numerator[row, asset]
+                den = denominator[row, asset]
+                ok = np.isfinite(den) and den != 0.0
+                if ok and check_numerator:
+                    ok = np.isfinite(num)
+                if ok:
+                    value = num / den
+                    if subtract_one and np.isfinite(value):
+                        value = value - np.float32(1.0)
+                    out[row, asset] = value
+                else:
+                    out[row, asset] = np.nan
     return out
+
+
+def _matrix_ratio(numerator: np.ndarray, denominator: np.ndarray) -> np.ndarray:
+    return _ratio_kernel(numerator, denominator, True, False)
 
 
 def _matrix_relative(numerator: np.ndarray, denominator: np.ndarray) -> np.ndarray:
-    out = _matrix_ratio(numerator, denominator)
-    out[np.isfinite(out)] -= np.float32(1.0)
-    return out
+    return _ratio_kernel(numerator, denominator, True, True)
 
 
 def apply_time_masks(
@@ -4687,10 +4751,7 @@ def _valid_return_over_bars(
     bars: int,
 ) -> np.ndarray:
     previous = valid_shift(values, bars, valid_mask)
-    out = np.full(values.shape, np.nan, dtype=np.float32)
-    np.divide(values, previous, out=out, where=np.isfinite(previous) & (previous != 0))
-    out -= np.float32(1.0)
-    return out
+    return _ratio_kernel(values, previous, False, True)
 
 
 def _optional_field(market: MarketDataMatrix, name: str) -> np.ndarray:

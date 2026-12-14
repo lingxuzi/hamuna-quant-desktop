@@ -2367,6 +2367,15 @@ class BacktestEngine:
         def _signal_date(signal_time: int, fallback: str) -> str:
             return matrix.timestamp_labels[signal_time][:10] if signal_time >= 0 else fallback
 
+        def _previous_close(asset_id: int, before_time: int) -> float:
+            # 建仓当天估值沿用建仓前最近一个有效收盘价 (与逐日全市场刷新
+            # last_close 的旧口径一致); 停牌/缺数据时才向前扫描。
+            for t in range(before_time - 1, -1, -1):
+                value = float(matrix.close[t, asset_id])
+                if _valid_price(value):
+                    return value
+            return math.nan
+
         def _market_value() -> float:
             total = 0.0
             for asset, pos in positions.items():
@@ -2801,10 +2810,16 @@ class BacktestEngine:
                                 "pending_exit_next_open": False,
                                 "blocked_exit_days": 0,
                             }
+                            last_close[asset_id] = _previous_close(asset_id, time_id)
 
             for asset_id, pos in positions.items():
                 high_price = float(matrix.high[time_id, asset_id])
                 low_price = float(matrix.low[time_id, asset_id])
+                # 只跟踪持仓标的的收盘价: 旧实现每天对全市场做整行掩码扫描,
+                # 而 last_close 只在 _market_value() 里按持仓读取。
+                close_price = float(matrix.close[time_id, asset_id])
+                if _valid_price(close_price):
+                    last_close[asset_id] = close_price
                 # close_t 且收盘价成交的当日建仓: 当日 high/low 在建仓之前, 不进移动
                 # 止损峰值/MAE; 盘中成交 (override/minute_fill) 与 open 成交仍计入。
                 if not (
@@ -2816,9 +2831,6 @@ class BacktestEngine:
                         pos["max_high"] = max(float(pos["max_high"]), high_price)
                     if _valid_price(low_price):
                         pos["min_low"] = min(float(pos.get("min_low", pos["entry_price"])), low_price)
-            valid_closes = np.isfinite(matrix.close[time_id]) & (matrix.close[time_id] > 0)
-            last_close[valid_closes] = matrix.close[time_id, valid_closes]
-
             market_value = _market_value()
             equity = cash + market_value
             peak = max(peak, equity)
