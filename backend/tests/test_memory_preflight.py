@@ -11,6 +11,7 @@ from app.backtest.memory_preflight import (
     estimate_matrix_bytes,
     matrix_body_bytes,
     require_matrix_memory_headroom,
+    stored_matrix_field_count,
     system_memory_floor_bytes,
 )
 
@@ -53,14 +54,64 @@ def test_estimate_scales_with_days_symbols_and_fields() -> None:
     assert wider > small
 
 
-def test_disk_cache_counts_less_than_in_memory_matrix() -> None:
-    """矩阵本体落在 memmap 文件里时是可回收的文件页, 只有临时数组吃匿名内存。"""
-    body = matrix_body_bytes(days=1000, symbols=1000, fields=10)
-    in_ram = estimate_matrix_bytes(days=1000, symbols=1000, fields=10, disk_cache=False)
-    cached = estimate_matrix_bytes(days=1000, symbols=1000, fields=10, disk_cache=True)
-    assert cached < in_ram
+def _write_partition(root: Path, columns: dict) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    part = root / "date=2024-01-02"
+    part.mkdir(parents=True)
+    pq.write_table(pa.table(columns), part / "part.parquet")
+
+
+def test_stored_field_count_excludes_key_and_signal_columns(tmp_path: Path) -> None:
+    """依赖列名里的 date/symbol/name/signal_* 不落 per-cell 数组, 只数真实数值列。
+
+    曾把依赖列名个数直接当 per-cell 字段数, 把矩阵本体高估约 2.2 倍 —— 明明内存够
+    却报「内存不足」。这里锁定折算口径: OHLCV 五张核心数组不重复计, 键列/信号列不计。
+    """
+    root = tmp_path / "kline_daily_enriched"
+    _write_partition(root, {
+        "symbol": ["600000"],
+        "date": [date(2024, 1, 2)],
+        "open": [1.0], "high": [1.0], "low": [1.0], "close": [1.0], "volume": [1.0],
+        "raw_close": [1.0], "turnover_rate": [0.01], "consecutive_limit_ups": [0],
+    })
+    field_columns = {
+        "open", "high", "low", "close", "volume",               # 已计入核心五张
+        "raw_close", "turnover_rate", "consecutive_limit_ups",  # 真实额外数值列 = 3
+        "date", "symbol", "name", "signal_limit_up", "signal_limit_down",  # 键/现算列: 不计
+    }
+    assert stored_matrix_field_count(root, field_columns) == 3
+    # 只有 OHLCV 时没有额外数值字段
+    assert stored_matrix_field_count(root, {"open", "high", "low", "close", "volume"}) == 0
+    # 读不到分区时退回列名个数 (保守高估, 不低估 OOM 风险)
+    assert stored_matrix_field_count(tmp_path / "missing", {"raw_close", "turnover_rate"}) == 2
+
+
+def test_estimate_uses_real_fields_not_dependency_names() -> None:
+    """折算后矩阵本体应落在真实字节量级; 直接按依赖列名个数会高估一倍以上。"""
+    # 真实矩阵: 5 张核心 float32 + 1 张额外 float32 + 4 张 uint8 掩码 ≈ 28 B/cell
+    real_like = matrix_body_bytes(days=1000, symbols=5000, fields=1)
+    naive = matrix_body_bytes(days=1000, symbols=5000, fields=14)  # 14 个依赖列名
+    assert real_like < naive / 1.8
+
+
+def test_disk_cache_counts_only_anonymous_memory() -> None:
+    """memmap 本体是文件页 (可回收), 只计构建期匿名内存: seen + 派生字段 + 缓冲。
+
+    按本体大小估算会把「读哪折换入哪折」的磁盘矩阵误判成内存不足 —— 这正是超集矩阵
+    能一次建成、所有折切片复用的前提。用大矩阵 (本体占主导) 验证投影远小于本体。
+    """
+    days, symbols, fields = 2400, 5500, 10
+    body = matrix_body_bytes(days=days, symbols=symbols, fields=fields)
+    in_ram = estimate_matrix_bytes(days=days, symbols=symbols, fields=fields, disk_cache=False)
+    cached = estimate_matrix_bytes(days=days, symbols=symbols, fields=fields, disk_cache=True)
+    cells = days * symbols
     assert in_ram == pytest.approx(body * 3.0)
-    assert cached == pytest.approx(body * 1.5)
+    # 匿名内存 = seen(1B/cell) + 至多一个派生字段(4B/cell) + 有界构建缓冲
+    assert cached == cells * 5 + 256 * 1024**2
+    assert cached < body < in_ram          # 文件页不计入 → 投影远小于本体
+
 
 
 def test_floor_is_shared_with_worker() -> None:

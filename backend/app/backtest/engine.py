@@ -734,14 +734,19 @@ class BacktestEngine:
         )
         # 内存预检: 矩阵是 (交易日 × 标的) 的稠密 float32, 10 年全市场就是 GB 级,
         # 申请不下来就在加载前拒绝 —— 跑一半爆掉只剩一句「没有交回结果」。
-        from app.backtest.memory_preflight import require_matrix_memory_headroom
+        # field_count 必须折算成「真正落 per-cell 数值数组的额外字段」——直接按依赖
+        # 列名个数会把 date/symbol/signal_* 等非数值列也算进去, 高估约 2 倍。
+        from app.backtest.memory_preflight import (
+            require_matrix_memory_headroom,
+            stored_matrix_field_count,
+        )
 
         require_matrix_memory_headroom(
             parquet_root=parquet_root,
             start=start,
             end=end,
             symbols=len(symbols) if symbols else len(instruments),
-            field_count=len(field_columns),
+            field_count=stored_matrix_field_count(parquet_root, field_columns),
             disk_cache=cache_root is not None,
         )
         cache_fields = (

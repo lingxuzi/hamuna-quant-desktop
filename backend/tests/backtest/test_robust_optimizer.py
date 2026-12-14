@@ -366,6 +366,26 @@ def test_robust_optimize_rejects_degenerate_objective():
         )
 
 
+class _SharedOOMService(_FakeService):
+    """matrix_native 策略: 区间超集矩阵内存不足 (预检 MemoryError)。"""
+
+    def prepare_matrix_optimization(self, configs, **kw):
+        raise MemoryError("矩阵回测内存不足: 模拟")
+
+
+def test_robust_optimize_falls_back_when_superset_oom():
+    """超集矩阵装不下 -> 回退逐段独立建矩阵, 整组照常评估而非整体失败。"""
+    svc = _SharedOOMService(lambda p, s, e: float(p["p"]))
+    out = RobustOptimizeService(
+        svc, _FakeStrategyEngine(_PARAMS_META, execution_backend="matrix_native"),
+    ).robust_optimize(_cfg())
+
+    assert out["n_completed"] == 3
+    assert out["best_params"] == {"p": 3}
+    # 每组 4 段都独立跑了 (无共享矩阵), 阶段二另 3 次全窗
+    assert sum(1 for c in svc.calls if not c["is_full"]) == 12
+
+
 def test_robust_optimize_explicit_min_direction_reverses_ranking():
     """显式 direction="min" 覆盖: 归一分数 = -raw, 排名应反转 (方向感知)。
     白名单主目标默认全为 max (回撤类为负值, 最大化带符号值 = 回撤越小越好)。"""

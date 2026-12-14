@@ -32,18 +32,26 @@ def system_memory_floor_bytes(total_bytes: int) -> int:
     """整机可分配内存下限: 低于它就随时可能被内核 OOM killer 杀掉。"""
     return max(SYSTEM_MEMORY_FLOOR_BYTES, int(total_bytes * SYSTEM_MEMORY_FLOOR_RATIO))
 
-# 矩阵本体: open/high/low/close/volume 五个 float32 + 每个字段一个 float32,
+# 矩阵本体: open/high/low/close/volume 五个 float32 + 每个「额外数值字段」一个 float32,
 # 外加 tradable / 涨跌停锁 / seen 四个 bool 掩码。
 _CORE_FLOAT_FIELDS = 5
 _BOOL_MASKS = 4
 _FLOAT32_BYTES = 4
 _BOOL_BYTES = 1
 
+# 五张核心价格数组已计入 _CORE_FLOAT_FIELDS —— 依赖列名里再出现它们不能重复计数。
+_CORE_PRICE_FIELDS = frozenset({"open", "high", "low", "close", "volume"})
+
 # 矩阵之外的同尺寸临时数组 (策略 compute_signals + 引擎撮合) 的倍数。
 # 实测策略侧临时数组约为矩阵本体的 0.6 倍, 撮合侧再约 1 倍, 取 3 倍留余量。
 WORKING_SET_FACTOR = 3.0
-# 走 memmap 缓存时矩阵本体是可回收的文件页, 只有临时数组是匿名内存。
-_MMAP_WORKING_SET_FACTOR = 1.5
+# 走 memmap 缓存时矩阵本体是文件页 (可回收, 不占提交量) —— 不按匿名内存计。构建期
+# 真正的匿名内存只有 seen 掩码 (每 cell 1 字节)、至多一个匿名派生字段 (如 float_shares,
+# 每 cell 4 字节) 与扫描/掩码缓冲 (有界)。按本体大小估算会把一份「读哪折换入哪折」
+# 的磁盘矩阵误判成内存不足 —— 这正是超集矩阵能一次建成、所有折切片复用的前提。
+_MMAP_SEEN_BYTES_PER_CELL = 1
+_MMAP_DERIVED_BYTES_PER_CELL = 4
+_MMAP_BUILD_OVERHEAD_BYTES = 256 * 1024**2
 
 # 低于这个体量不值得预检 (小回测本来就装得下), 也不该因为机器正忙而被拒。
 _MIN_PREFLIGHT_BYTES = 1024**3
@@ -121,19 +129,60 @@ def count_trading_days(parquet_root: Path, start: date, end: date) -> int:
 
 
 def matrix_body_bytes(*, days: int, symbols: int, fields: int) -> int:
-    """矩阵本体 (不含临时数组) 的字节数。"""
+    """矩阵本体 (不含临时数组) 的字节数。
+
+    ``fields`` 是**额外的 per-cell 数值字段数** (不含 OHLCV 五张核心数组), 调用方
+    必须先用 :func:`stored_matrix_field_count` 把依赖列名折算过来。
+    """
     cells = max(days, 0) * max(symbols, 0)
     per_cell = (_CORE_FLOAT_FIELDS + max(fields, 0)) * _FLOAT32_BYTES + _BOOL_MASKS * _BOOL_BYTES
     return int(cells * per_cell)
 
 
+def stored_matrix_field_count(parquet_root: Path, field_columns) -> int:
+    """依赖列名中会真正落成矩阵 per-cell 数值数组的**额外字段数** (不含 OHLCV)。
+
+    调用方传的是依赖列名集合 (base ∪ instrument ∪ matrix 列), 里面混着
+    ``date/symbol/name`` 这类键列和 ``signal_*`` 这类查询期现算列 —— 它们都不占
+    per-cell 数组。按列名个数直接估会把矩阵本体高估 2~2.5 倍, 在小内存机器上白白
+    判成「内存不足」。所以只保留 enriched 里真实存在的数值列, 读一个分区 footer
+    取 schema (不读数据)。读不到 schema 时退回按列名个数 (保守高估, 不至于漏判 OOM)。
+    """
+    extra = set(field_columns) - _CORE_PRICE_FIELDS
+    if not extra:
+        return 0
+    try:
+        import pyarrow.parquet as pq
+        import pyarrow.types as pat
+
+        part = next(iter(parquet_root.glob("date=*/*.parquet")), None)
+        if part is None:
+            return len(extra)
+        numeric = {
+            f.name
+            for f in pq.read_schema(part)
+            if pat.is_integer(f.type) or pat.is_floating(f.type)
+        }
+    except Exception:  # noqa: BLE001 — 读不到 schema 就保守按列名个数
+        return len(extra)
+    return len(extra & numeric)
+
+
 def estimate_matrix_bytes(
     *, days: int, symbols: int, fields: int, disk_cache: bool = False
 ) -> int:
-    """矩阵 + 临时数组的内存足迹估算 (字节)。"""
+    """矩阵 + 临时数组的内存足迹估算 (字节)。
+
+    走 memmap 磁盘缓存时矩阵本体落在文件里 (页可回收), 只估算构建期的匿名内存:
+    seen 掩码 + 有界缓冲 —— 而不是本体大小。本体再大也只是磁盘上的文件页, 读哪折就
+    换入哪折, 所以一份超集矩阵能被所有折切片复用而不会把整机撑爆。
+    """
+    if disk_cache:
+        cells = max(days, 0) * max(symbols, 0)
+        per_cell = _MMAP_SEEN_BYTES_PER_CELL + _MMAP_DERIVED_BYTES_PER_CELL
+        return int(cells * per_cell) + _MMAP_BUILD_OVERHEAD_BYTES
     body = matrix_body_bytes(days=days, symbols=symbols, fields=fields)
-    factor = _MMAP_WORKING_SET_FACTOR if disk_cache else WORKING_SET_FACTOR
-    return int(body * factor)
+    return int(body * WORKING_SET_FACTOR)
 
 
 def estimate_footprint(
@@ -165,13 +214,14 @@ def estimate_footprint(
     if floor_bytes is None:
         floor_bytes = system_memory_floor_bytes(allocatable_total)
     body = matrix_body_bytes(days=days, symbols=symbols, fields=field_count)
-    factor = _MMAP_WORKING_SET_FACTOR if disk_cache else WORKING_SET_FACTOR
     return MatrixFootprint(
         days=days,
         symbols=max(symbols, 0),
         fields=max(field_count, 0),
         matrix_bytes=body,
-        projected_bytes=int(body * factor),
+        projected_bytes=estimate_matrix_bytes(
+            days=days, symbols=symbols, fields=field_count, disk_cache=disk_cache,
+        ),
         available_bytes=int(available_bytes),
         floor_bytes=int(floor_bytes),
         commit_available_bytes=None,

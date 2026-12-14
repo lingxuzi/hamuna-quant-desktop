@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
@@ -251,6 +251,7 @@ def test_walkforward_reports_degradation():
 class _FakeStrategyDef:
     def __init__(self, backend):
         self.execution_backend = backend
+        self.meta = {"params": [{"id": "p", "type": "int", "default": 1, "min": 1, "max": 10, "step": 1}]}
 
 
 class _FakeStrategyEngine:
@@ -284,6 +285,132 @@ def test_walkforward_supports_polars_expr_strategy():
     out = wf.run(_wf_cfg())
     assert out["n_folds"] > 0
     assert out["shared_market_data"] is False
+
+
+class _SharedOOMService(_FakeService):
+    """matrix_native 策略: 全历史超集矩阵内存不足 (预检 MemoryError)。"""
+
+    def prepare_matrix_optimization(self, configs, **kw):
+        raise MemoryError("矩阵回测内存不足: 模拟")
+
+
+def test_walkforward_falls_back_when_shared_matrix_oom():
+    """超集矩阵装不下 -> 回退逐折独立建矩阵 (通用路径), 不让整个滚动检验失败。"""
+    opt, svc = _FakeOptimizer(), _SharedOOMService()
+    wf = WalkForwardService(opt, svc, strategy_engine=_FakeStrategyEngine("matrix_native"))
+    out = wf.run(_wf_cfg())
+
+    assert out["shared_market_data"] is False       # 没建成共享矩阵
+    assert out["n_folds"] > 0
+    assert len(opt.train_ranges) == out["n_folds"]  # 每折仍独立优化
+    assert len(svc.calls) == out["n_folds"]         # 每折仍独立 OOS
+
+
+# ---------------------------------------------------------------
+# 分块共享: 整段超集装不下时, 按时间切成连续折块, 每块共用一个矩阵、用完即释放
+# ---------------------------------------------------------------
+
+class _FakeComputeCache:
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class _FakeMarket:
+    def __init__(self, start, end):
+        days = (end - start).days + 1
+        self.timestamp_labels = tuple((start + timedelta(days=i)).isoformat() for i in range(days))
+        self.nbytes = 4096
+        self.cache_status = "memory"
+
+
+class _FakePrepared:
+    def __init__(self, market):
+        self.market_data = market
+        self.compute_cache = _FakeComputeCache()
+
+
+class _ChunkingService(_FakeService):
+    """区间超过 max_span_days 的共享矩阵抛 MemoryError; 其余成功返回假矩阵。"""
+
+    def __init__(self, max_span_days, n_trades=50):
+        super().__init__(n_trades=n_trades)
+        self.max_span_days = max_span_days
+        self.prepared_spans = []
+
+    def prepare_matrix_optimization(self, configs, *, matrix_cache_max_bytes=0, market_data_override=None):
+        if market_data_override is not None:   # OOS 段: 直接复用共享矩阵的视图
+            return _FakePrepared(market_data_override)
+        start = min(c.start for c in configs)
+        end = max(c.end for c in configs)
+        if (end - start).days > self.max_span_days:
+            raise MemoryError("span too big")
+        self.prepared_spans.append((start, end))
+        return _FakePrepared(_FakeMarket(start, end))
+
+    def run(self, config, progress_cb=None, cancel_event=None, prepared=None):
+        self.calls.append({"start": config.start, "end": config.end,
+                           "params": dict(config.params or {}), "prepared": prepared is not None})
+        return _FakeResult(stats={"total_return": 0.05, "sortino": 1.0, "n_trades": self.n_trades})
+
+
+class _PreparedOptimizer(_FakeOptimizer):
+    """记录 IS 优化是否拿到共享矩阵 (prepared_market_data)。"""
+
+    def optimize(self, cfg, progress_cb=None, cancel_event=None, prepared_market_data=None):
+        self.train_ranges.append((cfg.start, cfg.end))
+        self.opt_kwargs.append({"prepared": prepared_market_data is not None})
+        return {"best_params": {"p": cfg.start.month}, "best_score": 2.0, "results": [], "n_completed": 1}
+
+
+def _folds(cfg):
+    return generate_folds(cfg.start, cfg.end, cfg.train_days, cfg.test_days, cfg.step_days)
+
+
+def test_acquire_chunk_halves_until_superset_fits():
+    """整段超集装不下 -> 折数减半直到装得下, 返回前导连续折 (不是一次性全共享)。"""
+    cfg = _wf_cfg()
+    folds = _folds(cfg)
+    assert len(folds) > 2
+    svc = _ChunkingService(max_span_days=200)   # 单块最多约 2~3 折, 整段 1 年装不下
+    wf = WalkForwardService(optimizer=None, service=svc, strategy_engine=_FakeStrategyEngine("matrix_native"))
+
+    group, prepared = wf._acquire_chunk(cfg, folds)
+
+    assert prepared is not None
+    assert group == folds[: len(group)]          # 前导连续折
+    assert 1 <= len(group) < len(folds)          # 不是整段共享
+
+
+def test_acquire_chunk_single_fold_falls_back_when_still_too_big():
+    """连单折都装不下 -> 返回该折 + None (该折退回独立建矩阵)。"""
+    cfg = _wf_cfg()
+    svc = _ChunkingService(max_span_days=0)
+    wf = WalkForwardService(optimizer=None, service=svc, strategy_engine=_FakeStrategyEngine("matrix_native"))
+
+    group, prepared = wf._acquire_chunk(cfg, _folds(cfg)[:1])
+
+    assert group == _folds(cfg)[:1] and prepared is None
+
+
+def test_walkforward_shares_matrix_in_chunks_when_superset_oom():
+    """整段超集 OOM 但子区间装得下 -> 分块共享跑完, 每折 IS 都用了共享矩阵。"""
+    cfg = _wf_cfg()
+    folds = _folds(cfg)
+    svc = _ChunkingService(max_span_days=200)
+    opt = _PreparedOptimizer()
+    wf = WalkForwardService(opt, svc, strategy_engine=_FakeStrategyEngine("matrix_native"))
+
+    out = wf.run(cfg)
+
+    assert out["n_folds"] == len(folds)
+    assert out["shared_market_data"] is True
+    assert out["shared_market_data_status"] == "chunked"   # 多于一块
+    assert all(kw["prepared"] for kw in opt.opt_kwargs)    # 每折 IS 都共享矩阵
+    assert len(svc.prepared_spans) > 1                     # 确实分块建了多份矩阵
+
 
 
 def test_walkforward_rejects_minute_filter_strategy():

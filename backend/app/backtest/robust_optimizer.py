@@ -273,10 +273,16 @@ class RobustOptimizeService:
                     **cfg.backtest_kwargs,
                 )
             ]
-            prepared = self.service.prepare_matrix_optimization(
-                full_span_configs,
-                matrix_cache_max_bytes=int(cfg.matrix_cache_max_mb) * 1024 * 1024,
-            )
+            try:
+                prepared = self.service.prepare_matrix_optimization(
+                    full_span_configs,
+                    matrix_cache_max_bytes=int(cfg.matrix_cache_max_mb) * 1024 * 1024,
+                )
+            except MemoryError as e:
+                # 全区间超集矩阵装不下 (内存预检拒绝), 但各验证段小得多、通常装得下 ——
+                # 回退逐段独立建矩阵 (慢但能跑完), 不让整个稳健优化因内存直接失败。
+                logger.warning("稳健优化: 区间超集矩阵内存不足, 回退逐段独立建矩阵: %s", e)
+                prepared = None
             if progress_cb is not None:
                 progress_cb({
                     "type": "robust_optimizer_prepare",
