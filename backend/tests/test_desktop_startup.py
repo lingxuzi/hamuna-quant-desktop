@@ -584,10 +584,12 @@ def test_download_installer_falls_back_to_next_url(monkeypatch, tmp_path):
             return False
 
     tried: list[str] = []
+    uas: list[str | None] = []
 
-    def _urlopen(url, timeout=0):
-        tried.append(url)
-        if "old-domain" in url:
+    def _urlopen(req, timeout=0):
+        tried.append(req.full_url)
+        uas.append(req.get_header("User-agent"))
+        if "old-domain" in req.full_url:
             raise OSError("dns failure")
         return _Resp(payload)
 
@@ -599,6 +601,8 @@ def test_download_installer_falls_back_to_next_url(monkeypatch, tmp_path):
     )
 
     assert tried == ["https://old-domain/x.exe", "https://new-domain/x.exe"]
+    # Cloudflare 对 urllib 默认 UA (Python-urllib/x.y) 回 403, 必须显式带 UA
+    assert uas == ["HQuant/0.3.37", "HQuant/0.3.37"]
     assert path.read_bytes() == payload
 
 

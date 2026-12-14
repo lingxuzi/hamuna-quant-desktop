@@ -394,7 +394,10 @@ def _download_installer(
             logger.info("下载更新包: %s", url)
             digest = hashlib.sha256()
             total = 0
-            with urllib.request.urlopen(url, timeout=30) as r, tmp.open("wb") as out:
+            # 必须带 UA: R2 前面的 Cloudflare 对 urllib 默认的
+            # "Python-urllib/x.y" 直接回 403 (curl/httpx 的 UA 都放行)。
+            req = urllib.request.Request(url, headers={"User-Agent": f"HQuant/{version}"})
+            with urllib.request.urlopen(req, timeout=30) as r, tmp.open("wb") as out:
                 while True:  # 边下边写, 安装包 130MB+ 不能进内存
                     chunk = r.read(1 << 20)
                     if not chunk:
