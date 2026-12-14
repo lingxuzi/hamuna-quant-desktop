@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import threading
 import time
 from collections import OrderedDict
@@ -24,6 +25,7 @@ from app.backtest.matrix import (
     MatrixCacheProfile,
     build_market_matrix,
     load_market_data_matrix_from_parquet,
+    plain_array_views,
 )
 from app.config import settings
 from app.enriched_generation import EnrichedGenerationUnavailableError
@@ -1319,7 +1321,11 @@ class BacktestEngine:
             execution_stats[key] = execution_stats.get(key, 0) + 1
 
         def _valid_price(value) -> bool:
-            return bool(np.isfinite(value) and value > 0)
+            # 纯 Python 比较, 不走 numpy ufunc: 这条路径在一次全市场回测里被调用
+            # 几十万次, np.isfinite(标量) 每次约 1µs, 是撮合环节最大的单项开销。
+            # 语义与 np.isfinite(v) and v > 0 一致: NaN 的比较恒为 False, +inf 由
+            # 上界排除, 负数/0 一律 False。
+            return bool(0 < value < math.inf)
 
         def _present(time_id: int, asset_id: int) -> bool:
             return bool(np.isfinite([
@@ -2289,6 +2295,7 @@ class BacktestEngine:
         """Run the production Python matcher on a prebuilt MarketMatrix."""
         if not matrix.entry.any():
             return self._empty_result()
+        matrix = plain_array_views(matrix)
         return self._simulate_portfolio_matrix(matrix, config, progress_cb, cancel_event, options)
 
     def _simulate_portfolio_matrix(
@@ -2348,7 +2355,11 @@ class BacktestEngine:
             execution_stats[key] = execution_stats.get(key, 0) + 1
 
         def _valid_price(value) -> bool:
-            return bool(np.isfinite(value) and value > 0)
+            # 纯 Python 比较, 不走 numpy ufunc: 这条路径在一次全市场回测里被调用
+            # 几十万次, np.isfinite(标量) 每次约 1µs, 是撮合环节最大的单项开销。
+            # 语义与 np.isfinite(v) and v > 0 一致: NaN 的比较恒为 False, +inf 由
+            # 上界排除, 负数/0 一律 False。
+            return bool(0 < value < math.inf)
 
         def _signal_id(code: int, signal_ids: tuple[str, ...]) -> str | None:
             return signal_ids[code] if 0 <= code < len(signal_ids) else None
@@ -2396,15 +2407,24 @@ class BacktestEngine:
         def _one_price_limit(time_id: int, asset_id: int, direction: str) -> bool:
             if not matrix.tradable[time_id, asset_id]:
                 return False
-            prices = (
-                float(matrix.open[time_id, asset_id]),
-                float(matrix.high[time_id, asset_id]),
-                float(matrix.low[time_id, asset_id]),
-                float(matrix.close[time_id, asset_id]),
-            )
-            if not all(_valid_price(value) for value in prices):
+            # 直接展开四个价格和有效性判断: 这里每个候选都会调一次, 生成器 +
+            # 逐个函数调用的开销比计算本身还大。
+            open_price = float(matrix.open[time_id, asset_id])
+            high_price = float(matrix.high[time_id, asset_id])
+            low_price = float(matrix.low[time_id, asset_id])
+            close_price = float(matrix.close[time_id, asset_id])
+            if not (
+                0 < open_price < math.inf
+                and 0 < high_price < math.inf
+                and 0 < low_price < math.inf
+                and 0 < close_price < math.inf
+            ):
                 return False
-            same_price = max(prices) - min(prices) <= max(abs(prices[3]) * 1e-4, 0.01)
+            same_price = (
+                max(open_price, high_price, low_price, close_price)
+                - min(open_price, high_price, low_price, close_price)
+                <= max(abs(close_price) * 1e-4, 0.01)
+            )
             flag = matrix.limit_up_locked if direction == "up" else matrix.limit_down_locked
             return bool(flag[time_id, asset_id]) and same_price
 

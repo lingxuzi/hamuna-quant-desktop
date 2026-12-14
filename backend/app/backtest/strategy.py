@@ -536,6 +536,16 @@ def _normalize_signal_name(signal: str) -> str:
     return f"signal_{signal}"
 
 
+def _audit_window_bars(feature_plan) -> int:
+    """前视审计的比较窗口 (行)。
+
+    至少 60 行, 策略 warmup 更长时跟着放大: 窗口太窄会漏掉「只在离 cutoff 很远的行
+    才显现」的依赖, 也可能让窗口里全是预热空值 (那样审计会报 insufficient 而不是
+    假装查过了)。
+    """
+    return max(60, int(getattr(feature_plan, "warmup_bars", 0) or 1))
+
+
 def _filter_dependencies(strategy: StrategyDef, params: dict) -> tuple[set[str], bool]:
     if strategy.filter_history_fn:
         return set(strategy.required_features), bool(strategy.required_features)
@@ -1785,7 +1795,12 @@ class StrategyBacktestService:
                         composite_children_resolved, data, merge_mode, min_confirm,
                         composite_max_hold, {},
                     ),
+                    # 只在 cutoff 附近的窗口内重算: 整段历史重算一遍 (10 年全市场)
+                    # 的耗时和峰值内存都是审计的大头, 而偷看未来必然落在 cutoff 当天。
+                    window_bars=_audit_window_bars(feature_plan),
+                    warmup_bars=int(feature_plan.warmup_bars or 0),
                 )
+                timing_ms["evidence_audit"] = evidence.timings.get("daily_signals", 0.0)
 
             sim_market_data = slice_market_data_matrix(market_data, start_id, stop_id)
             sim_signal_matrix = slice_signal_matrix(signal_matrix, start_id, stop_id)
@@ -1915,7 +1930,12 @@ class StrategyBacktestService:
                     lambda data: MatrixStrategyPipeline().run(
                         s.matrix_strategy, data, params, pipeline_config,
                     ),
+                    # 窗口内重算: 见 evidence.audit_matrix 的说明 (整段历史重算一遍
+                    # 是 10 年回测里最贵的部分, 而偷看未来必然落在 cutoff 当天)。
+                    window_bars=_audit_window_bars(feature_plan),
+                    warmup_bars=int(feature_plan.warmup_bars or 0),
                 )
+                timing_ms["evidence_audit"] = evidence.timings.get("daily_signals", 0.0)
 
             sim_market_data = slice_market_data_matrix(market_data, start_id, stop_id)
             sim_signal_matrix = slice_signal_matrix(signal_matrix, start_id, stop_id)
@@ -1990,6 +2010,9 @@ class StrategyBacktestService:
                     # 审计按 warmup 窗口重算: 峰值从「整段历史 × 全市场」降到
                     # 「窗口 × 全市场」; 窗口开头的预热缺口两侧相同, 逐值相消。
                     window_bars=max(int(warmup_days), 1),
+                )
+                timing_ms["evidence_audit"] = evidence.timings.get(
+                    "daily_features_and_signals", 0.0,
                 )
             formal_candidate_mask = candidate_mask & formal_range
             entry_mask = entry_mask & formal_range

@@ -447,6 +447,73 @@ def test_windowed_audit_falls_back_when_history_too_short():
     assert report["status"] == "passed"
 
 
+def test_windowed_matrix_audit_detects_future_leak_and_passes_clean_strategy():
+    """矩阵路径窗口化: 干净策略 passed, 偷看下一根的策略 failed。
+
+    窗口内对照只改重算范围, 不改判定口径: 截断/扰动变体在 cutoff 当天必然与窗口
+    基线不同, 策略只要在 cutoff 当天用了未来, 差异就落在 cutoff 这一行。
+    """
+    market = build_market_data_matrix(_panel())
+
+    def clean(data):
+        return make_signal_matrix(data.shape, entry=np.ones(data.shape), score=data.close)
+
+    def leaky(data):
+        score = np.roll(data.close, -1, axis=0)  # 用到下一根收盘
+        return make_signal_matrix(data.shape, entry=np.ones(data.shape), score=score)
+
+    kw = dict(start="2024-01-04", end="2024-01-12", window_bars=2, warmup_bars=1)
+    assert audit_matrix(market, clean(market), clean, **kw)["status"] == "passed"
+
+    report = audit_matrix(market, leaky(market), leaky, **kw)
+    assert report["status"] == "failed"
+    assert report["mode"] == "window"
+    assert report["window_bars"] == 2
+    assert report["differences"] > 0
+
+
+def test_windowed_matrix_audit_only_recomputes_window_rows():
+    """窗口化后重算的行数必须远小于整段历史 (这正是省下来的开销)。"""
+    market = build_market_data_matrix(_panel())
+    seen: list[int] = []
+
+    def evaluate(data):
+        seen.append(data.shape[0])
+        return make_signal_matrix(data.shape, entry=np.ones(data.shape), score=data.close)
+
+    baseline = evaluate(market)
+    seen.clear()
+    audit_matrix(market, baseline, evaluate, start="2024-01-04", end="2024-01-12",
+                 window_bars=2, warmup_bars=1)
+    assert seen, "窗口化审计没有重算"
+    assert max(seen) < market.shape[0]
+
+
+def test_windowed_matrix_audit_without_any_signal_is_insufficient_not_passed():
+    """窗口里全是空信号时不能报 passed: 那等于「什么都没查却显示查过了」。"""
+    market = build_market_data_matrix(_panel())
+
+    def evaluate(data):
+        return make_signal_matrix(
+            data.shape, entry=np.zeros(data.shape), score=np.zeros(data.shape),
+        )
+
+    report = audit_matrix(market, evaluate(market), evaluate, start="2024-01-04",
+                          end="2024-01-12", window_bars=2, warmup_bars=1)
+    assert report["status"] == "insufficient"
+    assert all(check["compared_values"] == 0 for check in report["checks"])
+
+
+def test_service_matrix_audit_uses_window_and_reports_its_cost(service_factory):
+    """正式回测走矩阵路径时: 审计是窗口化的, 且耗时单独可见。"""
+    result = service_factory("matrix_native").run_with_evidence(_config())
+    assert result.error is None
+    report = next(r for r in result.evidence["lookahead"]["reports"] if r["scope"] == "daily_signals")
+    assert report["mode"] == "window"
+    assert report["elapsed_ms"] >= 0
+    assert result.stats["timing_ms"]["evidence_audit"] >= 0
+
+
 def test_compare_frames_matches_full_join_on_aligned_and_misaligned_keys():
     from app.backtest.evidence import _compare_frames
 

@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -169,20 +170,134 @@ def _perturb_matrix(market: MarketDataMatrix, cutoff: int) -> MarketDataMatrix:
     )
 
 
+_SIGNAL_FIELDS = ("entry", "exit", "score", "entry_signal_code", "exit_signal_code")
+
+
+def _compare_signals(
+    expected: SignalMatrix,
+    actual: SignalMatrix,
+    market: MarketDataMatrix,
+    *,
+    row_offset: int,
+    row_count: int,
+    cutoff_label: str,
+    mask: np.ndarray | None = None,
+) -> dict:
+    """逐字段比较两段信号的同一批行。
+
+    row_offset 是被比较的行在整张矩阵里的起始下标 (窗口化时窗口不是从 0 开始);
+    mask 给出参与比较的行 (整段重算时只比 start..cutoff 之间的行)。
+    """
+    count, compared, examples = 0, 0, []
+    for name in _SIGNAL_FIELDS:
+        left = getattr(expected, name)[:row_count]
+        right = getattr(actual, name)[:row_count]
+        diff = _different(left, right)
+        if mask is not None:
+            diff = diff & mask[:, None]
+        count += int(diff.sum())
+        compared += int(mask.sum()) * market.shape[1] if mask is not None else row_count * market.shape[1]
+        for t, a in np.argwhere(diff)[:max(0, _EXAMPLES - len(examples))]:
+            examples.append({
+                "date": market.timestamp_labels[row_offset + t], "symbol": market.symbols[a],
+                "field": name, "baseline": _scalar(left[t, a]),
+                "recomputed": _scalar(right[t, a]), "cutoff": cutoff_label,
+            })
+    return {"differences": count, "compared_values": compared, "examples": examples}
+
+
+def _mode(windowed: bool) -> str:
+    return "window" if windowed else "full"
+
+
+def _has_comparable_signal(signals: SignalMatrix, rows: int) -> bool:
+    """窗口里有没有值得逐值比较的内容 (信号本身或非零分数)。
+
+    全是空信号 + 全零分数时, 逐值比较必然「无差异」, 那不是「查过没问题」,
+    而是根本没得比 —— 这种情况报 insufficient。
+    """
+    return bool(
+        signals.entry[:rows].any()
+        or signals.exit[:rows].any()
+        or (signals.score[:rows] != 0).any()
+    )
+
+
+def _matrix_window(market: MarketDataMatrix, cutoff: int, window: int, warmup: int) -> tuple[int, int]:
+    """cutoff 附近的行区间 [cutoff-window-warmup, cutoff+window] (裁剪到矩阵内)。
+
+    warmup 段是给特征留的历史: 窗口左边界没有更早的数据, 滚动/EMA 在那里是空值,
+    两侧逐值相消, 不会造成假阳性。
+    """
+    count = len(market.timestamp_labels)
+    return max(0, cutoff - window - warmup), min(count, cutoff + window + 1)
+
+
 def audit_matrix(
     market: MarketDataMatrix,
     baseline: SignalMatrix,
     evaluate: Callable[[MarketDataMatrix], SignalMatrix],
     *, start: str, end: str, cancel_event=None,
+    window_bars: int | None = None, warmup_bars: int | None = None,
 ) -> dict:
+    """前视检查: 每个 cutoff 重算一次, 与基线逐值对比。
+
+    window_bars 给定时改为「窗口内对照」: 只取 cutoff 附近若干行重算再比, 不重算
+    整段历史; warmup_bars 是窗口左侧额外保留的历史行数 (给滚动/EMA 预热)。
+
+    为什么窗口化不会削弱「偷看未来」的检出: 截断变体删掉了 cutoff 之后的数据, 扰动
+    变体改写了 cutoff 之后的数据, 两者在 cutoff 当天必然与窗口基线不同; 策略只要在
+    cutoff 当天用了未来, 差异就落在 cutoff 这一行, 窗口覆盖 cutoff 前几行即可。
+
+    丢掉的是两类更弱的检出: 只在离 cutoff 很远的行才显现的依赖 (长前视窗口只对更早
+    的行生效), 以及全样本统计量那类「差异幅度随未来长度变小」的敏感度 —— 未来被缩到
+    窗口长度后, 全样本均值的偏移变小, 可能低于比较容差。
+
+    收益: 每次重算的规模从「整段历史 × 全市场」降到「(2×window+warmup) × 全市场」,
+    峰值内存和耗时同步下降 (面板路径的 audit_frame 已是同一做法, 见其 docstring)。
+    """
     candidates = [
         i for i, label in enumerate(market.timestamp_labels[:-1])
         if start <= label[:10] <= end
     ]
     checks = []
+    window = max(int(window_bars or 0), 0)
+    warmup = max(int(warmup_bars or 0), 0)
+    windowed = window > 0
+    # 同一 cutoff 的 truncate/perturb 共用窗口基线; 只留最近一个, 免得两块整矩阵常驻。
+    cached: tuple[int, int, SignalMatrix] | None = None
+
+    def window_base(lo: int, hi: int) -> SignalMatrix:
+        nonlocal cached
+        if cached is not None and cached[0] == lo and cached[1] == hi:
+            return cached[2]
+        base = evaluate(slice_market_data_matrix(market, lo, hi))
+        cached = (lo, hi, base)
+        return base
 
     def compare(kind, cutoff):
         label = market.timestamp_labels[cutoff]
+        if windowed:
+            lo, hi = _matrix_window(market, cutoff, window, warmup)
+            base = window_base(lo, hi)
+            if kind == "repeat":
+                data = slice_market_data_matrix(market, lo, hi)
+            elif kind == "truncate":
+                data = slice_market_data_matrix(market, lo, cutoff + 1)
+            else:
+                data = _perturb_matrix(slice_market_data_matrix(market, lo, hi), cutoff - lo)
+            actual = evaluate(data)
+            if actual.shape[0] > base.shape[0] or actual.shape[1] != base.shape[1]:
+                raise ValueError("重算信号形状不匹配")
+            rows = cutoff - lo + 1
+            report = _compare_signals(
+                base, actual, market, row_offset=lo, row_count=rows, cutoff_label=label,
+            )
+            # 窗口里没有任何有效信号时, 逐值比较其实什么都没比: 报 insufficient,
+            # 不能算成 passed (否则窗口选小了会被误读成「查过且没问题」)。
+            if not _has_comparable_signal(base, rows):
+                report.update(differences=0, compared_values=0, examples=[])
+            return report
         if kind == "repeat":
             data = market
         elif kind == "truncate":
@@ -193,26 +308,16 @@ def audit_matrix(
         if actual.shape != data.shape:
             raise ValueError("重算信号形状不匹配")
         rows = np.array([start <= t[:10] <= label[:10] for t in market.timestamp_labels[:cutoff + 1]])
-        count, compared, examples = 0, 0, []
-        for name in ("entry", "exit", "score", "entry_signal_code", "exit_signal_code"):
-            expected = getattr(baseline, name)[:cutoff + 1]
-            observed = getattr(actual, name)[:cutoff + 1]
-            diff = _different(expected, observed) & rows[:, None]
-            count += int(diff.sum())
-            compared += int(rows.sum()) * market.shape[1]
-            for t, a in np.argwhere(diff)[:max(0, _EXAMPLES - len(examples))]:
-                examples.append({
-                    "date": market.timestamp_labels[t], "symbol": market.symbols[a],
-                    "field": name, "baseline": _scalar(expected[t, a]),
-                    "recomputed": _scalar(observed[t, a]), "cutoff": label,
-                })
-        return {"differences": count, "compared_values": compared, "examples": examples}
+        return _compare_signals(
+            baseline, actual, market, row_offset=0, row_count=cutoff + 1,
+            cutoff_label=label, mask=rows,
+        )
 
     for cutoff in _cutoffs(candidates):
         label = market.timestamp_labels[cutoff]
         for kind in ("truncate", "perturb"):
             if cancel_event is not None and cancel_event.is_set():
-                return {**_report(checks), "status": "cancelled"}
+                return {**_report(checks), "status": "cancelled", "mode": _mode(windowed)}
 
             checks.append(_check(kind, label, lambda kind=kind, cutoff=cutoff: compare(kind, cutoff)))
     if any(check["differences"] for check in checks):
@@ -224,7 +329,12 @@ def audit_matrix(
         if control["differences"]:
             control.update(status="error", error="相同输入重算结果不一致，无法归因于未来数据")
         checks.append(control)
-    return _report(checks)
+    return {
+        **_report(checks),
+        "mode": _mode(windowed),
+        "window_bars": window or None,
+        "warmup_bars": warmup or None,
+    }
 
 
 _PERTURB_RANK = "_audit_rank"
@@ -539,6 +649,8 @@ class EvidenceRecorder:
         self.datasets: dict[str, dict] = {}
         self.outputs: dict[str, dict] = {}
         self.reports: list[dict] = []
+        # 各检查的耗时 (毫秒): 让正式回测能看出「审计占掉多少时间」。
+        self.timings: dict[str, float] = {}
         self.raw_panel: pl.DataFrame | None = None
         self.prepare_panel: Callable | None = None
         self.definitions = definition_versions(data_dir, strategy)
@@ -562,14 +674,26 @@ class EvidenceRecorder:
             if frame is not None:
                 self.record_frame(name, frame)
 
-    def check_matrix(self, market, signals, evaluate) -> None:
+    def check_matrix(
+        self, market, signals, evaluate, *, window_bars: int | None = None,
+        warmup_bars: int | None = None,
+    ) -> None:
+        started = time.perf_counter()
         self.datasets["daily_matrix"] = fingerprint_matrix(market)
+        fingerprint_ms = round((time.perf_counter() - started) * 1000, 1)
+        started = time.perf_counter()
+        report = audit_matrix(
+            market, signals, evaluate, start=str(self.config.start), end=str(self.config.end),
+            cancel_event=self.cancel_event, window_bars=window_bars, warmup_bars=warmup_bars,
+        )
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+        self.timings["daily_signals"] = elapsed_ms
+        self.timings["daily_signals_fingerprint"] = fingerprint_ms
         self.reports.append({
             "scope": "daily_signals",
-            **audit_matrix(
-                market, signals, evaluate, start=str(self.config.start), end=str(self.config.end),
-                cancel_event=self.cancel_event,
-            ),
+            **report,
+            "elapsed_ms": elapsed_ms,
+            "fingerprint_ms": fingerprint_ms,
         })
 
     def check_panel(self, baseline, evaluate, *, window_bars: int | None = None) -> None:
@@ -577,13 +701,18 @@ class EvidenceRecorder:
         if self.raw_panel is None or self.prepare_panel is None:
             self.reports.append({"scope": "daily_signals", "status": "error", "checks": [], "differences": 0})
             return
+        started = time.perf_counter()
+        report = audit_frame(
+            self.raw_panel, baseline, lambda raw: evaluate(self.prepare_panel(raw)),
+            start=self.config.start, end=self.config.end, cancel_event=self.cancel_event,
+            window_bars=window_bars,
+        )
+        elapsed_ms = round((time.perf_counter() - started) * 1000, 1)
+        self.timings["daily_features_and_signals"] = elapsed_ms
         self.reports.append({
             "scope": "daily_features_and_signals",
-            **audit_frame(
-                self.raw_panel, baseline, lambda raw: evaluate(self.prepare_panel(raw)),
-                start=self.config.start, end=self.config.end, cancel_event=self.cancel_event,
-                window_bars=window_bars,
-            ),
+            **report,
+            "elapsed_ms": elapsed_ms,
         })
         # 检查完成后释放对大面板及准备上下文的引用。
         self.raw_panel, self.prepare_panel = None, None
