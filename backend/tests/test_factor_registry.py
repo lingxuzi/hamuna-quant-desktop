@@ -99,6 +99,20 @@ GOLDEN_COLUMNS: list[dict] = [
     {"id": "position_240d", "label": "一年价格位置", "group": "价格位置", "desc": "收盘价在近240个交易日最低价到最高价之间的位置 (0~1)"},
     {"id": "distance_to_high_240d", "label": "距一年高点", "group": "价格位置", "desc": "收盘价 / 240日最高收盘价 - 1, 接近0代表贴近一年新高"},
     {"id": "kdj_kd_diff", "label": "KDJ K-D差", "group": "趋势", "desc": "KDJ K值 - D值, 正值代表快线在慢线上方"},
+    # --- 财务扩充 (2026-12-14): 追加于目录尾部, 前 48 项挖掘调度顺序不变 ---
+    {"id": "roa_latest", "label": "ROA(最新公告)", "group": "财务", "desc": "最新已公告总资产净利率(%)"},
+    {"id": "current_ratio_latest", "label": "流动比率(最新公告)", "group": "财务", "desc": "最新已公告流动比率"},
+    {"id": "quick_ratio_latest", "label": "速动比率(最新公告)", "group": "财务", "desc": "最新已公告速动比率"},
+    {"id": "cash_ratio_latest", "label": "现金比率(最新公告)", "group": "财务", "desc": "最新已公告现金比率"},
+    {"id": "cash_content_latest", "label": "净利现金含量(最新公告)", "group": "财务", "desc": "最新已公告净利润现金含量(经营现金流/净利润, %)"},
+    {"id": "ocf_to_revenue_latest", "label": "经营现金流/营收(最新公告)", "group": "财务", "desc": "最新已公告经营现金流与营业收入之比(%)"},
+    {"id": "asset_turnover_latest", "label": "总资产周转率(最新公告)", "group": "财务", "desc": "最新已公告总资产周转率"},
+    {"id": "assets_growth_latest", "label": "总资产增速(最新公告)", "group": "财务", "desc": "最新已公告总资产同比增速(%)"},
+    {"id": "operating_profit_yoy_latest", "label": "营业利润增速(最新公告)", "group": "财务", "desc": "最新已公告营业利润同比增速(%)"},
+    {"id": "lt_debt_to_equity_latest", "label": "长期负债权益比(最新公告)", "group": "财务", "desc": "最新已公告长期负债/股东权益(%)"},
+    {"id": "pe_ttm_latest", "label": "市盈率TTM(最新公告)", "group": "财务", "desc": "收盘价 / 每股收益TTM(归母净利润TTM/总股本); 亏损或公告前为空"},
+    {"id": "ps_ttm_latest", "label": "市销率TTM(最新公告)", "group": "财务", "desc": "收盘价 / 每股营收TTM(营业收入TTM/总股本); 公告前为空"},
+    {"id": "pcf_ttm_latest", "label": "市现率TTM(最新公告)", "group": "财务", "desc": "收盘价 / 每股经营现金流TTM(经营现金流TTM/总股本); 公告前为空"},
 ]
 
 GOLDEN_VIRTUAL_DEPS: dict[str, frozenset[str]] = {
@@ -230,12 +244,12 @@ def test_scoring_warmup_snapshot() -> None:
 
 def test_catalog_counts_and_kinds() -> None:
     specs = all_factors()
-    assert len(specs) == 77
-    assert len({spec.id for spec in specs}) == 77  # id 唯一
+    assert len(specs) == 90
+    assert len({spec.id for spec in specs}) == 90  # id 唯一
     virtual = [spec for spec in specs if spec.kind == "virtual"]
     assert len(virtual) == 52  # ma/ema 10 + 原有 26 + 扩充批次 16
     financial = [spec for spec in specs if spec.pit]
-    assert len(financial) == 7
+    assert len(financial) == 20
     assert all(spec.pit_source == "financial_announce" for spec in financial)
     assert all(spec.asset_types == frozenset({"stock"}) for spec in financial)
 
@@ -261,8 +275,8 @@ def test_get_factor_and_dependencies() -> None:
 def test_asset_type_filter() -> None:
     stock = all_factors(asset_type="stock")
     etf = all_factors(asset_type="etf")
-    assert len(stock) == 77
-    assert len(etf) == 70  # 财务 7 项仅股票
+    assert len(stock) == 90
+    assert len(etf) == 70  # 财务 20 项仅股票
 
 
 def test_register_factor_rejects_duplicate() -> None:
@@ -309,7 +323,7 @@ def test_factors_api_contract() -> None:
     assert response.status_code == 200
     payload = response.json()
     factors = payload["factors"]
-    assert len(factors) == 77
+    assert len(factors) == 90
     first = factors[0]
     assert first["id"] == "momentum_5d"
     assert first["kind"] == "base"

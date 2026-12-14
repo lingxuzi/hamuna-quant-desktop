@@ -36,7 +36,28 @@ FUNDAMENTAL_FACTORS: dict[str, dict[str, Any]] = {
     "revenue_yoy_latest": {"column": "revenue_yoy", "price_ratio": False},
     "net_income_yoy_latest": {"column": "net_income_yoy", "price_ratio": False},
     "debt_ratio_latest": {"column": "debt_to_asset_ratio", "price_ratio": False},
+    # 质量/杠杆/经营效率: metrics 表原始列, 单位为百分数 (turnover 类除外)
+    "roa_latest": {"column": "roa", "price_ratio": False},
+    "current_ratio_latest": {"column": "current_ratio", "price_ratio": False},
+    "quick_ratio_latest": {"column": "quick_ratio", "price_ratio": False},
+    "cash_ratio_latest": {"column": "cash_ratio", "price_ratio": False},
+    "cash_content_latest": {"column": "net_profit_cash_content", "price_ratio": False},
+    "ocf_to_revenue_latest": {"column": "operating_cash_to_revenue", "price_ratio": False},
+    "asset_turnover_latest": {"column": "total_assets_turnover_ratio", "price_ratio": False},
+    "assets_growth_latest": {"column": "total_assets_growth_ratio", "price_ratio": False},
+    "operating_profit_yoy_latest": {
+        "column": "calculate_operating_profit_yoy_growth_ratio", "price_ratio": False,
+    },
+    "lt_debt_to_equity_latest": {"column": "long_term_debt_equity_ratio", "price_ratio": False},
+    # 估值: 由 income/cash_flow/shares 现算的每股 TTM 值, 再除不复权收盘价
+    # (pe = 收盘价 / 每股收益TTM; ps / pcf 同理, 亏损或负值一律为空)
+    "pe_ttm_latest": {"column": "eps_ttm", "price_ratio": True},
+    "ps_ttm_latest": {"column": "revenue_ps_ttm", "price_ratio": True},
+    "pcf_ttm_latest": {"column": "ocf_ps_ttm", "price_ratio": True},
 }
+
+# 由 income / cash_flow / shares 现算的派生列 (metrics 表里没有)
+_DERIVED_COLUMNS = ("eps_ttm", "revenue_ps_ttm", "ocf_ps_ttm")
 
 FUNDAMENTAL_FACTOR_NAMES = frozenset(FUNDAMENTAL_FACTORS)
 
@@ -54,10 +75,209 @@ def requires_raw_close(names: Any) -> bool:
     return any(str(name) in _PRICE_RATIO_FACTORS for name in names)
 
 
+def _read_table(data_dir: Path, table: str) -> pl.DataFrame | None:
+    path = data_dir / "financials" / table / "part.parquet"
+    if not path.exists():
+        return None
+    try:
+        return pl.read_parquet(path)
+    except Exception as exc:
+        logger.warning("读取财务表 %s 失败: %s", table, exc)
+        return None
+
+
+def _date_expr(column: str) -> pl.Expr:
+    return pl.col(column).cast(pl.Utf8).str.slice(0, 10).str.to_date(strict=False)
+
+
+def _ttm_frame(frame: pl.DataFrame, value_columns: list[str]) -> pl.DataFrame:
+    """累计口径 (YTD) 报表列 → TTM。
+
+    A 股财报是年初至今累计: Q3 = 前三季度。TTM = 本期累计 + 上一年年报 - 上年同期累计;
+    年报期 (12 月) 本身就是 TTM。缺任一分量时结果为空, 不近似。
+    """
+    base = frame.with_columns(
+        _date_expr("period_end").alias("_pe"),
+        _date_expr("announce_date").alias("_announce"),
+    ).filter(
+        pl.col("symbol").is_not_null()
+        & pl.col("_pe").is_not_null()
+        & pl.col("_announce").is_not_null()
+    )
+    if base.is_empty():
+        return base
+    base = base.with_columns(
+        pl.col("_pe").dt.year().alias("_year"),
+        pl.col("_pe").dt.month().alias("_month"),
+    )
+    annual = (
+        base.filter(pl.col("_month") == 12)
+        .select(
+            "symbol",
+            (pl.col("_year") + 1).alias("_year"),
+            *[
+                pl.col(c).cast(pl.Float64, strict=False).alias(f"_{c}_annual")
+                for c in value_columns
+            ],
+        )
+        .unique(subset=["symbol", "_year"], keep="last")
+    )
+    prev_same = (
+        base.select(
+            "symbol",
+            (pl.col("_year") + 1).alias("_year"),
+            pl.col("_month"),
+            *[
+                pl.col(c).cast(pl.Float64, strict=False).alias(f"_{c}_prev")
+                for c in value_columns
+            ],
+        )
+        .unique(subset=["symbol", "_year", "_month"], keep="last")
+    )
+    out = base.join(annual, on=["symbol", "_year"], how="left").join(
+        prev_same, on=["symbol", "_year", "_month"], how="left"
+    )
+    for column in value_columns:
+        value = pl.col(column).cast(pl.Float64, strict=False)
+        out = out.with_columns(
+            pl.when(pl.col("_month") == 12)
+            .then(value)
+            .otherwise(value + pl.col(f"_{column}_annual") - pl.col(f"_{column}_prev"))
+            .alias(f"_{column}_ttm")
+        )
+    return out
+
+
+def _share_counts(data_dir: Path) -> pl.DataFrame | None:
+    """历史总股本 (公告日可用), 用于把 TTM 金额换成每股口径。"""
+    shares = _read_table(data_dir, "shares")
+    if shares is None or not {"symbol", "period_end", "total_shares"} <= set(shares.columns):
+        return None
+    available = (
+        _date_expr("announce_date") if "announce_date" in shares.columns
+        else _date_expr("period_end")
+    )
+    history = (
+        shares.select(
+            pl.col("symbol").cast(pl.Utf8),
+            available.alias("_share_available"),
+            pl.col("total_shares").cast(pl.Float64, strict=False).alias("_total_shares"),
+        )
+        .filter(
+            pl.col("symbol").is_not_null()
+            & pl.col("_share_available").is_not_null()
+            & (pl.col("_total_shares") > 0)
+        )
+        .sort(["symbol", "_share_available"])
+        .unique(subset=["symbol", "_share_available"], keep="last")
+        .sort(["symbol", "_share_available"])
+    )
+    return history if not history.is_empty() else None
+
+
+def _valuation_snapshot(data_dir: Path) -> pl.DataFrame:
+    """用 income / cash_flow / shares 现算的 TTM 每股序列 (symbol, _pe, _announce, ...)。
+
+    这条时间线与 metrics 表无关: metrics 只有最近几期, 估值因子要覆盖完整回测历史。
+    """
+    income = _read_table(data_dir, "income")
+    if income is None or not {"symbol", "period_end", "announce_date"} <= set(income.columns):
+        return pl.DataFrame()
+    value_columns = [c for c in ("revenue", "net_income_attributable") if c in income.columns]
+    if not value_columns:
+        return pl.DataFrame()
+    frame = income.select(
+        [c for c in ("symbol", "period_end", "announce_date", *value_columns) if c in income.columns]
+    )
+    ttm = _ttm_frame(frame, value_columns)
+    if ttm.is_empty():
+        return pl.DataFrame()
+
+    cash_flow = _read_table(data_dir, "cash_flow")
+    if (
+        cash_flow is not None
+        and {"symbol", "period_end", "announce_date", "net_operating_cash_flow"} <= set(cash_flow.columns)
+    ):
+        cf = _ttm_frame(
+            cash_flow.select(
+                "symbol", "period_end", "announce_date", "net_operating_cash_flow"
+            ),
+            ["net_operating_cash_flow"],
+        )
+        if not cf.is_empty():
+            ttm = ttm.join(
+                cf.select(
+                    "symbol", "_pe",
+                    pl.col("_announce").alias("_cf_announce"),
+                    pl.col("_net_operating_cash_flow_ttm"),
+                ),
+                on=["symbol", "_pe"],
+                how="left",
+            ).with_columns(
+                pl.max_horizontal("_announce", "_cf_announce").alias("_announce")
+            )
+
+    shares = _share_counts(data_dir)
+    if shares is not None:
+        ttm = ttm.sort(["symbol", "_announce"]).join_asof(
+            shares, left_on="_announce", right_on="_share_available",
+            by="symbol", strategy="backward", check_sortedness=False,
+        )
+
+    per_share: dict[str, pl.Expr] = {}
+    if shares is not None and "_total_shares" in ttm.columns:
+        if "_net_income_attributable_ttm" in ttm.columns:
+            per_share["eps_ttm"] = pl.col("_net_income_attributable_ttm") / pl.col("_total_shares")
+        if "_revenue_ttm" in ttm.columns:
+            per_share["revenue_ps_ttm"] = pl.col("_revenue_ttm") / pl.col("_total_shares")
+        if "_net_operating_cash_flow_ttm" in ttm.columns:
+            per_share["ocf_ps_ttm"] = pl.col("_net_operating_cash_flow_ttm") / pl.col("_total_shares")
+    if not per_share:
+        return pl.DataFrame()
+    out = ttm.with_columns([
+        expr.alias(name) for name, expr in per_share.items()
+    ])
+    return out.select(
+        "symbol", "_pe", "_announce",
+        *[
+            pl.col(name) if name in out.columns else pl.lit(None, dtype=pl.Float64).alias(name)
+            for name in _DERIVED_COLUMNS
+        ],
+    ).unique(subset=["symbol", "_pe"], keep="last")
+
+
+def _with_valuation_columns(frame: pl.DataFrame, data_dir: Path) -> pl.DataFrame:
+    """把 TTM 估值列并进 metrics 快照; 任一侧缺失时保留原行, 派生列为空。"""
+    null_columns = [pl.lit(None, dtype=pl.Float64).alias(c) for c in _DERIVED_COLUMNS]
+    valuation = _valuation_snapshot(data_dir)
+    if valuation.is_empty() or "period_end" not in frame.columns:
+        return frame.with_columns(null_columns)
+    base = (
+        frame.with_columns(_date_expr("period_end").alias("_pe"))
+        .filter(pl.col("_pe").is_not_null())
+        .unique(subset=["symbol", "_pe"], keep="last")
+    )
+    merged = base.join(
+        valuation.rename({"_announce": "_valuation_announce"}),
+        on=["symbol", "_pe"],
+        how="full",
+        coalesce=True,
+    ).with_columns(
+        pl.coalesce(
+            pl.col("announce_date").cast(pl.Utf8),
+            pl.col("_valuation_announce").cast(pl.Utf8),
+        ).alias("announce_date"),
+        pl.coalesce(pl.col("period_end").cast(pl.Utf8), pl.col("_pe").cast(pl.Utf8)).alias("period_end"),
+    )
+    return merged.drop("_valuation_announce")
+
+
 def load_fundamental_snapshot(data_dir: Path | None) -> pl.DataFrame | None:
     """读取财务指标快照; 文件缺失或无有效行时返回 None。
 
     返回列: symbol, _announce (Date), 以及各因子对应的 metrics 列。
+    估值三列 (eps_ttm / revenue_ps_ttm / ocf_ps_ttm) 由 income/cash_flow/shares
+    现算; 缺失数据源时该三列整列为空, 不影响其他因子。
     """
     if data_dir is None:
         return None
@@ -69,14 +289,27 @@ def load_fundamental_snapshot(data_dir: Path | None) -> pl.DataFrame | None:
     except Exception as exc:
         logger.warning("读取财务指标快照失败: %s", exc)
         return None
+    # 只强制 symbol + announce_date: 老快照/部分数据源缺某指标列时该因子为空,
+    # 不能因此把整份快照判成不可用 (否则所有财务因子一起失效)。
+    if not {"symbol", "announce_date"} <= set(frame.columns):
+        logger.warning("财务指标快照缺少 symbol/announce_date 列")
+        return None
+    frame = _with_valuation_columns(frame, data_dir)
     needed = {"symbol", "announce_date"} | {
         spec["column"] for spec in FUNDAMENTAL_FACTORS.values()
     }
-    if not needed.issubset(frame.columns):
-        logger.warning("财务指标快照缺少列: %s", sorted(needed - set(frame.columns)))
-        return None
+    missing = sorted(needed - set(frame.columns))
+    if missing:
+        logger.info("财务指标快照缺少列 (因子置空): %s", missing)
+        frame = frame.with_columns([
+            pl.lit(None, dtype=pl.Float64).alias(name) for name in missing
+        ])
     snapshot = (
-        frame.select(sorted(needed))
+        frame.with_columns(
+            pl.col("period_end").cast(pl.Utf8)
+            if "period_end" in frame.columns else pl.lit(None, dtype=pl.Utf8).alias("period_end")
+        )
+        .select(sorted(needed | {"period_end"}))
         .filter(
             pl.col("symbol").is_not_null()
             & pl.col("announce_date").is_not_null()
@@ -84,7 +317,11 @@ def load_fundamental_snapshot(data_dir: Path | None) -> pl.DataFrame | None:
         .with_columns(
             pl.col("announce_date").cast(pl.Utf8).str.slice(0, 10).str.to_date().alias("_announce")
         )
-        .sort(["symbol", "_announce"])
+        # 同一天公告多期时保留较新报告期 (年报 + 一季报同日发布); 按输入顺序
+        # 取最后一行会让估值行 (无 metrics 列) 遮蔽当期的质量指标。
+        .sort(["symbol", "_announce", "period_end"])
+        .unique(subset=["symbol", "_announce"], keep="last")
+        .drop("period_end")
     )
     if snapshot.is_empty():
         return None

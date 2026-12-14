@@ -704,6 +704,8 @@ class StrategyBacktestResult:
     drawdown_curve: list[dict] = field(default_factory=list)
     benchmark_curve: list[dict] = field(default_factory=list)
     trades: list[dict] = field(default_factory=list)
+    # 成交订单腿 (买/卖各一条, 含费用拆分); 与 trades 同开关, 未成交看 stats.execution
+    orders: list[dict] = field(default_factory=list)
     per_symbol_stats: list[dict] = field(default_factory=list)
     strategy_info: dict = field(default_factory=dict)
     factor_attribution: dict | None = None
@@ -867,12 +869,15 @@ class PreparedPanelBacktest:
     sim_encoding: PanelMatrixEncoding | None = None
 
 
-def _attach_benchmark_stats(stats: dict, benchmark_curve: list[dict]) -> dict:
-    """把基准收益与超额并进 stats。
+def _attach_benchmark_stats(
+    stats: dict, benchmark_curve: list[dict], equity_curve: list[dict] | None = None,
+) -> dict:
+    """把基准收益、超额与风险指标并进 stats。
 
     引擎的 _calc_stats 只管策略自身; 基准曲线是服务层拿到的, 之前只有
     候选分析路径算过 benchmark_return/excess —— 正式回测的 stats 里没有这两个键,
-    面板就永远显示「—」。
+    面板就永远显示「—」。有净值曲线时再算对基准的 Beta/Alpha/信息比率
+    (按两条曲线的共同交易日对齐; 无风险利率记为 0, 与 Sharpe 现有口径一致)。
     """
     closes = [b.get("close") for b in benchmark_curve if b.get("close")]
     if len(closes) < 2 or closes[0] <= 0:
@@ -883,6 +888,38 @@ def _attach_benchmark_stats(stats: dict, benchmark_curve: list[dict]) -> dict:
     merged["benchmark_return"] = round(float(benchmark_return), 4)
     if isinstance(total, (int, float)):
         merged["excess"] = round(float(total - benchmark_return), 4)
+        merged["excess_return"] = merged["excess"]
+    if equity_curve and len(equity_curve) >= 3:
+        equity = {
+            str(row.get("date"))[:10]: float(row["value"])
+            for row in equity_curve
+            if row.get("date") and row.get("value")
+        }
+        benchmark = {
+            str(row.get("date"))[:10]: float(row["close"])
+            for row in benchmark_curve
+            if row.get("date") and row.get("close")
+        }
+        common = sorted(day for day in equity if day in benchmark)
+        if len(common) >= 3:
+            equity_values = np.array([equity[day] for day in common], dtype=float)
+            bench_values = np.array([benchmark[day] for day in common], dtype=float)
+            strategy_returns = np.diff(equity_values) / equity_values[:-1]
+            bench_returns = np.diff(bench_values) / bench_values[:-1]
+            if len(strategy_returns) >= 2:
+                variance = float(np.var(bench_returns, ddof=1))
+                if variance > 0:
+                    beta = float(np.cov(strategy_returns, bench_returns, ddof=1)[0, 1] / variance)
+                    merged["beta"] = round(beta, 3)
+                    merged["alpha"] = round(
+                        float((np.mean(strategy_returns) - beta * np.mean(bench_returns)) * 252), 4
+                    )
+                active = strategy_returns - bench_returns
+                std_active = float(np.std(active, ddof=1))
+                if std_active > 0:
+                    merged["information_ratio"] = round(
+                        float(np.mean(active) / std_active * np.sqrt(252)), 2
+                    )
     return merged
 
 
@@ -2143,7 +2180,9 @@ class StrategyBacktestService:
         } if result_policy.include_strategy_info else {}
 
         selected_stats = _attach_benchmark_stats(
-            result_policy.select_stats(result.stats), benchmark_curve
+            result_policy.select_stats(result.stats),
+            benchmark_curve,
+            result.equity_curve if result_policy.include_curves else [],
         )
 
         # 因子归因 (fail-open): 快照与成交按信号日关联, 失败只记日志不影响结果
@@ -2170,6 +2209,7 @@ class StrategyBacktestService:
                 if result_policy.include_trades
                 else []
             ),
+            orders=result.orders if result_policy.include_trades else [],
             per_symbol_stats=(
                 result.per_symbol_stats
                 if result_policy.include_per_symbol_stats
@@ -2464,7 +2504,9 @@ class StrategyBacktestService:
                 trade["entry_date"] = f"{entry_text[:10]} {trigger}"
 
         selected_stats = _attach_benchmark_stats(
-            result_policy.select_stats(result.stats), benchmark_curve
+            result_policy.select_stats(result.stats),
+            benchmark_curve,
+            result.equity_curve if result_policy.include_curves else [],
         )
         elapsed = (time.perf_counter() - t0) * 1000
         return StrategyBacktestResult(
@@ -2475,6 +2517,7 @@ class StrategyBacktestService:
             drawdown_curve=result.drawdown_curve if result_policy.include_curves else [],
             benchmark_curve=benchmark_curve,
             trades=trades,
+            orders=result.orders if result_policy.include_trades else [],
             per_symbol_stats=(
                 result.per_symbol_stats
                 if result_policy.include_per_symbol_stats
@@ -3059,6 +3102,8 @@ class StrategyBacktestService:
             "blocked_exit_days": getattr(t, "blocked_exit_days", 0),
             "entry_signal_id": getattr(t, "entry_signal_id", None),
             "exit_signal_id": getattr(t, "exit_signal_id", None),
+            "mae": getattr(t, "mae", None),
+            "mfe": getattr(t, "mfe", None),
         }
 
     @staticmethod

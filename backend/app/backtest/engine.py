@@ -10,7 +10,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Literal
 
@@ -63,6 +63,167 @@ def _annualize(total_return: float, years: float) -> float:
     if years < 1.0 / 12.0:
         return total_return
     return (1.0 + total_return) ** (1.0 / years) - 1.0
+
+
+def _orders_from_trades(trades: list[TradeRecord], config: "MatcherConfig") -> list[dict]:
+    """成交腿 → 订单记录 (字段对齐「08_订单与成交」的主要项)。
+
+    只输出已成交的买卖腿; 涨跌停/停牌/资金不足等未成交订单仍以
+    stats["execution"] 的计数呈现 (逐条记录候选级拒单会淹没结果)。
+    费用按当前配置费率拆出佣金/印花税/滑点; 引擎未收过户费, 不虚构该列。
+    """
+    commission = config._commission_pct()
+    stamp = config.stamp_tax_pct or 0.0
+    slippage = config.slippage_bps / 10000.0
+    orders: list[dict] = []
+    for index, trade in enumerate(trades, start=1):
+        quantity = float(getattr(trade, "shares", 0.0) or 0.0)
+        qty = int(quantity) if quantity.is_integer() else round(quantity, 2)
+        for side, price, when, signal_id in (
+            ("BUY", trade.entry_price, trade.entry_date, getattr(trade, "entry_signal_id", None)),
+            ("SELL", trade.exit_price, trade.exit_date, getattr(trade, "exit_signal_id", None)),
+        ):
+            notional = quantity * float(price)
+            fee_commission = notional * commission
+            fee_slippage = notional * slippage
+            fee_stamp = notional * stamp if side == "SELL" else 0.0
+            when_text = str(when)[:10]
+            orders.append({
+                "order_id": f"{index}-{side}",
+                "signal_id": signal_id,
+                "trade_date": when_text,
+                "fill_date": when_text,
+                "ts_code": trade.symbol,
+                "name": trade.name,
+                "side": side,
+                "order_type": "MARKET",
+                "qty": qty,
+                "fill_qty": qty,
+                "unfilled_qty": 0,
+                "status": "FILLED",
+                "fill_price": trade.entry_price if side == "BUY" else trade.exit_price,
+                "order_value": round(notional, 2),
+                "commission": round(fee_commission, 2),
+                "stamp_tax": round(fee_stamp, 2),
+                "slippage_cost": round(fee_slippage, 2),
+                "total_cost": round(fee_commission + fee_slippage + fee_stamp, 2),
+            })
+    return orders
+
+
+def _mae_mfe(pos: dict, entry_price: float) -> tuple[float | None, float | None]:
+    """持仓期最大不利/有利变动 (小数)。pos 里由各撮合路径维护 min_low / max_high。"""
+    if entry_price <= 0:
+        return None, None
+    low = float(pos.get("min_low", entry_price) or entry_price)
+    high = float(pos.get("max_high", entry_price) or entry_price)
+    return round(low / entry_price - 1.0, 6), round(high / entry_price - 1.0, 6)
+
+
+def _curve_risk_metrics(
+    values: np.ndarray,
+    daily: np.ndarray,
+    dates: list[str] | None,
+    trades: list,
+    initial_capital: float,
+) -> dict:
+    """净值曲线 / 成交序列 → 风险与分布指标 (字典 11 表里可由本地数据算出的部分)。
+
+    口径 (与 stats 其余字段一致): 收益率用小数; 年化按 252 交易日;
+    VaR/CVaR 取日收益 5 分位 (95% 置信); 偏度/峰度是总体矩 (不依赖 scipy)。
+    """
+    out: dict = {}
+    returns = daily[np.isfinite(daily)]
+    n = len(returns)
+    if n >= 2:
+        out["annual_vol"] = round(float(np.std(returns, ddof=1) * np.sqrt(252)), 4)
+        out["downside_vol"] = round(
+            float(np.sqrt(np.mean(np.minimum(returns, 0.0) ** 2)) * np.sqrt(252)), 4
+        )
+    if n >= 20:
+        var95 = float(np.percentile(returns, 5))
+        tail = returns[returns <= var95]
+        out["var_95"] = round(var95, 4)
+        out["cvar_95"] = round(float(np.mean(tail)), 4)
+    if n >= 3:
+        centered = returns - float(np.mean(returns))
+        m2 = float(np.mean(centered ** 2))
+        if m2 > 0:
+            out["skewness"] = round(float(np.mean(centered ** 3) / m2 ** 1.5), 3)
+            if n >= 4:
+                out["kurtosis"] = round(float(np.mean(centered ** 4) / m2 ** 2 - 3.0), 3)
+
+    # 最大回撤区间与修复期 (交易日口径)
+    if dates and len(dates) == len(values) and len(values):
+        peak = float(initial_capital)
+        peak_index = -1
+        mdd_peak_index = -1
+        trough_index = -1
+        max_dd = 0.0
+        for i, value in enumerate(values):
+            if value > peak:
+                peak = float(value)
+                peak_index = i
+            dd = value / peak - 1.0 if peak > 0 else 0.0
+            if dd < max_dd:
+                max_dd = dd
+                trough_index = i
+                mdd_peak_index = peak_index
+        if trough_index >= 0:
+            out["mdd_start"] = str(dates[max(mdd_peak_index, 0)])[:10]
+            out["mdd_end"] = str(dates[trough_index])[:10]
+            out["mdd_duration"] = trough_index - max(mdd_peak_index, 0)
+        # 最长修复期: 所有「回到前高」的完整回撤区间里最长的一段 (交易日)
+        longest = 0
+        running_peak = float(initial_capital)
+        running_peak_index = -1
+        for i, value in enumerate(values):
+            if value >= running_peak:
+                if running_peak_index >= 0 and i - running_peak_index > longest:
+                    longest = i - running_peak_index
+                running_peak = float(value)
+                running_peak_index = i
+        if longest > 0:
+            out["max_drawdown_recover"] = longest
+
+    # 月度收益分布 (净值曲线按日; 月份不完整也算, 记为当月已有交易日的收益)
+    if dates and len(daily) and len(dates) >= len(daily) + 1:
+        monthly: dict[str, float] = {}
+        for offset, ret in enumerate(daily, start=1):
+            if not np.isfinite(ret):
+                continue
+            month = str(dates[offset])[:7]
+            monthly[month] = (1.0 + monthly.get(month, 0.0)) * (1.0 + float(ret)) - 1.0
+        if monthly:
+            month_returns = np.array(list(monthly.values()), dtype=float)
+            out["monthly_return_dist"] = round(float(np.mean(month_returns > 0)), 4)
+            out["best_month"] = round(float(np.max(month_returns)), 4)
+            out["worst_month"] = round(float(np.min(month_returns)), 4)
+
+    if trades:
+        try:
+            span_years = (
+                (date.fromisoformat(str(dates[-1])[:10]) - date.fromisoformat(str(dates[0])[:10])).days / 365.25
+                if dates and len(dates) >= 2 else 0.0
+            )
+            mean_equity = float(np.mean(values)) if len(values) else 0.0
+            if span_years > 0 and mean_equity > 0:
+                traded = sum(float(getattr(t, "entry_value", 0.0) or 0.0) for t in trades)
+                out["annual_turnover"] = round(traded / mean_equity / span_years, 2)
+            profits = np.array(
+                [
+                    float(getattr(t, "pnl_amount", 0.0) or 0.0)
+                    for t in trades
+                    if float(getattr(t, "pnl_amount", 0.0) or 0.0) > 0
+                ],
+                dtype=float,
+            )
+            if profits.size:
+                top5 = float(np.sort(profits)[-5:].sum())
+                out["profit_concentration"] = round(top5 / float(profits.sum()), 4)
+        except (TypeError, ValueError):
+            pass
+    return out
 
 
 def _matrix_entry_score(matrix: MarketMatrix, time_id: int, asset_id: int) -> float:
@@ -221,6 +382,10 @@ class TradeRecord:
     # 仅当该腿由信号触发时填充, 止损/止盈/到期等非信号退出时 exit_signal_id 为 None。
     entry_signal_id: str | None = None
     exit_signal_id: str | None = None
+    # 持仓期最大不利/有利变动 (小数, 相对开仓价); 统计区间为开仓次根到出场前一根
+    # K 线 (close_t 建仓当根的高低价发生在建仓前, 不计入)。数据缺失时为 None。
+    mae: float | None = None
+    mfe: float | None = None
 
 
 @dataclass
@@ -230,6 +395,8 @@ class SimResult:
     trades: list[TradeRecord]
     per_symbol_stats: list[dict]
     stats: dict
+    # 已成交订单腿 (买/卖各一条, 含费用拆分); 未成交只能看 stats["execution"] 计数
+    orders: list[dict] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -945,6 +1112,8 @@ class BacktestEngine:
         # open_t+1 时信号右移 1 天 (用前一根的信号 + 当根的 open 成交)。
         open_prices = panel["open"].to_numpy()
         close_prices = panel["close"].to_numpy()
+        high_prices = panel["high"].to_numpy() if "high" in panel.columns else close_prices
+        low_prices = panel["low"].to_numpy() if "low" in panel.columns else close_prices
 
         # 同一 symbol 内相邻行掩码, 跨 symbol 边界不允许 shift (避免错配)。
         same_prev_symbol = np.zeros(n, dtype=bool)
@@ -973,6 +1142,8 @@ class BacktestEngine:
             sym_entry_prices = entry_prices[mask]
             sym_exit_prices = exit_prices[mask]
             sym_close = close_prices[mask]
+            sym_high = high_prices[mask]
+            sym_low = low_prices[mask]
             sym_dates = panel_dates[mask]
 
             holding = False
@@ -1018,6 +1189,19 @@ class BacktestEngine:
 
                         e_date = sym_dates[entry_idx]
                         x_date = sym_dates[i]
+                        # MAE/MFE: 开仓次根到出场前一根 (与矩阵路径同口径)
+                        window_high = sym_high[entry_idx + 1:i]
+                        window_low = sym_low[entry_idx + 1:i]
+                        window_high = window_high[np.isfinite(window_high)]
+                        window_low = window_low[np.isfinite(window_low)]
+                        mae = (
+                            round(float(window_low.min()) / entry_price - 1.0, 6)
+                            if entry_price > 0 and window_low.size else None
+                        )
+                        mfe = (
+                            round(float(window_high.max()) / entry_price - 1.0, 6)
+                            if entry_price > 0 and window_high.size else None
+                        )
                         trades.append(TradeRecord(
                             symbol=str(sym),
                             entry_date=e_date.item() if hasattr(e_date, "item") else e_date,
@@ -1027,6 +1211,8 @@ class BacktestEngine:
                             pnl_pct=round(pnl_pct, 6),
                             duration=int(hold_days),
                             exit_reason=exit_reason,
+                            mae=mae,
+                            mfe=mfe,
                         ))
                         holding = False
 
@@ -1048,6 +1234,7 @@ class BacktestEngine:
             trades=trades,
             per_symbol_stats=per_symbol,
             stats=stats,
+            orders=_orders_from_trades(trades, config),
         )
 
     def simulate_independent_candidates(
@@ -1311,6 +1498,7 @@ class BacktestEngine:
             entry_value = shares * pos["entry_price"] * (1 + buy_cost_pct)
             exit_value = shares * exit_price * (1 - sell_cost_pct)
             pnl_amount = exit_value - entry_value
+            mae, mfe = _mae_mfe(pos, float(pos["entry_price"]))
             trades.append(TradeRecord(
                 symbol=matrix.symbols[asset_id],
                 name=matrix.names[asset_id],
@@ -1332,6 +1520,8 @@ class BacktestEngine:
                 blocked_exit_days=int(pos["blocked_exit_days"]),
                 entry_signal_id=pos["entry_signal_id"],
                 exit_signal_id=(pos.get("pending_exit_signal_id") or signal_id) if reason == "signal" else None,
+                mae=mae,
+                mfe=mfe,
             ))
             return True
 
@@ -1393,6 +1583,11 @@ class BacktestEngine:
                     if config.entry_fill == "close_t" and not _intraday_entry(time_id, asset_id)
                     else max(entry_price, float(matrix.high[time_id, asset_id]))
                 ),
+                "min_low": (
+                    entry_price
+                    if config.entry_fill == "close_t" and not _intraday_entry(time_id, asset_id)
+                    else min(entry_price, float(matrix.low[time_id, asset_id]))
+                ),
                 "pending_exit_reason": None,
                 "pending_exit_signal_date": None,
                 "pending_exit_signal_id": None,
@@ -1425,6 +1620,9 @@ class BacktestEngine:
                 high_price = float(matrix.high[future, asset_id])
                 if _valid_price(high_price):
                     pos["max_high"] = max(float(pos["max_high"]), high_price)
+                low_price = float(matrix.low[future, asset_id])
+                if _valid_price(low_price):
+                    pos["min_low"] = min(float(pos.get("min_low", entry_price)), low_price)
             if not closed and future_times:
                 last_time = future_times[-1]
                 # 尾部仍被递延(封板/停牌)的持仓不再静默丢弃: 期末已无未来数据
@@ -1758,6 +1956,7 @@ class BacktestEngine:
             exit_value = shares * exit_price * (1 - sell_cost_pct)
             pnl_amount = exit_value - entry_value
             pnl_pct = pnl_amount / entry_value if entry_value > 0 else 0.0
+            mae, mfe = _mae_mfe(pos, float(pos["entry_price"]))
             trades.append(TradeRecord(
                 symbol=str(pos["symbol"]),
                 name=str(pos.get("name", "")),
@@ -1780,6 +1979,8 @@ class BacktestEngine:
                 blocked_exit_days=int(pos.get("blocked_exit_days", 0)),
                 entry_signal_id=pos.get("entry_signal_id"),
                 exit_signal_id=_resolve_signal_id(panel, idx, exit_signal_ids) if reason == "signal" else None,
+                mae=mae,
+                mfe=mfe,
             ))
             return True
 
@@ -1832,14 +2033,18 @@ class BacktestEngine:
                 # close_t 收盘成交: 当日 high 在建仓前发生, 不进移动止损峰值
                 # (与矩阵独立路径同口径)
                 "max_high": entry_price,
+                "min_low": entry_price,
                 "pending_exit_reason": None,
                 "pending_exit_signal_date": None,
                 "blocked_exit_days": 0,
             }
             hi = float(high_prices[entry_idx])
+            lo = float(low_prices[entry_idx])
             legacy_intraday_entry = config.minute_fill and bool(minute_cache)
             if (config.entry_fill != "close_t" or legacy_intraday_entry) and _valid_price(hi):
                 pos["max_high"] = max(float(pos["max_high"]), hi)
+                if _valid_price(lo):
+                    pos["min_low"] = min(float(pos["min_low"]), lo)
 
             closed = False
             last_idx = entry_idx
@@ -1874,6 +2079,9 @@ class BacktestEngine:
                 hi = float(high_prices[idx])
                 if _valid_price(hi):
                     pos["max_high"] = max(float(pos.get("max_high", entry_price)), hi)
+                lo = float(low_prices[idx])
+                if _valid_price(lo):
+                    pos["min_low"] = min(float(pos.get("min_low", entry_price)), lo)
 
             if not closed:
                 if last_idx == entry_idx:
@@ -2277,6 +2485,7 @@ class BacktestEngine:
             pnl_amount = exit_value - pos["entry_value"]
             pnl_pct = pnl_amount / pos["entry_value"] if pos["entry_value"] > 0 else 0.0
             sold_today.add(asset_id)
+            mae, mfe = _mae_mfe(pos, float(pos["entry_price"]))
             trades.append(TradeRecord(
                 symbol=matrix.symbols[asset_id],
                 name=matrix.names[asset_id],
@@ -2302,6 +2511,8 @@ class BacktestEngine:
                     pos.get("pending_exit_signal_id")
                     or _signal_id(int(matrix.exit_signal_code[time_id, asset_id]), matrix.exit_signal_ids)
                 ) if reason == "signal" else None,
+                mae=mae,
+                mfe=mfe,
             ))
 
         def _try_sell(
@@ -2528,6 +2739,7 @@ class BacktestEngine:
                                 "position_pct": entry_value / equity_before if equity_before > 0 else 0.0,
                                 "entry_score": entry_score,
                                 "max_high": entry_price,
+                                "min_low": entry_price,
                                 "hold_days": 0,
                                 "pending_exit_reason": None,
                                 "pending_exit_signal_date": None,
@@ -2538,17 +2750,18 @@ class BacktestEngine:
 
             for asset_id, pos in positions.items():
                 high_price = float(matrix.high[time_id, asset_id])
-                # close_t 且收盘价成交的当日建仓: 当日 high 在建仓之前, 不进移动
-                # 止损峰值; 盘中成交 (override/minute_fill) 与 open 成交仍计入。
-                if (
-                    _valid_price(high_price)
-                    and not (
-                        config.entry_fill == "close_t"
-                        and not _intraday_entry(time_id, asset_id)
-                        and pos["entry_date"] == date_text
-                    )
+                low_price = float(matrix.low[time_id, asset_id])
+                # close_t 且收盘价成交的当日建仓: 当日 high/low 在建仓之前, 不进移动
+                # 止损峰值/MAE; 盘中成交 (override/minute_fill) 与 open 成交仍计入。
+                if not (
+                    config.entry_fill == "close_t"
+                    and not _intraday_entry(time_id, asset_id)
+                    and pos["entry_date"] == date_text
                 ):
-                    pos["max_high"] = max(float(pos["max_high"]), high_price)
+                    if _valid_price(high_price):
+                        pos["max_high"] = max(float(pos["max_high"]), high_price)
+                    if _valid_price(low_price):
+                        pos["min_low"] = min(float(pos.get("min_low", pos["entry_price"])), low_price)
             valid_closes = np.isfinite(matrix.close[time_id]) & (matrix.close[time_id] > 0)
             last_close[valid_closes] = matrix.close[time_id, valid_closes]
 
@@ -2634,6 +2847,7 @@ class BacktestEngine:
                 else []
             ),
             stats=stats,
+            orders=_orders_from_trades(trades, config) if options.include_trades else [],
         )
 
     def simulate_portfolio_legacy(
@@ -2924,6 +3138,7 @@ class BacktestEngine:
             pnl_amount = exit_value - pos["entry_value"]
             pnl_pct = (exit_value - pos["entry_value"]) / pos["entry_value"] if pos["entry_value"] > 0 else 0.0
             sold_today.add(sym)
+            mae, mfe = _mae_mfe(pos, float(pos["entry_price"]))
             trades.append(TradeRecord(
                 symbol=sym,
                 name=pos.get("name", ""),
@@ -2946,6 +3161,8 @@ class BacktestEngine:
                 blocked_exit_days=int(pos.get("blocked_exit_days", 0)),
                 entry_signal_id=pos.get("entry_signal_id"),
                 exit_signal_id=_resolve_signal_id(panel, idx, exit_signal_ids) if reason == "signal" else None,
+                mae=mae,
+                mfe=mfe,
             ))
 
         def _try_sell(
@@ -3172,6 +3389,7 @@ class BacktestEngine:
                     "position_pct": entry_value / account_equity_before_buy if account_equity_before_buy > 0 else 0.0,
                     "entry_score": _score,
                     "max_high": entry_price,
+                    "min_low": entry_price,
                     "hold_days": 0,
                     "pending_exit_reason": None,
                     "pending_exit_signal_date": None,
@@ -3213,18 +3431,19 @@ class BacktestEngine:
                 idx = row_by_symbol.get(sym)
                 if idx is not None:
                     hi = float(high_prices[idx])
-                    # close_t 且收盘价成交的当日建仓: 当日 high 在建仓之前, 不进
-                    # 移动止损峰值; minute_fill 细化 (盘中成交) 仍计入。
+                    lo = float(low_prices[idx])
+                    # close_t 且收盘价成交的当日建仓: 当日 high/low 在建仓之前, 不进
+                    # 移动止损峰值/MAE; minute_fill 细化 (盘中成交) 仍计入。
                     legacy_intraday_entry = config.minute_fill and bool(minute_cache)
-                    if (
-                        _valid_price(hi)
-                        and not (
-                            config.entry_fill == "close_t"
-                            and not legacy_intraday_entry
-                            and pos["entry_date"] == str(d_str)[:10]
-                        )
+                    if not (
+                        config.entry_fill == "close_t"
+                        and not legacy_intraday_entry
+                        and pos["entry_date"] == str(d_str)[:10]
                     ):
-                        pos["max_high"] = max(float(pos.get("max_high", pos["entry_price"])), hi)
+                        if _valid_price(hi):
+                            pos["max_high"] = max(float(pos.get("max_high", pos["entry_price"])), hi)
+                        if _valid_price(lo):
+                            pos["min_low"] = min(float(pos.get("min_low", pos["entry_price"])), lo)
 
             for i in idxs:
                 c = float(close_prices[i])
@@ -3284,6 +3503,7 @@ class BacktestEngine:
             trades=trades,
             per_symbol_stats=per_symbol,
             stats=stats,
+            orders=_orders_from_trades(trades, config),
         )
 
     # ── 净值曲线 ──────────────────────────────────────
@@ -3732,6 +3952,7 @@ class BacktestEngine:
             "initial_capital": round(float(initial_capital), 2),
             "avg_exposure": round(float(np.mean(exposures)), 4) if len(exposures) else 0.0,
             "max_exposure": round(float(np.max(exposures)), 4) if len(exposures) else 0.0,
+            **_curve_risk_metrics(values, daily, dates, trades, initial_capital),
         }
         if include_monte_carlo:
             stats.update(BacktestEngine._mc_drawdown_percentiles(pnls))

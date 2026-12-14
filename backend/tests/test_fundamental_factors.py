@@ -278,3 +278,94 @@ def test_financial_sync_merge_unknown_announce_date_does_not_win():
     row = fs._merge_report_history(old_missing, revised).to_dicts()[0]
     assert row["announce_date"] == "2026-02-01"
     assert row["roe"] == 9.5
+
+
+def test_ttm_valuation_factors_from_raw_statements(tmp_path: Path):
+    """PE/PS/PCF 用 income/cash_flow/shares 现算 TTM, 按公告日门控。
+
+    A 股报表是累计口径: 2025Q3 TTM = 2025Q3 + 2024年报 - 2024Q3。
+    metrics 只覆盖最近一期, 但估值列必须能覆盖完整年报历史 (这里以 income 行为基线)。
+    """
+    metrics_dir = tmp_path / "financials" / "metrics"
+    income_dir = tmp_path / "financials" / "income"
+    cash_dir = tmp_path / "financials" / "cash_flow"
+    shares_dir = tmp_path / "financials" / "shares"
+    for path in (metrics_dir, income_dir, cash_dir, shares_dir):
+        path.mkdir(parents=True)
+
+    pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "period_end": ["2025-09-30"],
+        "announce_date": ["2025-10-25"],
+        "roe": [10.0],
+        "revenue_yoy": [8.0],
+    }).write_parquet(metrics_dir / "part.parquet")
+
+    pl.DataFrame({
+        "symbol": ["600000.SH"] * 5,
+        "period_end": ["2024-06-30", "2024-09-30", "2024-12-31", "2025-06-30", "2025-09-30"],
+        "announce_date": ["2024-08-20", "2024-10-25", "2025-03-20", "2025-08-20", "2025-10-25"],
+        "revenue": [500.0, 800.0, 1000.0, 600.0, 900.0],
+        "net_income_attributable": [50.0, 70.0, 100.0, 60.0, 90.0],
+    }).write_parquet(income_dir / "part.parquet")
+
+    pl.DataFrame({
+        "symbol": ["600000.SH"] * 2,
+        "period_end": ["2024-12-31", "2025-09-30"],
+        "announce_date": ["2025-03-20", "2025-10-25"],
+        "net_operating_cash_flow": [200.0, 150.0],
+    }).write_parquet(cash_dir / "part.parquet")
+
+    pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "period_end": ["2024-12-31"],
+        "announce_date": ["2025-01-05"],
+        "total_shares": [1000.0],
+        "float_shares": [1000.0],
+    }).write_parquet(shares_dir / "part.parquet")
+
+    snapshot = load_fundamental_snapshot(tmp_path)
+    assert snapshot is not None
+
+    panel = _daily_panel(date(2025, 10, 20), 10, ("600000.SH",))
+    attached = attach_fundamental_factors(
+        panel, snapshot, ["pe_ttm_latest", "ps_ttm_latest", "pcf_ttm_latest"]
+    ).sort("date")
+    rows = attached.filter(pl.col("symbol") == "600000.SH")
+
+    # 公告日 10-25 之前只能看到 2025Q2 的 TTM (eps 0.11), 10-26 起切到 Q3 (0.12)
+    before_close = rows.filter(pl.col("date") == date(2025, 10, 20))["close"].item()
+    assert abs(rows["pe_ttm_latest"].to_list()[0] - before_close / 0.11) < 1e-9
+    close_after = rows.filter(pl.col("date") == date(2025, 10, 26))["close"].item()
+
+    # 2025Q3 TTM: 营收 900 + 1000 - 800 = 1100; 归母净利 90 + 100 - 70 = 120
+    # 总股本 1000 → 每股营收 1.1, 每股收益 0.12
+    assert abs(rows["ps_ttm_latest"].to_list()[6] - close_after / 1.1) < 1e-9
+    assert abs(rows["pe_ttm_latest"].to_list()[6] - close_after / 0.12) < 1e-9
+    # 2025Q3 经营现金流 TTM 缺上年同期, 不近似 → 整列为空
+    assert rows["pcf_ttm_latest"].null_count() == rows.height
+
+
+def test_negative_ttm_eps_gives_null_pe(tmp_path: Path):
+    """亏损公司的市盈率没有经济含义, 不能输出负 PE 参与排名。"""
+    for name in ("metrics", "income", "shares"):
+        (tmp_path / "financials" / name).mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": ["600000.SH"], "period_end": ["2025-12-31"],
+        "announce_date": ["2026-03-20"], "roe": [1.0],
+    }).write_parquet(tmp_path / "financials" / "metrics" / "part.parquet")
+    pl.DataFrame({
+        "symbol": ["600000.SH"], "period_end": ["2025-12-31"],
+        "announce_date": ["2026-03-20"],
+        "revenue": [1000.0], "net_income_attributable": [-100.0],
+    }).write_parquet(tmp_path / "financials" / "income" / "part.parquet")
+    pl.DataFrame({
+        "symbol": ["600000.SH"], "period_end": ["2025-12-31"],
+        "announce_date": ["2025-12-31"], "total_shares": [1000.0],
+    }).write_parquet(tmp_path / "financials" / "shares" / "part.parquet")
+
+    snapshot = load_fundamental_snapshot(tmp_path)
+    assert snapshot is not None
+    panel = _daily_panel(date(2026, 3, 21), 4, ("600000.SH",))
+    attached = attach_fundamental_factors(panel, snapshot, ["pe_ttm_latest"])
+    assert attached["pe_ttm_latest"].null_count() == attached.height

@@ -347,6 +347,8 @@ export interface StrategyBacktestTrade {
   exit_reason: string
   shares?: number
   pnl_amount?: number
+  mae?: number | null
+  mfe?: number | null
 }
 
 export interface StrategyBacktestResult {
@@ -357,6 +359,19 @@ export interface StrategyBacktestResult {
   drawdown_curve: { date: string; value: number }[]
   benchmark_curve?: { date: string; value: number; close?: number; name?: string; symbol?: string }[]
   trades: StrategyBacktestTrade[]
+  orders?: {
+    order_id: string
+    side: 'BUY' | 'SELL'
+    trade_date: string
+    ts_code: string
+    qty: number
+    fill_price: number
+    order_value: number
+    commission: number
+    stamp_tax: number
+    slippage_cost: number
+    total_cost: number
+  }[]
   per_symbol_stats: {
     symbol: string
     n_trades: number

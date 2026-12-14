@@ -2219,6 +2219,31 @@ export interface StrategyBacktestTrade {
   blocked_exit_days?: number
   entry_signal_id?: string | null
   exit_signal_id?: string | null
+  /** 持仓期最大不利/有利变动 (小数); 统计区间为开仓次根到出场前一根 */
+  mae?: number | null
+  mfe?: number | null
+}
+
+/** 已成交订单腿 (买入/卖出各一条); 未成交只能在 stats.execution 里看计数 */
+export interface StrategyBacktestOrder {
+  order_id: string
+  signal_id?: string | null
+  trade_date: string
+  fill_date: string
+  ts_code: string
+  name?: string
+  side: 'BUY' | 'SELL'
+  order_type: string
+  qty: number
+  fill_qty: number
+  unfilled_qty: number
+  status: string
+  fill_price: number
+  order_value: number
+  commission: number
+  stamp_tax: number
+  slippage_cost: number
+  total_cost: number
 }
 
 export interface BacktestEvidenceCheck {
@@ -2279,6 +2304,8 @@ export interface StrategyBacktestResult {
   drawdown_curve: { date: string; value: number }[]
   benchmark_curve?: { date: string; value: number; close?: number; name?: string; symbol?: string }[]
   trades: StrategyBacktestTrade[]
+  /** 成交订单腿; 与 trades 同开关 (优化器试算不返回) */
+  orders?: StrategyBacktestOrder[]
   /** v1 因子归因: 入场信号日因子值快照 × 成交盈亏 (胜/败单均值对比); 无评分因子或分钟路径时为 null */
   factor_attribution?: {
     factors: { factor: string; win_mean: number | null; lose_mean: number | null; win_n: number; lose_n: number }[]

@@ -302,6 +302,20 @@ _CATALOG: tuple[FactorSpec, ...] = (
         "KDJ K值 - D值, 正值代表快线在慢线上方",
         deps=frozenset({"kdj_k", "kdj_d"}),
     ),
+    # --- 财务扩充 (2026-12-14): 追加于目录尾部, 前 48 项挖掘调度顺序不变 ---
+    _financial("roa_latest", "ROA(最新公告)", "最新已公告总资产净利率(%)"),
+    _financial("current_ratio_latest", "流动比率(最新公告)", "最新已公告流动比率"),
+    _financial("quick_ratio_latest", "速动比率(最新公告)", "最新已公告速动比率"),
+    _financial("cash_ratio_latest", "现金比率(最新公告)", "最新已公告现金比率"),
+    _financial("cash_content_latest", "净利现金含量(最新公告)", "最新已公告净利润现金含量(经营现金流/净利润, %)"),
+    _financial("ocf_to_revenue_latest", "经营现金流/营收(最新公告)", "最新已公告经营现金流与营业收入之比(%)"),
+    _financial("asset_turnover_latest", "总资产周转率(最新公告)", "最新已公告总资产周转率"),
+    _financial("assets_growth_latest", "总资产增速(最新公告)", "最新已公告总资产同比增速(%)"),
+    _financial("operating_profit_yoy_latest", "营业利润增速(最新公告)", "最新已公告营业利润同比增速(%)"),
+    _financial("lt_debt_to_equity_latest", "长期负债权益比(最新公告)", "最新已公告长期负债/股东权益(%)"),
+    _financial("pe_ttm_latest", "市盈率TTM(最新公告)", "收盘价 / 每股收益TTM(归母净利润TTM/总股本); 亏损或公告前为空"),
+    _financial("ps_ttm_latest", "市销率TTM(最新公告)", "收盘价 / 每股营收TTM(营业收入TTM/总股本); 公告前为空"),
+    _financial("pcf_ttm_latest", "市现率TTM(最新公告)", "收盘价 / 每股经营现金流TTM(经营现金流TTM/总股本); 公告前为空"),
 )
 
 _REGISTRY: dict[str, FactorSpec] = {}
