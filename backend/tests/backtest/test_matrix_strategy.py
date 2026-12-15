@@ -989,6 +989,26 @@ def test_signal_slice_is_zero_copy_and_masking_only_allocates_final_flags():
     assert signals.entry.tolist() == [[1, 1]] * 5
 
 
+def test_make_signal_matrix_takes_ownership_of_canonical_arrays_without_copy():
+    shape = (4, 2)
+    entry = np.zeros(shape, dtype=np.uint8)
+    score = np.zeros(shape, dtype=np.float32)
+    signals = make_signal_matrix(shape, entry=entry, score=score)
+    # 规范 dtype 且独占的数组直接接管, 不再整场复制; 接管后置只读
+    assert np.shares_memory(signals.entry, entry)
+    assert np.shares_memory(signals.score, score)
+    assert not entry.flags.writeable
+    with pytest.raises(ValueError):
+        entry[0, 0] = 1
+    # 非连续视图 / 非规范 dtype 仍然复制, 调用方原数组保持可写
+    view = np.ones((4, 4), dtype=np.uint8)[:, ::2]
+    wide = np.ones(shape, dtype=np.int64)
+    signals2 = make_signal_matrix(shape, entry=view, score=wide)
+    assert not np.shares_memory(signals2.entry, view)
+    assert not np.shares_memory(signals2.score, wide)
+    assert view.flags.writeable and wide.flags.writeable
+
+
 def test_matrix_pipeline_applies_basic_filter_and_candidate_scoring():
     panel = pl.DataFrame({
         "symbol": ["000001.SZ", "600000.SH"],

@@ -18,6 +18,7 @@ from typing import Literal
 import numpy as np
 import polars as pl
 import pyarrow as pa
+from numba import njit, prange
 
 from app.backtest.matrix import (
     MarketDataMatrix,
@@ -300,6 +301,26 @@ def _apply_position_policy(
 # ================================================================
 # 数据结构
 # ================================================================
+
+@njit(cache=True, nogil=True, parallel=True)
+def _mc_max_drawdown_kernel(samples: np.ndarray) -> np.ndarray:
+    """逐次模拟单趟算最大回撤: 不再落 equity/peak/dd 三张整场中间矩阵。"""
+    sims, rows = samples.shape
+    out = np.empty(sims, dtype=np.float64)
+    for sim in prange(sims):
+        equity = 1.0
+        peak = 1.0
+        worst = 0.0
+        for row in range(rows):
+            equity *= 1.0 + samples[sim, row]
+            if equity > peak:
+                peak = equity
+            dd = (equity - peak) / peak
+            if dd < worst or dd != dd:  # 第二个条件: NaN 与 numpy min 同为传播
+                worst = dd
+        out[sim] = worst
+    return out
+
 
 @dataclass
 class MatcherConfig:
@@ -3650,17 +3671,11 @@ class BacktestEngine:
         n = len(pnls)
         if n < 3:
             return {"mc_maxdd_p50": None, "mc_maxdd_p95": None}
-        # 内存护栏: samples/equity/peak/dd 各占 eff_sims*n*8B, 控总单元 <= 2M (~64MB 峰值)
+        # 内存护栏: samples 占 eff_sims*n*8B, 控总单元 <= 2M (~16MB)
         eff_sims = min(n_sims, max(200, 2_000_000 // n))
         rng = np.random.default_rng(42)
         samples = rng.choice(pnls, size=(eff_sims, n), replace=True)
-        # 首列补 1.0 (初始净值): 否则峰值从第一笔交易后开始, 首笔亏损的回撤被吞掉
-        equity = np.concatenate(
-            [np.ones((eff_sims, 1)), np.cumprod(1.0 + samples, axis=1)], axis=1
-        )
-        peak = np.maximum.accumulate(equity, axis=1)
-        dd = (equity - peak) / peak
-        maxdds = dd.min(axis=1)
+        maxdds = _mc_max_drawdown_kernel(samples)
         return {
             "mc_maxdd_p50": round(float(np.percentile(maxdds, 50)), 4),
             "mc_maxdd_p95": round(float(np.percentile(maxdds, 5)), 4),

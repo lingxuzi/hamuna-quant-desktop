@@ -3305,10 +3305,24 @@ def _coerce_array(
     fill: int | float,
 ) -> np.ndarray:
     if value is None:
+        # 0 填充走 calloc: 只有被读到才映射页面。np.full(0) 会立刻把整场写一遍
+        # (全市场矩阵 score 缺省时一次就多 ~40ms)。
+        if fill == 0:
+            return np.zeros(shape, dtype=dtype)
         return np.full(shape, fill, dtype=dtype)
     array = np.asarray(value, dtype=dtype)
     if array.shape != shape:
         raise ValueError(f"matrix shape {array.shape} does not match expected {shape}")
+    # 已是指定 dtype、独占且 C 连续的内存直接接管: 再整份拷贝一次全市场矩阵要
+    # 重写 80-130MB 新页 (一次 make_signal_matrix 在这上面花 80ms+)。
+    # 接管后会被置为只读, 调用方后续原地改写会显式报错而不会串改信号矩阵。
+    if (
+        type(array) is np.ndarray
+        and array.dtype == np.dtype(dtype)
+        and array.flags.owndata
+        and array.flags.c_contiguous
+    ):
+        return array
     return np.array(array, dtype=dtype, copy=True)
 
 
