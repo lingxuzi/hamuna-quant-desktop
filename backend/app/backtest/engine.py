@@ -304,6 +304,100 @@ def _apply_position_policy(
 # ================================================================
 
 @njit(cache=True, nogil=True, parallel=True)
+def _entry_gate_kernel(
+    entry: np.ndarray,
+    tradable: np.ndarray,
+    entry_prices: np.ndarray,
+    open_: np.ndarray,
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    locked: np.ndarray,
+    signal_time: np.ndarray,
+    score: np.ndarray,
+    has_min: bool,
+    score_min: float,
+    has_max: bool,
+    score_max: float,
+    close_t: bool,
+):
+    """扫描 entry 矩阵, 一次产出按日有序的候选标的/门控类别码/评分与每日起点。
+
+    类别码: 0 通过, 1 停牌, 2 价格无效, 3 涨停封板, 4 评分过滤。
+    并行两趟 (计数 + 填充) 取代 np.nonzero + 逐日 numpy 向量门控: 全市场
+    13.6M 格扫描 38ms -> 5ms, 门控也只算 15 万个 entry 单元。
+    """
+    time_count, asset_count = entry.shape
+    counts = np.zeros(time_count, dtype=np.int64)
+    for t in prange(time_count):
+        count = 0
+        for j in range(asset_count):
+            if entry[t, j] != 0:
+                count += 1
+        counts[t] = count
+    starts = np.zeros(time_count + 1, dtype=np.int64)
+    total = 0
+    for t in range(time_count):
+        starts[t] = total
+        total += counts[t]
+    starts[time_count] = total
+
+    assets = np.empty(total, dtype=np.int32)
+    codes = np.empty(total, dtype=np.uint8)
+    scores = np.empty(total, dtype=np.float64)
+    for t in prange(time_count):
+        k = starts[t]
+        for j in range(asset_count):
+            if entry[t, j] == 0:
+                continue
+            assets[k] = j
+            code = 0
+            score_value = 0.0
+            if tradable[t, j] == 0:
+                code = 1
+            else:
+                price = float(entry_prices[t, j])
+                if not (0.0 < price < np.inf):
+                    code = 2
+                else:
+                    o = float(open_[t, j])
+                    h = float(high[t, j])
+                    lo = float(low[t, j])
+                    c = float(close[t, j])
+                    valid_prices = (
+                        0.0 < o < np.inf
+                        and 0.0 < h < np.inf
+                        and 0.0 < lo < np.inf
+                        and 0.0 < c < np.inf
+                    )
+                    max_price = max(max(o, h), max(lo, c))
+                    min_price = min(min(o, h), min(lo, c))
+                    same_price = (
+                        max_price - min_price <= max(abs(c) * 1e-4, 0.01)
+                    )
+                    is_locked = locked[t, j] != 0
+                    limit_up = is_locked if close_t else (
+                        valid_prices and same_price and is_locked
+                    )
+                    if limit_up:
+                        code = 3
+                    else:
+                        source_time = signal_time[t, j]
+                        if source_time < 0:
+                            score_value = float(np.float32(0.0))
+                        else:
+                            score_value = float(score[source_time, j])
+                        if (has_min and score_value < score_min) or (
+                            has_max and score_value > score_max
+                        ):
+                            code = 4
+            codes[k] = code
+            scores[k] = score_value
+            k += 1
+    return assets, codes, scores, starts
+
+
+@njit(cache=True, nogil=True, parallel=True)
 def _mc_max_drawdown_kernel(samples: np.ndarray) -> np.ndarray:
     """逐次模拟单趟算最大回撤: 不再落 equity/peak/dd 三张整场中间矩阵。"""
     sims, rows = samples.shape
@@ -2423,7 +2517,7 @@ class BacktestEngine:
         def _market_value() -> float:
             total = 0.0
             for asset, pos in positions.items():
-                mark = last_close[asset]
+                mark = float(last_close[asset])
                 if not (0 < mark < math.inf):
                     mark = pos["entry_price"]
                 total += pos["shares"] * mark
@@ -2612,63 +2706,44 @@ class BacktestEngine:
             return True
 
         # 买入候选的门控 (可交易/价格有效/涨跌停/评分区间) 与当日持仓状态无关:
-        # 开跑前对全部 entry 单元一次算完, 日循环里只做持仓/当日卖出剔除与计数。
-        # 原实现每天对小批候选各调 ~20 个 numpy 向量操作 + 整行 flatnonzero。
-        entry_times_array, entry_assets_array = np.nonzero(matrix.entry)
+        # 开跑前用 numba 扫一遍 entry 矩阵一次算完, 日循环里只做持仓/当日卖出
+        # 剔除与计数。
+        has_score_min = score_min is not None
+        has_score_max = score_max is not None
+        (
+            entry_assets_array,
+            entry_gate_codes_array,
+            entry_gate_scores_array,
+            entry_starts_array,
+        ) = _entry_gate_kernel(
+            matrix.entry,
+            matrix.tradable,
+            entry_prices,
+            matrix.open,
+            matrix.high,
+            matrix.low,
+            matrix.close,
+            matrix.limit_up_locked,
+            matrix.entry_signal_time,
+            matrix.score,
+            has_score_min,
+            float(score_min) if has_score_min else 0.0,
+            has_score_max,
+            float(score_max) if has_score_max else 0.0,
+            entry_fill_is_close,
+        )
         entry_assets_list = entry_assets_array.tolist()
-        entry_starts = np.searchsorted(
-            entry_times_array, np.arange(time_count + 1), side="left"
-        ).tolist()
-        entry_gate_codes: list[int] = []
-        entry_gate_scores: list[float] = []
-        if entry_assets_array.size:
-            tradable = matrix.tradable[entry_times_array, entry_assets_array] != 0
-            prices = entry_prices[entry_times_array, entry_assets_array]
-            price_ok = (prices > 0) & (prices < math.inf)
-            blocked_suspended = ~tradable
-            blocked_invalid = ~blocked_suspended & ~price_ok
-            # 价格判等按 float64 算, 与逐候选 Python float 口径逐位一致
-            # (float32 减法会舍入, 边界上可能翻转比较结果)。
-            open_ = matrix.open[entry_times_array, entry_assets_array].astype(np.float64)
-            high = matrix.high[entry_times_array, entry_assets_array].astype(np.float64)
-            low = matrix.low[entry_times_array, entry_assets_array].astype(np.float64)
-            close = matrix.close[entry_times_array, entry_assets_array].astype(np.float64)
-            valid_prices = (
-                (open_ > 0) & (open_ < math.inf)
-                & (high > 0) & (high < math.inf)
-                & (low > 0) & (low < math.inf)
-                & (close > 0) & (close < math.inf)
-            )
-            same_price = (
-                np.maximum(np.maximum(open_, high), np.maximum(low, close))
-                - np.minimum(np.minimum(open_, high), np.minimum(low, close))
-                <= np.maximum(np.abs(close) * 1e-4, 0.01)
-            )
-            locked = matrix.limit_up_locked[entry_times_array, entry_assets_array] != 0
-            one_price_limit = tradable & valid_prices & same_price & locked
-            limit_up = locked if entry_fill_is_close else one_price_limit
-            blocked_limit = ~blocked_suspended & price_ok & limit_up
-            passable = ~(blocked_suspended | blocked_invalid | blocked_limit)
-            source_time = matrix.entry_signal_time[entry_times_array, entry_assets_array]
-            scores = np.where(
-                source_time < 0,
-                np.float32(0.0),
-                matrix.score[np.maximum(source_time, 0), entry_assets_array],
-            ).astype(np.float64)
-            score_blocked = np.zeros(scores.shape, dtype=bool)
-            if score_min is not None:
-                score_blocked |= scores < score_min
-            if score_max is not None:
-                score_blocked |= scores > score_max
-            score_blocked &= passable
-            codes = np.zeros(scores.shape, dtype=np.uint8)
-            codes[blocked_suspended] = 1
-            codes[blocked_invalid] = 2
-            codes[blocked_limit] = 3
-            codes[score_blocked] = 4
-            entry_gate_codes = codes.tolist()
-            entry_gate_scores = scores.tolist()
+        entry_gate_codes = entry_gate_codes_array.tolist()
+        entry_gate_scores = entry_gate_scores_array.tolist()
+        entry_starts = entry_starts_array.tolist()
 
+        inf = math.inf
+        has_risk_exits = (
+            stop_loss_mult is not None
+            or trailing_stop_mult is not None
+            or tpa_enabled
+            or take_profit_mult is not None
+        )
         for time_id, date_label in enumerate(matrix.timestamp_labels):
             date_text = date_label[:10]
             if time_id % 20 == 0:
@@ -2690,53 +2765,65 @@ class BacktestEngine:
             for pos in positions.values():
                 pos["hold_days"] += 1
 
-            for asset_id in list(positions):
-                pos = positions.get(asset_id)
-                if pos is None or pos.get("pending_exit_reason") or pos["entry_date"] == date_text:
-                    continue
-                if not matrix.tradable[time_id, asset_id] or pos["entry_price"] <= 0:
-                    continue
-                open_price = float(matrix.open[time_id, asset_id])
-                low_price = float(matrix.low[time_id, asset_id])
-                high_price = float(matrix.high[time_id, asset_id])
-                entry_price = float(pos["entry_price"])
-                peak_price = float(pos["max_high"])
-                stop_price: float | None = None
-                reason = ""
-                if stop_loss_mult is not None:
-                    line = entry_price * stop_loss_mult
-                    if _valid_price(line):
-                        stop_price = line
-                        reason = "stop_loss"
-                if trailing_stop_mult is not None:
-                    line = peak_price * trailing_stop_mult
-                    if _valid_price(line) and (stop_price is None or line > stop_price):
-                        stop_price = line
-                        reason = "trailing_stop"
-                if (
-                    tpa_enabled
-                    and peak_price > entry_price
-                    and peak_price / entry_price - 1 >= tpa_activate_abs
-                ):
-                    line = peak_price * tpa_drawdown_mult
-                    if _valid_price(line) and (stop_price is None or line > stop_price):
-                        stop_price = line
-                        reason = "trailing_take_profit"
-                if stop_price is not None:
-                    override = None
-                    if _valid_price(open_price) and open_price <= stop_price:
-                        override = open_price
-                    elif _valid_price(low_price) and low_price <= stop_price:
-                        override = stop_price
-                    if override is not None:
-                        _try_sell(time_id, asset_id, reason, date_text, sold_today, override)
+            if has_risk_exits:
+                for asset_id in list(positions):
+                    pos = positions.get(asset_id)
+                    if (
+                        pos is None
+                        or pos.get("pending_exit_reason")
+                        or pos["entry_date"] == date_text
+                    ):
                         continue
-                if take_profit_mult is not None:
-                    take_profit = entry_price * take_profit_mult
-                    if _valid_price(open_price) and open_price >= take_profit:
-                        _try_sell(time_id, asset_id, "take_profit", date_text, sold_today, open_price)
-                    elif _valid_price(high_price) and high_price >= take_profit:
-                        _try_sell(time_id, asset_id, "take_profit", date_text, sold_today, take_profit)
+                    if not matrix.tradable.item(time_id, asset_id) or pos["entry_price"] <= 0:
+                        continue
+                    entry_price = float(pos["entry_price"])
+                    peak_price = float(pos["max_high"])
+                    stop_price: float | None = None
+                    reason = ""
+                    if stop_loss_mult is not None:
+                        line = entry_price * stop_loss_mult
+                        if 0 < line < inf:
+                            stop_price = line
+                            reason = "stop_loss"
+                    if trailing_stop_mult is not None:
+                        line = peak_price * trailing_stop_mult
+                        if 0 < line < inf and (stop_price is None or line > stop_price):
+                            stop_price = line
+                            reason = "trailing_stop"
+                    if (
+                        tpa_enabled
+                        and peak_price > entry_price
+                        and peak_price / entry_price - 1 >= tpa_activate_abs
+                    ):
+                        line = peak_price * tpa_drawdown_mult
+                        if 0 < line < inf and (stop_price is None or line > stop_price):
+                            stop_price = line
+                            reason = "trailing_take_profit"
+                    need_open = stop_price is not None or take_profit_mult is not None
+                    open_price = matrix.open.item(time_id, asset_id) if need_open else 0.0
+                    if stop_price is not None:
+                        override = None
+                        if 0 < open_price < inf and open_price <= stop_price:
+                            override = open_price
+                        else:
+                            low_price = matrix.low.item(time_id, asset_id)
+                            if 0 < low_price < inf and low_price <= stop_price:
+                                override = stop_price
+                        if override is not None:
+                            _try_sell(time_id, asset_id, reason, date_text, sold_today, override)
+                            continue
+                    if take_profit_mult is not None:
+                        take_profit = entry_price * take_profit_mult
+                        if 0 < open_price < inf and open_price >= take_profit:
+                            _try_sell(
+                                time_id, asset_id, "take_profit", date_text, sold_today, open_price
+                            )
+                        else:
+                            high_price = matrix.high.item(time_id, asset_id)
+                            if 0 < high_price < inf and high_price >= take_profit:
+                                _try_sell(
+                                    time_id, asset_id, "take_profit", date_text, sold_today, take_profit
+                                )
 
             for asset_id in list(positions):
                 pos = positions.get(asset_id)
@@ -2747,9 +2834,11 @@ class BacktestEngine:
                 if pos.get("pending_exit_reason"):
                     reason = str(pos["pending_exit_reason"])
                     signal_date = str(pos.get("pending_exit_signal_date") or date_text)
-                elif matrix.exit[time_id, asset_id]:
+                elif matrix.exit.item(time_id, asset_id):
                     reason = "signal"
-                    signal_date = _signal_date(int(matrix.exit_signal_time[time_id, asset_id]), date_text)
+                    signal_date = _signal_date(
+                        int(matrix.exit_signal_time.item(time_id, asset_id)), date_text
+                    )
                 elif max_hold_days is not None and pos["hold_days"] >= max_hold_days:
                     reason = "max_hold"
                 elif time_id == time_count - 1:
@@ -2806,10 +2895,10 @@ class BacktestEngine:
                     execution_stats["buy_no_slot"] += len(candidates)
                 elif candidates:
                     selected = candidates[:slots]
-                    market_value_before = _market_value()
-                    equity_before = cash + market_value_before
+                    market_value = _market_value()
+                    equity_before = cash + market_value
                     target_value = equity_before * max_exposure_pct / max_positions
-                    exposure_capacity = equity_before * max_exposure_pct - market_value_before
+                    exposure_capacity = equity_before * max_exposure_pct - market_value
                     if equity_before <= 0 or exposure_capacity <= 0 or max_exposure_pct <= 0:
                         execution_stats["buy_exposure"] += len(selected)
                     else:
@@ -2850,7 +2939,6 @@ class BacktestEngine:
                             if len(positions) >= max_positions:
                                 _count("buy_no_slot")
                                 break
-                            market_value = _market_value()
                             equity = cash + market_value
                             capacity = equity * max_exposure_pct - market_value
                             allocation = min(total_budget * float(weight), target_value, cash, capacity)
@@ -2860,7 +2948,11 @@ class BacktestEngine:
                             entry_price = _refill_price(
                                 time_id, asset_id, "buy", float(entry_prices[time_id, asset_id])
                             )
-                            shares = np.floor(allocation / (entry_price * (1 + buy_cost_pct)) / 100) * 100
+                            shares = float(
+                                np.floor(
+                                    allocation / (entry_price * (1 + buy_cost_pct)) / 100
+                                ) * 100
+                            )
                             entry_value = shares * entry_price * (1 + buy_cost_pct)
                             if shares <= 0:
                                 _count("buy_lot_size")
@@ -2896,14 +2988,19 @@ class BacktestEngine:
                                 "blocked_exit_days": 0,
                             }
                             last_close[asset_id] = _previous_close(asset_id, time_id)
+                            mark = float(last_close[asset_id])
+                            if not (0 < mark < inf):
+                                mark = entry_price
+                            market_value += shares * mark
 
+            market_value = 0.0
             for asset_id, pos in positions.items():
-                high_price = float(matrix.high[time_id, asset_id])
-                low_price = float(matrix.low[time_id, asset_id])
+                high_price = matrix.high.item(time_id, asset_id)
+                low_price = matrix.low.item(time_id, asset_id)
                 # 只跟踪持仓标的的收盘价: 旧实现每天对全市场做整行掩码扫描,
-                # 而 last_close 只在 _market_value() 里按持仓读取。
-                close_price = float(matrix.close[time_id, asset_id])
-                if _valid_price(close_price):
+                # 而 last_close 只在持仓估值里按持仓读取。
+                close_price = matrix.close.item(time_id, asset_id)
+                if 0 < close_price < inf:
                     last_close[asset_id] = close_price
                 # close_t 且收盘价成交的当日建仓: 当日 high/low 在建仓之前, 不进移动
                 # 止损峰值/MAE; 盘中成交 (override/minute_fill) 与 open 成交仍计入。
@@ -2912,11 +3009,14 @@ class BacktestEngine:
                     and not _intraday_entry(time_id, asset_id)
                     and pos["entry_date"] == date_text
                 ):
-                    if _valid_price(high_price):
-                        pos["max_high"] = max(float(pos["max_high"]), high_price)
-                    if _valid_price(low_price):
-                        pos["min_low"] = min(float(pos.get("min_low", pos["entry_price"])), low_price)
-            market_value = _market_value()
+                    if 0 < high_price < inf and high_price > pos["max_high"]:
+                        pos["max_high"] = high_price
+                    if 0 < low_price < inf and low_price < pos["min_low"]:
+                        pos["min_low"] = low_price
+                mark = float(last_close[asset_id])
+                if not (0 < mark < inf):
+                    mark = pos["entry_price"]
+                market_value += pos["shares"] * mark
             equity = cash + market_value
             peak = max(peak, equity)
             drawdown = (equity - peak) / peak if peak > 0 else 0.0

@@ -518,3 +518,52 @@ def test_minute_signal_exit_without_next_bar_falls_back_to_next_open():
     assert result.trades[0].exit_date == "2024-01-04"
     assert result.trades[0].exit_price == 8.8
     assert result.stats["execution"]["sell_minute_trigger_fallback"] == 1
+
+def test_entry_gate_kernel_classifies_candidates_and_score_range():
+    """numba 候选门控 kernel: 停牌/价格无效/涨停封板/评分过滤/可通过五类及起点逐值正确。"""
+    import numpy as np
+
+    from app.backtest.engine import _entry_gate_kernel
+
+    shape = (2, 5)
+    entry = np.zeros(shape, dtype=np.uint8)
+    entry[1, :] = 1
+    tradable = np.ones(shape, dtype=np.uint8)
+    tradable[1, 0] = 0
+    entry_prices = np.full(shape, 10.0, dtype=np.float32)
+    entry_prices[1, 1] = 0.0
+    open_ = np.full(shape, 10.0, dtype=np.float32)
+    high = np.full(shape, 10.5, dtype=np.float32)
+    low = np.full(shape, 9.5, dtype=np.float32)
+    close = np.full(shape, 10.2, dtype=np.float32)
+    locked = np.zeros(shape, dtype=np.uint8)
+    locked[1, 2] = 1
+    locked[1, 4] = 1
+    # 2 号一字涨停 (四价相同), 4 号虽封板但盘中打开过 (四价不同)
+    open_[1, 2] = high[1, 2] = low[1, 2] = close[1, 2] = 11.0
+    signal_time = np.full(shape, -1, dtype=np.int16)
+    signal_time[1, :] = 0
+    score = np.array([[1.0, 2.0, 3.0, 4.0, 5.0]] * 2, dtype=np.float32)
+
+    args = (
+        entry, tradable, entry_prices, open_, high, low, close, locked,
+        signal_time, score,
+    )
+    assets, codes, scores, starts = _entry_gate_kernel(
+        *args, True, 3.5, True, 4.5, False,
+    )
+    assert assets.tolist() == [0, 1, 2, 3, 4]
+    assert starts.tolist() == [0, 0, 5]
+    assert codes.tolist() == [1, 2, 3, 0, 4]
+    assert scores[3] == 4.0
+    assert scores[4] == 5.0
+
+    # close_t 下封板即拦截 (4 号也拦); open_t+1 下一字板才拦 (4 号可通过)
+    _, close_codes, _, _ = _entry_gate_kernel(
+        *args, False, 0.0, False, 0.0, True,
+    )
+    _, open_codes, _, _ = _entry_gate_kernel(
+        *args, False, 0.0, False, 0.0, False,
+    )
+    assert close_codes.tolist() == [1, 2, 3, 0, 3]
+    assert open_codes.tolist() == [1, 2, 3, 0, 0]
