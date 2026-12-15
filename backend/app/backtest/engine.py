@@ -13,7 +13,6 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
-from operator import itemgetter
 from typing import Literal
 
 import numpy as np
@@ -321,38 +320,31 @@ def _entry_gate_kernel(
     score_max: float,
     close_t: bool,
 ):
-    """扫描 entry 矩阵, 一次产出按日有序的候选标的/门控类别码/评分与每日起点。
+    """扫描 entry 矩阵, 产出按日按评分降序的候选与门控类别计数。
 
+    返回 (pass_assets, pass_scores, pass_starts, code_counts, dense_codes):
+    - pass_assets/pass_scores: 类别码 0 的候选 (每日一段, 评分降序, 同分按
+      标的代码升序稳定排序) 与每日起点;
+    - code_counts[t, 0..4]: 当日各门控类别条数;
+    - dense_codes: 全矩阵类别码 (0~4), 无 entry 的格为 255, 供日循环剔除
+      持仓/当日卖出时 O(1) 查类别。
     类别码: 0 通过, 1 停牌, 2 价格无效, 3 涨停封板, 4 评分过滤。
-    并行两趟 (计数 + 填充) 取代 np.nonzero + 逐日 numpy 向量门控: 全市场
-    13.6M 格扫描 38ms -> 5ms, 门控也只算 15 万个 entry 单元。
+    并行两趟取代 np.nonzero + 逐日 numpy 门控 + 日循环 Python 排序:
+    全市场 13.6M 格扫描 ~5ms, 门控只算 15 万个 entry 单元。
     """
     time_count, asset_count = entry.shape
-    counts = np.zeros(time_count, dtype=np.int64)
+    code_counts = np.zeros((time_count, 5), dtype=np.int64)
+    dense_codes = np.full((time_count, asset_count), 255, dtype=np.uint8)
     for t in prange(time_count):
-        count = 0
-        for j in range(asset_count):
-            if entry[t, j] != 0:
-                count += 1
-        counts[t] = count
-    starts = np.zeros(time_count + 1, dtype=np.int64)
-    total = 0
-    for t in range(time_count):
-        starts[t] = total
-        total += counts[t]
-    starts[time_count] = total
-
-    assets = np.empty(total, dtype=np.int32)
-    codes = np.empty(total, dtype=np.uint8)
-    scores = np.empty(total, dtype=np.float64)
-    for t in prange(time_count):
-        k = starts[t]
+        c0 = 0
+        c1 = 0
+        c2 = 0
+        c3 = 0
+        c4 = 0
         for j in range(asset_count):
             if entry[t, j] == 0:
                 continue
-            assets[k] = j
             code = 0
-            score_value = 0.0
             if tradable[t, j] == 0:
                 code = 1
             else:
@@ -391,10 +383,58 @@ def _entry_gate_kernel(
                             has_max and score_value > score_max
                         ):
                             code = 4
-            codes[k] = code
-            scores[k] = score_value
+            dense_codes[t, j] = code
+            if code == 0:
+                c0 += 1
+            elif code == 1:
+                c1 += 1
+            elif code == 2:
+                c2 += 1
+            elif code == 3:
+                c3 += 1
+            else:
+                c4 += 1
+        code_counts[t, 0] = c0
+        code_counts[t, 1] = c1
+        code_counts[t, 2] = c2
+        code_counts[t, 3] = c3
+        code_counts[t, 4] = c4
+
+    starts = np.zeros(time_count + 1, dtype=np.int64)
+    total = 0
+    for t in range(time_count):
+        starts[t] = total
+        total += code_counts[t, 0]
+    starts[time_count] = total
+
+    assets = np.empty(total, dtype=np.int32)
+    scores = np.empty(total, dtype=np.float64)
+    for t in prange(time_count):
+        k = starts[t]
+        for j in range(asset_count):
+            if dense_codes[t, j] != 0:
+                continue
+            assets[k] = j
+            source_time = signal_time[t, j]
+            if source_time < 0:
+                scores[k] = float(np.float32(0.0))
+            else:
+                scores[k] = float(score[source_time, j])
             k += 1
-    return assets, codes, scores, starts
+        # 同分按标的代码升序稳定 (与原 Python 稳定排序同序): 只在严格更小时前移
+        begin = starts[t]
+        end = starts[t + 1]
+        for i in range(begin + 1, end):
+            score_i = scores[i]
+            asset_i = assets[i]
+            p = i - 1
+            while p >= begin and scores[p] < score_i:
+                scores[p + 1] = scores[p]
+                assets[p + 1] = assets[p]
+                p -= 1
+            scores[p + 1] = score_i
+            assets[p + 1] = asset_i
+    return assets, scores, starts, code_counts, dense_codes
 
 
 @njit(cache=True, nogil=True, parallel=True)
@@ -2706,15 +2746,16 @@ class BacktestEngine:
             return True
 
         # 买入候选的门控 (可交易/价格有效/涨跌停/评分区间) 与当日持仓状态无关:
-        # 开跑前用 numba 扫一遍 entry 矩阵一次算完, 日循环里只做持仓/当日卖出
-        # 剔除与计数。
+        # 开跑前用 numba 扫一遍 entry 矩阵, 产出按日按评分降序的候选与类别计数;
+        # 日循环只做持仓/当日卖出剔除、计数修正与取前 slots 名。
         has_score_min = score_min is not None
         has_score_max = score_max is not None
         (
             entry_assets_array,
-            entry_gate_codes_array,
-            entry_gate_scores_array,
+            entry_scores_array,
             entry_starts_array,
+            entry_code_counts_array,
+            entry_dense_codes,
         ) = _entry_gate_kernel(
             matrix.entry,
             matrix.tradable,
@@ -2733,9 +2774,9 @@ class BacktestEngine:
             entry_fill_is_close,
         )
         entry_assets_list = entry_assets_array.tolist()
-        entry_gate_codes = entry_gate_codes_array.tolist()
-        entry_gate_scores = entry_gate_scores_array.tolist()
+        entry_scores_list = entry_scores_array.tolist()
         entry_starts = entry_starts_array.tolist()
+        entry_code_counts = entry_code_counts_array.tolist()
 
         inf = math.inf
         has_risk_exits = (
@@ -2847,53 +2888,67 @@ class BacktestEngine:
                     _try_sell(time_id, asset_id, reason, signal_date, sold_today)
 
             if time_id < time_count - 1 and max_positions > 0:
+                c0, c1, c2, c3, c4 = entry_code_counts[time_id]
                 candidates: list[tuple[int, float]] = []
-                start = entry_starts[time_id]
-                stop = entry_starts[time_id + 1]
-                if start < stop:
-                    # 持仓/当日卖出是状态相关的, 留在 Python 查表; 其余门控已按
-                    # entry 单元预先算成 0~4 的类别码, 这里只做计数与收集。
-                    window_assets = entry_assets_list[start:stop]
-                    window_codes = entry_gate_codes[start:stop]
-                    window_scores = entry_gate_scores[start:stop]
+                if c0 + c1 + c2 + c3 + c4:
+                    # 持仓/当日卖出是状态相关的: 旧实现在门控前就把它们跳过,
+                    # 这里从当日类别计数里扣掉并单独记同日回补。
                     reentry = 0
-                    blocked_suspended_n = 0
-                    blocked_invalid_n = 0
-                    blocked_limit_n = 0
-                    score_filter_n = 0
-                    for position, asset in enumerate(window_assets):
+                    for asset in positions:
+                        code = entry_dense_codes.item(time_id, asset)
+                        if code == 0:
+                            c0 -= 1
+                        elif code == 1:
+                            c1 -= 1
+                        elif code == 2:
+                            c2 -= 1
+                        elif code == 3:
+                            c3 -= 1
+                        elif code == 4:
+                            c4 -= 1
+                    for asset in sold_today:
                         if asset in positions:
                             continue
-                        if asset in sold_today:
-                            reentry += 1
+                        code = entry_dense_codes.item(time_id, asset)
+                        if code == 255:
                             continue
-                        code = window_codes[position]
+                        reentry += 1
                         if code == 0:
-                            candidates.append((asset, window_scores[position]))
+                            c0 -= 1
                         elif code == 1:
-                            blocked_suspended_n += 1
+                            c1 -= 1
                         elif code == 2:
-                            blocked_invalid_n += 1
+                            c2 -= 1
                         elif code == 3:
-                            blocked_limit_n += 1
+                            c3 -= 1
                         else:
-                            score_filter_n += 1
+                            c4 -= 1
                     if reentry:
                         execution_stats["buy_same_day_reentry"] += reentry
-                    if blocked_suspended_n:
-                        execution_stats["buy_suspended"] += blocked_suspended_n
-                    if blocked_invalid_n:
-                        execution_stats["buy_invalid_price"] += blocked_invalid_n
-                    if blocked_limit_n:
-                        execution_stats["buy_limit_up"] += blocked_limit_n
-                    if score_filter_n:
-                        execution_stats["buy_score_filter"] += score_filter_n
-                if len(candidates) > 1:
-                    candidates.sort(key=itemgetter(1), reverse=True)
+                    if c1:
+                        execution_stats["buy_suspended"] += c1
+                    if c2:
+                        execution_stats["buy_invalid_price"] += c2
+                    if c3:
+                        execution_stats["buy_limit_up"] += c3
+                    if c4:
+                        execution_stats["buy_score_filter"] += c4
                 slots = max_positions - len(positions)
                 if slots <= 0:
-                    execution_stats["buy_no_slot"] += len(candidates)
-                elif candidates:
+                    if c0:
+                        execution_stats["buy_no_slot"] += c0
+                else:
+                    if c0:
+                        start = entry_starts[time_id]
+                        stop = entry_starts[time_id + 1]
+                        for k in range(start, stop):
+                            asset = entry_assets_list[k]
+                            if asset in positions or asset in sold_today:
+                                continue
+                            candidates.append((asset, entry_scores_list[k]))
+                            if len(candidates) >= slots:
+                                break
+                if slots > 0 and candidates:
                     selected = candidates[:slots]
                     market_value = _market_value()
                     equity_before = cash + market_value

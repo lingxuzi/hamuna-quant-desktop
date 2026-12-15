@@ -549,21 +549,25 @@ def test_entry_gate_kernel_classifies_candidates_and_score_range():
         entry, tradable, entry_prices, open_, high, low, close, locked,
         signal_time, score,
     )
-    assets, codes, scores, starts = _entry_gate_kernel(
+    assets, scores, starts, code_counts, dense_codes = _entry_gate_kernel(
         *args, True, 3.5, True, 4.5, False,
     )
-    assert assets.tolist() == [0, 1, 2, 3, 4]
-    assert starts.tolist() == [0, 0, 5]
-    assert codes.tolist() == [1, 2, 3, 0, 4]
-    assert scores[3] == 4.0
-    assert scores[4] == 5.0
+    # 4 号虽封板但盘中打开过, open_t+1 不拦, 评分 5.0 超上限 → 4
+    assert dense_codes[1].tolist() == [1, 2, 3, 0, 4]
+    assert (dense_codes[0] == 255).all()
+    assert code_counts.tolist() == [[0, 0, 0, 0, 0], [1, 1, 1, 1, 1]]
+    assert assets.tolist() == [3]
+    assert scores.tolist() == [4.0]
+    assert starts.tolist() == [0, 0, 1]
 
-    # close_t 下封板即拦截 (4 号也拦); open_t+1 下一字板才拦 (4 号可通过)
-    _, close_codes, _, _ = _entry_gate_kernel(
+    # close_t 下封板即拦截 (4 号也拦); open_t+1 下一字板才拦 (4 号可通过且评分最高)
+    a_close, s_close, _, _, close_dense = _entry_gate_kernel(
         *args, False, 0.0, False, 0.0, True,
     )
-    _, open_codes, _, _ = _entry_gate_kernel(
+    a_open, s_open, _, _, open_dense = _entry_gate_kernel(
         *args, False, 0.0, False, 0.0, False,
     )
-    assert close_codes.tolist() == [1, 2, 3, 0, 3]
-    assert open_codes.tolist() == [1, 2, 3, 0, 0]
+    assert close_dense[1].tolist() == [1, 2, 3, 0, 3]
+    assert a_close.tolist() == [3] and s_close.tolist() == [4.0]
+    assert open_dense[1].tolist() == [1, 2, 3, 0, 0]
+    assert a_open.tolist() == [4, 3] and s_open.tolist() == [5.0, 4.0]
