@@ -29,7 +29,7 @@ on:
       version:
         description: '版本号 (如 v0.1.33, 用作 Release tag 和标题; 必须与 frontend_v2/package.json 的 version 一致, 否则流水线直接失败)'
         required: true
-        default: 'v0.3.58'
+        default: 'v0.3.59'
       platforms:
         description: '要构建的平台 (逗号分隔: windows,macos,linux)'
         required: true
@@ -211,7 +211,8 @@ jobs:
         #   让安装包同时兼容 AVX2 新 CPU 和无 AVX2 的老 CPU (NAS/老服务器/国产 CPU)。
         #   rtcompat 会在运行时自动探测 CPU 能力 —— 有 AVX2 用 AVX2, 没有则回退,
         #   对新 CPU 性能几乎无损 (Polars 1.x 官方推荐方案)。
-        # 不加 --extra backtest, 主包不含 vectorbt/numba/llvmlite
+        # 不加 --extra backtest 只是不装 vectorbt 绘图/交互栈;
+        # numba/llvmlite 在主依赖里, 回测内核打包进冻包必须保留
         run: uv sync --no-dev --extra desktop --extra legacy-cpu
 
       - name: 安装 PyInstaller

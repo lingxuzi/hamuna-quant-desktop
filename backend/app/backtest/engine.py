@@ -18,7 +18,6 @@ from typing import Literal
 import numpy as np
 import polars as pl
 import pyarrow as pa
-from numba import njit, prange
 
 from app.backtest.matrix import (
     MarketDataMatrix,
@@ -32,6 +31,22 @@ from app.config import settings
 from app.enriched_generation import EnrichedGenerationUnavailableError
 from app.parquet import dataset_glob, scan_enriched_parquet
 from app.data_providers.repository import KlineRepository
+
+try:
+    from numba import njit, prange
+except ImportError:
+    # 与 matrix.py 同口径: macOS Intel 无 llvmlite wheel 时退化为普通函数,
+    # 保证引擎可导入 (纯 Python 路径会慢很多)。
+    def njit(*args, **kwargs):
+        if len(args) == 1 and callable(args[0]) and not kwargs:
+            return args[0]
+
+        def decorator(func):
+            return func
+
+        return decorator
+
+    prange = range
 
 logger = logging.getLogger(__name__)
 

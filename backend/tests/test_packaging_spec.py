@@ -164,3 +164,9 @@ def test_installer_relaunches_app_after_silent_update():
         "静默安装 (应用内自动更新) 装完后不会启动新版本"
     )
     assert "shellexec" in launches[0]
+
+def test_spec_bundles_numba_for_backtest_kernels():
+    """numba/llvmlite 是回测矩阵/撮合内核的直接依赖, 不得被 excludes 裁掉。"""
+    block = SPEC_CODE.split("excludes = [", 1)[1].split("]", 1)[0]
+    assert '"numba"' not in block
+    assert '"llvmlite"' not in block

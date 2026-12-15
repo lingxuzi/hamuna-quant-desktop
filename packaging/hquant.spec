@@ -228,11 +228,11 @@ datas += [(str(_PROMPTS_DIR), "app/strategy/prompts")]
 # 由 app/services/component_download.py 从 R2 下载到 data/components/easytier/。
 # mesh_bootstrap 先找该目录, 再退回 _MEIPASS/easytier (老版本安装包的兼容路径)。
 
-# ── 排除不需要的重型依赖 (主包不含 vectorbt 回测链) ──────────────────
+# ── 排除不需要的重型依赖 (只排除 vectorbt 绘图/交互栈) ───────────────
+# numba/llvmlite 不进 excludes: 回测引擎与矩阵内核直接依赖, 排除后冻包内
+# 只会走纯 Python 兜底或直接 ImportError (见 tests/test_packaging_spec.py)。
 excludes = [
     "vectorbt",
-    "numba",
-    "llvmlite",
     "matplotlib",
     "plotly",
     "ipywidgets",
