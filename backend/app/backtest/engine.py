@@ -13,6 +13,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date
+from operator import itemgetter
 from typing import Literal
 
 import numpy as np
@@ -2337,6 +2338,28 @@ class BacktestEngine:
         peak = cash
         max_positions = max(int(config.max_positions), 0)
         max_exposure_pct = min(max(float(config.max_exposure_pct), 0.0), 1.0)
+        # 风控线系数是一次性配置, 提到日循环外: 持仓日循环里每天每仓反复读
+        # config 属性和 abs() 几十万次, 口径不变。
+        entry_fill_is_close = config.entry_fill == "close_t"
+        stop_loss_mult = (
+            None if config.stop_loss_pct is None else 1 - abs(config.stop_loss_pct)
+        )
+        trailing_stop_mult = (
+            None if config.trailing_stop_pct is None else 1 - abs(config.trailing_stop_pct)
+        )
+        tpa_activate = config.trailing_take_profit_activate_pct
+        tpa_drawdown = config.trailing_take_profit_drawdown_pct
+        tpa_enabled = tpa_activate is not None and tpa_drawdown is not None
+        tpa_activate_abs = abs(float(tpa_activate)) if tpa_enabled else 0.0
+        tpa_drawdown_mult = (
+            1 - abs(float(tpa_drawdown)) if tpa_enabled else 0.0
+        )
+        take_profit_mult = (
+            None if config.take_profit_pct is None else 1 + abs(float(config.take_profit_pct))
+        )
+        max_hold_days = config.max_hold_days
+        score_min = config.score_min
+        score_max = config.score_max
         positions: dict[int, dict] = {}
         last_close = np.full(asset_count, np.nan, dtype=np.float64)
         trades: list[TradeRecord] = []
@@ -2401,7 +2424,7 @@ class BacktestEngine:
             total = 0.0
             for asset, pos in positions.items():
                 mark = last_close[asset]
-                if not _valid_price(mark):
+                if not (0 < mark < math.inf):
                     mark = pos["entry_price"]
                 total += pos["shares"] * mark
             return total
@@ -2588,6 +2611,64 @@ class BacktestEngine:
             _sell(time_id, asset_id, reason, signal_date, sold_today, override)
             return True
 
+        # 买入候选的门控 (可交易/价格有效/涨跌停/评分区间) 与当日持仓状态无关:
+        # 开跑前对全部 entry 单元一次算完, 日循环里只做持仓/当日卖出剔除与计数。
+        # 原实现每天对小批候选各调 ~20 个 numpy 向量操作 + 整行 flatnonzero。
+        entry_times_array, entry_assets_array = np.nonzero(matrix.entry)
+        entry_assets_list = entry_assets_array.tolist()
+        entry_starts = np.searchsorted(
+            entry_times_array, np.arange(time_count + 1), side="left"
+        ).tolist()
+        entry_gate_codes: list[int] = []
+        entry_gate_scores: list[float] = []
+        if entry_assets_array.size:
+            tradable = matrix.tradable[entry_times_array, entry_assets_array] != 0
+            prices = entry_prices[entry_times_array, entry_assets_array]
+            price_ok = (prices > 0) & (prices < math.inf)
+            blocked_suspended = ~tradable
+            blocked_invalid = ~blocked_suspended & ~price_ok
+            # 价格判等按 float64 算, 与逐候选 Python float 口径逐位一致
+            # (float32 减法会舍入, 边界上可能翻转比较结果)。
+            open_ = matrix.open[entry_times_array, entry_assets_array].astype(np.float64)
+            high = matrix.high[entry_times_array, entry_assets_array].astype(np.float64)
+            low = matrix.low[entry_times_array, entry_assets_array].astype(np.float64)
+            close = matrix.close[entry_times_array, entry_assets_array].astype(np.float64)
+            valid_prices = (
+                (open_ > 0) & (open_ < math.inf)
+                & (high > 0) & (high < math.inf)
+                & (low > 0) & (low < math.inf)
+                & (close > 0) & (close < math.inf)
+            )
+            same_price = (
+                np.maximum(np.maximum(open_, high), np.maximum(low, close))
+                - np.minimum(np.minimum(open_, high), np.minimum(low, close))
+                <= np.maximum(np.abs(close) * 1e-4, 0.01)
+            )
+            locked = matrix.limit_up_locked[entry_times_array, entry_assets_array] != 0
+            one_price_limit = tradable & valid_prices & same_price & locked
+            limit_up = locked if entry_fill_is_close else one_price_limit
+            blocked_limit = ~blocked_suspended & price_ok & limit_up
+            passable = ~(blocked_suspended | blocked_invalid | blocked_limit)
+            source_time = matrix.entry_signal_time[entry_times_array, entry_assets_array]
+            scores = np.where(
+                source_time < 0,
+                np.float32(0.0),
+                matrix.score[np.maximum(source_time, 0), entry_assets_array],
+            ).astype(np.float64)
+            score_blocked = np.zeros(scores.shape, dtype=bool)
+            if score_min is not None:
+                score_blocked |= scores < score_min
+            if score_max is not None:
+                score_blocked |= scores > score_max
+            score_blocked &= passable
+            codes = np.zeros(scores.shape, dtype=np.uint8)
+            codes[blocked_suspended] = 1
+            codes[blocked_invalid] = 2
+            codes[blocked_limit] = 3
+            codes[score_blocked] = 4
+            entry_gate_codes = codes.tolist()
+            entry_gate_scores = scores.tolist()
+
         for time_id, date_label in enumerate(matrix.timestamp_labels):
             date_text = date_label[:10]
             if time_id % 20 == 0:
@@ -2620,19 +2701,28 @@ class BacktestEngine:
                 high_price = float(matrix.high[time_id, asset_id])
                 entry_price = float(pos["entry_price"])
                 peak_price = float(pos["max_high"])
-                risk_lines: list[tuple[float, str]] = []
-                if config.stop_loss_pct is not None:
-                    risk_lines.append((entry_price * (1 - abs(config.stop_loss_pct)), "stop_loss"))
-                if config.trailing_stop_pct is not None:
-                    risk_lines.append((peak_price * (1 - abs(config.trailing_stop_pct)), "trailing_stop"))
-                activate = config.trailing_take_profit_activate_pct
-                drawdown = config.trailing_take_profit_drawdown_pct
-                if activate is not None and drawdown is not None and peak_price > entry_price:
-                    if peak_price / entry_price - 1 >= abs(float(activate)):
-                        risk_lines.append((peak_price * (1 - abs(float(drawdown))), "trailing_take_profit"))
-                valid_lines = [(line, reason) for line, reason in risk_lines if _valid_price(line)]
-                if valid_lines:
-                    stop_price, reason = max(valid_lines, key=lambda item: item[0])
+                stop_price: float | None = None
+                reason = ""
+                if stop_loss_mult is not None:
+                    line = entry_price * stop_loss_mult
+                    if _valid_price(line):
+                        stop_price = line
+                        reason = "stop_loss"
+                if trailing_stop_mult is not None:
+                    line = peak_price * trailing_stop_mult
+                    if _valid_price(line) and (stop_price is None or line > stop_price):
+                        stop_price = line
+                        reason = "trailing_stop"
+                if (
+                    tpa_enabled
+                    and peak_price > entry_price
+                    and peak_price / entry_price - 1 >= tpa_activate_abs
+                ):
+                    line = peak_price * tpa_drawdown_mult
+                    if _valid_price(line) and (stop_price is None or line > stop_price):
+                        stop_price = line
+                        reason = "trailing_take_profit"
+                if stop_price is not None:
                     override = None
                     if _valid_price(open_price) and open_price <= stop_price:
                         override = open_price
@@ -2641,8 +2731,8 @@ class BacktestEngine:
                     if override is not None:
                         _try_sell(time_id, asset_id, reason, date_text, sold_today, override)
                         continue
-                if config.take_profit_pct is not None:
-                    take_profit = entry_price * (1 + abs(float(config.take_profit_pct)))
+                if take_profit_mult is not None:
+                    take_profit = entry_price * take_profit_mult
                     if _valid_price(open_price) and open_price >= take_profit:
                         _try_sell(time_id, asset_id, "take_profit", date_text, sold_today, open_price)
                     elif _valid_price(high_price) and high_price >= take_profit:
@@ -2660,7 +2750,7 @@ class BacktestEngine:
                 elif matrix.exit[time_id, asset_id]:
                     reason = "signal"
                     signal_date = _signal_date(int(matrix.exit_signal_time[time_id, asset_id]), date_text)
-                elif config.max_hold_days is not None and pos["hold_days"] >= config.max_hold_days:
+                elif max_hold_days is not None and pos["hold_days"] >= max_hold_days:
                     reason = "max_hold"
                 elif time_id == time_count - 1:
                     reason = "end"
@@ -2669,74 +2759,48 @@ class BacktestEngine:
 
             if time_id < time_count - 1 and max_positions > 0:
                 candidates: list[tuple[int, float]] = []
-                row_candidates = np.flatnonzero(matrix.entry[time_id])
-                if row_candidates.size:
-                    # 持仓/当日卖出是状态相关的, 留在 Python 查表; 可交易、价格
-                    # 有效、涨跌停这些闸门一次向量化 —— 逐候选调 numpy 标量读
-                    # 一年要开十几万次, 是撮合环节最大的一块开销。
-                    kept: list[int] = []
+                start = entry_starts[time_id]
+                stop = entry_starts[time_id + 1]
+                if start < stop:
+                    # 持仓/当日卖出是状态相关的, 留在 Python 查表; 其余门控已按
+                    # entry 单元预先算成 0~4 的类别码, 这里只做计数与收集。
+                    window_assets = entry_assets_list[start:stop]
+                    window_codes = entry_gate_codes[start:stop]
+                    window_scores = entry_gate_scores[start:stop]
                     reentry = 0
-                    for asset in row_candidates.tolist():
+                    blocked_suspended_n = 0
+                    blocked_invalid_n = 0
+                    blocked_limit_n = 0
+                    score_filter_n = 0
+                    for position, asset in enumerate(window_assets):
                         if asset in positions:
                             continue
                         if asset in sold_today:
                             reentry += 1
                             continue
-                        kept.append(asset)
+                        code = window_codes[position]
+                        if code == 0:
+                            candidates.append((asset, window_scores[position]))
+                        elif code == 1:
+                            blocked_suspended_n += 1
+                        elif code == 2:
+                            blocked_invalid_n += 1
+                        elif code == 3:
+                            blocked_limit_n += 1
+                        else:
+                            score_filter_n += 1
                     if reentry:
                         execution_stats["buy_same_day_reentry"] += reentry
-                    if kept:
-                        idx = np.asarray(kept, dtype=np.intp)
-                        # tradable / limit_up_locked 是 uint8 0/1 不是 bool, 直接取反
-                        # 会把 0 变成 255 全判真, 必须显式转 bool。
-                        tradable = matrix.tradable[time_id, idx] != 0
-                        prices = entry_prices[time_id, idx]
-                        price_ok = (prices > 0) & (prices < math.inf)
-                        blocked_suspended = ~tradable
-                        blocked_invalid = ~blocked_suspended & ~price_ok
-                        # 价格判等按 float64 算, 与逐候选 Python float 口径逐位一致
-                        # (float32 减法会舍入, 边界上可能翻转比较结果)。
-                        open_ = matrix.open[time_id, idx].astype(np.float64)
-                        high = matrix.high[time_id, idx].astype(np.float64)
-                        low = matrix.low[time_id, idx].astype(np.float64)
-                        close = matrix.close[time_id, idx].astype(np.float64)
-                        valid_prices = (
-                            (open_ > 0) & (open_ < math.inf)
-                            & (high > 0) & (high < math.inf)
-                            & (low > 0) & (low < math.inf)
-                            & (close > 0) & (close < math.inf)
-                        )
-                        same_price = (
-                            np.maximum(np.maximum(open_, high), np.maximum(low, close))
-                            - np.minimum(np.minimum(open_, high), np.minimum(low, close))
-                            <= np.maximum(np.abs(close) * 1e-4, 0.01)
-                        )
-                        locked = matrix.limit_up_locked[time_id, idx] != 0
-                        one_price_limit = tradable & valid_prices & same_price & locked
-                        limit_up = locked if config.entry_fill == "close_t" else one_price_limit
-                        blocked_limit = ~blocked_suspended & price_ok & limit_up
-                        execution_stats["buy_suspended"] += int(blocked_suspended.sum())
-                        execution_stats["buy_invalid_price"] += int(blocked_invalid.sum())
-                        execution_stats["buy_limit_up"] += int(blocked_limit.sum())
-                        passable = ~(blocked_suspended | blocked_invalid | blocked_limit)
-
-                        source_time = matrix.entry_signal_time[time_id, idx]
-                        scores = np.where(
-                            source_time < 0,
-                            np.float32(0.0),
-                            matrix.score[np.maximum(source_time, 0), idx],
-                        ).astype(np.float64)
-                        score_blocked = np.zeros(idx.shape, dtype=bool)
-                        if config.score_min is not None:
-                            score_blocked |= scores < config.score_min
-                        if config.score_max is not None:
-                            score_blocked |= scores > config.score_max
-                        score_blocked &= passable
-                        execution_stats["buy_score_filter"] += int(score_blocked.sum())
-
-                        for position in np.flatnonzero(passable & ~score_blocked).tolist():
-                            candidates.append((kept[position], float(scores[position])))
-                candidates.sort(key=lambda item: item[1], reverse=True)
+                    if blocked_suspended_n:
+                        execution_stats["buy_suspended"] += blocked_suspended_n
+                    if blocked_invalid_n:
+                        execution_stats["buy_invalid_price"] += blocked_invalid_n
+                    if blocked_limit_n:
+                        execution_stats["buy_limit_up"] += blocked_limit_n
+                    if score_filter_n:
+                        execution_stats["buy_score_filter"] += score_filter_n
+                if len(candidates) > 1:
+                    candidates.sort(key=itemgetter(1), reverse=True)
                 slots = max_positions - len(positions)
                 if slots <= 0:
                     execution_stats["buy_no_slot"] += len(candidates)
@@ -2844,7 +2908,7 @@ class BacktestEngine:
                 # close_t 且收盘价成交的当日建仓: 当日 high/low 在建仓之前, 不进移动
                 # 止损峰值/MAE; 盘中成交 (override/minute_fill) 与 open 成交仍计入。
                 if not (
-                    config.entry_fill == "close_t"
+                    entry_fill_is_close
                     and not _intraday_entry(time_id, asset_id)
                     and pos["entry_date"] == date_text
                 ):
