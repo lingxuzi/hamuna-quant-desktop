@@ -144,13 +144,29 @@ const walkforward = createSseTask<WFProgress, WalkForwardResult>({
 
 export interface BacktestStartParams {
   strategy_id: string
+  symbols?: string[] | null
   start?: string | null
   end?: string | null
+  matching?: 'close_t' | 'open_t+1'
+  entry_fill?: 'close_t' | 'open_t+1'
+  exit_fill?: 'close_t' | 'open_t+1' | 'signal_next_minute'
+  fees_pct?: number
+  commission_pct?: number
+  stamp_tax_pct?: number
+  slippage_bps?: number
+  max_positions?: number
+  max_exposure_pct?: number
+  initial_capital?: number
+  position_sizing?: 'equal' | 'score_weight' | 'policy'
+  position_policy?: string | null
+  position_policy_params?: Record<string, number | boolean | string> | null
   params?: Record<string, unknown> | null
   overrides?: Record<string, unknown> | null
-  max_positions?: number
-  initial_capital?: number
+  mode?: 'position' | 'full'
+  holding_days?: number
   asset_type?: 'stock' | 'etf'
+  minute_fill?: boolean
+  regime_filter?: { states?: string[]; min_score?: number } | null
   /** 忽略后端 5 分钟结果缓存，必然重算 */
   force?: boolean
 }
@@ -158,13 +174,31 @@ export interface BacktestStartParams {
 export function startBacktest(p: BacktestStartParams): void {
   const qs = buildQuery({
     strategy_id: p.strategy_id,
+    symbols: p.symbols?.join(','),
     start: p.start ?? undefined,
     end: p.end ?? undefined,
+    matching: p.matching,
+    entry_fill: p.entry_fill,
+    exit_fill: p.exit_fill,
+    fees_pct: p.fees_pct,
+    commission_pct: p.commission_pct,
+    stamp_tax_pct: p.stamp_tax_pct,
+    slippage_bps: p.slippage_bps,
     max_positions: p.max_positions,
+    max_exposure_pct: p.max_exposure_pct,
     initial_capital: p.initial_capital,
-    asset_type: p.asset_type,
+    position_sizing: p.position_sizing,
+    position_policy: p.position_policy ?? undefined,
+    position_policy_params: p.position_policy_params
+      ? JSON.stringify(p.position_policy_params)
+      : undefined,
     params: p.params ? JSON.stringify(p.params) : undefined,
     overrides: p.overrides ? JSON.stringify(p.overrides) : undefined,
+    mode: p.mode,
+    holding_days: p.holding_days,
+    asset_type: p.asset_type,
+    minute_fill: p.minute_fill,
+    regime_filter: p.regime_filter ? JSON.stringify(p.regime_filter) : undefined,
     force: p.force ? 1 : undefined,
   })
   // 参数变了（不同 job_key）就先把旧任务取消，否则它占着重计算槽跑到自然结束
@@ -240,7 +274,7 @@ const toSignalId = (sig: string) =>
  * 配置的裸策略，结果对不上用户实际回测的那份。
  */
 export function buildOverrides(s: StrategyDetail): Record<string, unknown> {
-  return {
+  const next: Record<string, unknown> = {
     basic_filter: { ...s.basic_filter },
     entry_signals: s.entry_signals.map(toSignalId),
     exit_signals: s.exit_signals.map(toSignalId),
@@ -253,6 +287,49 @@ export function buildOverrides(s: StrategyDetail): Record<string, unknown> {
     trailing_stop: s.trailing_stop,
     trailing_take_profit_activate: s.trailing_take_profit_activate,
     trailing_take_profit_drawdown: s.trailing_take_profit_drawdown,
+    score_min: null,
+    score_max: null,
     max_hold_days: s.max_hold_days,
   }
+  // 与 frontend_v2 normalizeStrategyOverrides 同口径: matrix_native 的买卖
+  // 公式由代码拥有，不能残留旧的 entry/exit 信号列 override
+  if (s.execution_backend === 'matrix_native') {
+    delete next.entry_signals
+    delete next.exit_signals
+  }
+  return next
+}
+
+/** 合并已保存的回测 overrides 与策略当前配置, 口径对齐 frontend_v2 */
+export function normalizeOverrides(
+  s: StrategyDetail,
+  values?: Record<string, unknown> | null,
+): Record<string, unknown> {
+  const next: Record<string, unknown> = { ...(values ?? {}) }
+  const savedScoring =
+    next.scoring && typeof next.scoring === 'object'
+      ? (next.scoring as Record<string, unknown>)
+      : {}
+  next.scoring =
+    next.scoring_replace === true ? { ...savedScoring } : { ...s.scoring, ...savedScoring }
+  next.scoring_directions = {
+    ...(s.scoring_directions ?? {}),
+    ...((next.scoring_directions as Record<string, unknown>) ?? {}),
+  }
+  next.scoring_replace = true
+  if (s.execution_backend === 'matrix_native') {
+    delete next.entry_signals
+    delete next.exit_signals
+  }
+  if (next.overlay_filter === undefined) next.overlay_filter = s.overlay_filter ?? []
+  return next
+}
+
+/** 策略默认参数 (params_defaults 缺失的项按 params 定义补 default) */
+export function defaultStrategyParams(s: StrategyDetail): Record<string, unknown> {
+  const values: Record<string, unknown> = { ...(s.params_defaults ?? {}) }
+  for (const p of s.params) {
+    if (!(p.id in values)) values[p.id] = p.default
+  }
+  return values
 }

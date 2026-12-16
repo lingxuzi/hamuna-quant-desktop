@@ -1112,6 +1112,14 @@ export interface StrategyBuildResult {
   error: string | null
 }
 
+/** AI 需求拆解结果: 生成代码前先拆入场/离场信号、矛盾点与确认用的提示词 */
+export interface AiStrategyDecomposition {
+  entry_signals: string[]
+  exit_signals: string[]
+  refined_prompt: string
+  conflicts: string[]
+}
+
 export type StrategyBuildStreamEvent =
   | { type: 'meta'; strategy_id?: string; step?: number }
   | { type: 'delta'; content: string }
@@ -5235,6 +5243,40 @@ export const api = {
   strategyGetSource: (id: string) =>
     request<{ code: string; source: string }>(`/api/strategies/${id}/source`),
 
+  /** 生成前的需求拆解: 入场/离场信号、矛盾点与改写后的提示词 */
+  strategyAiDecompose: (payload: {
+    name?: string
+    description?: string
+    direction?: string
+    rules?: string
+    execution_backend?: 'auto' | 'auto_qmt' | 'polars_expr' | 'matrix_native' | 'minute_filter'
+    basic_filter?: object | null
+  }) =>
+    request<AiStrategyDecomposition>('/api/strategies/ai/decompose', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
+    }),
+
+  /** 修复拆解结果中的矛盾点, 返回重新检测后的拆解结果 */
+  strategyAiRepair: (payload: {
+    name?: string
+    description?: string
+    direction?: string
+    rules?: string
+    execution_backend?: 'auto' | 'auto_qmt' | 'polars_expr' | 'matrix_native' | 'minute_filter'
+    basic_filter?: object | null
+    refined_prompt: string
+    conflicts: string[]
+    entry_signals?: string[]
+    exit_signals?: string[]
+  }) =>
+    request<AiStrategyDecomposition>('/api/strategies/ai/repair', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: COMPUTE_REQUEST_TIMEOUT_MS,
+    }),
+
   strategyBuild: (step: number, payload: Record<string, any>) =>
     request<StrategyBuildResult>(
       '/api/strategies/build',
@@ -5294,6 +5336,7 @@ export const api = {
     rules?: string
     /** auto_qmt = 受限自选, 只在 QMT 可导出的两档里挑 */
     execution_backend?: 'auto' | 'auto_qmt' | 'polars_expr' | 'matrix_native' | 'minute_filter'
+    refined_prompt?: string
     max_rounds?: number
   }) =>
     request<AiIterateResult>('/api/strategies/ai/iterate', {

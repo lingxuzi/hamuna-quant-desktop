@@ -80,12 +80,14 @@ def build_step1(
     strategy_id: str = "",
     execution_backend: str = "polars_expr",
     basic_filter: dict | None = None,
+    refined_prompt: str = "",
 ) -> str:
     """步骤1：规则 → 完整策略代码（参数 + 信号 + 评分）
 
     注意: 生成规范已在 ai_generator.py 的 system prompt 中加载，
     此处只拼用户输入以降低网关超时概率。
     basic_filter: 用户「默认基础参数」(策略页设置); None = 不约束, AI 自行默认。
+    refined_prompt: 用户确认过的拆解提示词; 非空时取代原始 rules 作为生成依据。
     """
     id_line = f"\n策略ID（必须使用此ID）：{strategy_id}" if strategy_id else ""
     bf_line = (
@@ -94,6 +96,12 @@ def build_step1(
         if basic_filter
         else ""
     )
+    refined = refined_prompt.strip()
+    rules_block = (
+        f"已确认的策略需求（以此为准）：\n{refined}"
+        if refined
+        else f"策略规则：\n{rules}"
+    )
 
     return f"""请根据以下用户输入生成完整策略代码：
 
@@ -101,8 +109,7 @@ def build_step1(
 策略描述：{description}
 策略方向：{DIRECTION_CN.get(direction, direction)}
 {_backend_rule(execution_backend)}
-{bf_line}策略规则：
-{rules}
+{bf_line}{rules_block}
 
 输出要求：
 1. 严格遵循系统提示中的策略文件结构和安全限制。

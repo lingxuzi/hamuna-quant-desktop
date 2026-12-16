@@ -164,6 +164,19 @@ export interface CustomSignalCondition {
   rightDays?: number
 }
 
+export interface PositionPolicyInfo {
+  id: string
+  label: string
+  description: string
+  params: StrategyParamDef[]
+  source_file: string
+}
+
+export interface CapabilitiesResponse {
+  label: string
+  capabilities: Record<string, unknown>
+}
+
 export interface StrategyDetail {
   id: string
   name: string
@@ -294,6 +307,13 @@ export interface ScreenerCachedAll {
 }
 
 /** AI 生成结果。valid=false 时 error 说明哪一步没过（静态校验或实跑冒烟）。 */
+export interface AiStrategyDecomposition {
+  entry_signals: string[]
+  exit_signals: string[]
+  refined_prompt: string
+  conflicts: string[]
+}
+
 export interface AiBuildResult {
   code: string
   meta: {
@@ -434,9 +454,17 @@ export interface BacktestRunPayload {
   stamp_tax_pct?: number
   slippage_bps?: number
   max_positions?: number
+  max_exposure_pct?: number
   initial_capital?: number
   position_sizing?: 'equal' | 'score_weight' | 'policy'
+  position_policy?: string | null
+  position_policy_params?: Record<string, number | boolean | string> | null
   asset_type?: 'stock' | 'etf' | 'index'
+  mode?: 'position' | 'full'
+  holding_days?: number
+  minute_fill?: boolean
+  regime_filter?: { states?: string[]; min_score?: number } | null
+  force?: boolean
 }
 
 export interface TableStats {
@@ -786,6 +814,12 @@ export const api = {
       body: JSON.stringify({ strategy_id: strategyId, overrides }),
     }),
   /** 清除该策略的全部 override，回到策略源文件默认值 */
+  /** 只覆盖传入字段 (后端合并旧 override); 基础参数「一键应用」用 */
+  strategyPatchConfig: (strategyId: string, overrides: Record<string, unknown>) =>
+    request<{ ok: boolean }>('/api/strategies/config', {
+      method: 'PATCH',
+      body: JSON.stringify({ strategy_id: strategyId, overrides }),
+    }),
   strategyResetConfig: (strategyId: string) =>
     request<{ ok: boolean }>(`/api/strategies/config/${strategyId}`, { method: 'DELETE' }),
   strategyDelete: (strategyId: string) =>
@@ -802,6 +836,38 @@ export const api = {
     request<{ code: string; path?: string; source?: string }>(
       `/api/strategies/${encodeURIComponent(id)}/source`,
     ),
+  /** 生成前的需求拆解：入场/离场信号、矛盾点与改写后的提示词 */
+  strategyAiDecompose: (body: {
+    name?: string
+    description?: string
+    direction?: string
+    rules?: string
+    execution_backend?: ExecutionBackend
+    basic_filter?: object | null
+  }) =>
+    request<AiStrategyDecomposition>('/api/strategies/ai/decompose', {
+      method: 'POST',
+      timeoutMs: COMPUTE_TIMEOUT_MS,
+      body: JSON.stringify(body),
+    }),
+  /** 修复拆解结果中的矛盾点，返回重新检测后的拆解结果 */
+  strategyAiRepair: (body: {
+    name?: string
+    description?: string
+    direction?: string
+    rules?: string
+    execution_backend?: ExecutionBackend
+    basic_filter?: object | null
+    refined_prompt: string
+    conflicts: string[]
+    entry_signals?: string[]
+    exit_signals?: string[]
+  }) =>
+    request<AiStrategyDecomposition>('/api/strategies/ai/repair', {
+      method: 'POST',
+      timeoutMs: COMPUTE_TIMEOUT_MS,
+      body: JSON.stringify(body),
+    }),
   /** 两步构建 step1：自然语言 → 策略代码。返回同时带静态校验与实跑冒烟结果。 */
   strategyBuild: (body: {
     name: string
@@ -946,6 +1012,11 @@ export const api = {
     ),
 
   // 设置
+  capabilities: () => request<CapabilitiesResponse>('/api/capabilities'),
+  positionPolicyList: () =>
+    request<{ policies: PositionPolicyInfo[]; errors: Record<string, string> }>(
+      '/api/backtest/position-policies',
+    ),
   settings: () => request<SettingsState>('/api/settings'),
   saveAiSettings: (ai: {
     provider?: string

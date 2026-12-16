@@ -213,6 +213,9 @@ def test_execute_unknown_tool():
 class FakeGenerator:
     """替换 AIStrategyGenerator: generate 返回 v1, validate_code 对改进版返回 valid。"""
 
+    def __init__(self, *args, **kwargs):
+        pass
+
     def needs_structural_repair(self, result):
         return False
 
@@ -314,6 +317,68 @@ def test_iterate_validation_failure_breaks(monkeypatch):
     assert len(result["rounds"]) == 1
     assert "校验失败" in result["rounds"][0]["change_summary"]
     assert engine.reloads == 1  # 只有 v1 落盘
+
+
+def test_iterate_saves_user_name_instead_of_model_placeholder(monkeypatch):
+    """模型常照抄指南示例「策略中文名」; 落盘草稿 META.name 必须是用户填写的名称。"""
+    call_log: list = []
+    monkeypatch.setattr(it, "AIStrategyGenerator", FakeGenerator)
+    monkeypatch.setattr(it, "generate_ai_text_with_tools", _fake_tool_loop(call_log))
+
+    engine = _FakeEngine()
+    with tempfile.TemporaryDirectory() as tmp:
+        result = asyncio.run(
+            AIStrategyIterator(max_rounds=1).iterate(
+                "p", engine=engine, data_dir=tmp,
+                name="放量突破", description="量价齐升",
+            )
+        )
+        draft_id = result["draft_strategy_id"]
+        draft_path = Path(tmp) / "strategies" / "ai" / f"{draft_id}.py"
+        meta = ast.literal_eval(find_meta_assignment(draft_path.read_text(encoding="utf-8"))[1])
+
+    assert meta["name"] == "放量突破"
+    assert meta["description"] == "量价齐升"
+
+
+def test_iterate_structural_repair_recovers_missing_meta(monkeypatch):
+    """改进版偶发漏 META 时先交回模型做结构修复, 而不是直接结束迭代。"""
+    call_log: list = []
+
+    class RepairGen(FakeGenerator):
+        def __init__(self, *args, **kwargs):
+            self.repaired: list[tuple[str, str]] = []
+
+        def needs_structural_repair(self, result):
+            return (result.get("error") or "").startswith("解析META失败:")
+
+        def validate_code(self, code):
+            if "```" in code:  # 模型原始输出 (带代码块) 漏了 META
+                return {"code": code, "meta": {}, "valid": False,
+                        "error": "解析META失败: 找不到 META 字典"}
+            return {"code": code, "meta": dict(META), "valid": True, "error": None}
+
+        async def repair_code(self, code, error, *, context="结构校验"):
+            self.repaired.append((code, error))
+            return {"code": V2_CODE, "meta": dict(META), "valid": True, "error": None}
+
+    async def fake_final_backtest(self, data_dir, draft_id, **kwargs):
+        return {"sharpe": 2.0}
+
+    monkeypatch.setattr(it, "AIStrategyGenerator", RepairGen)
+    monkeypatch.setattr(it, "generate_ai_text_with_tools", _fake_tool_loop(call_log))
+    monkeypatch.setattr(AIStrategyIterator, "_backtest_final", fake_final_backtest)
+
+    engine = _FakeEngine()
+    with tempfile.TemporaryDirectory() as tmp:
+        result = asyncio.run(
+            AIStrategyIterator(max_rounds=1).iterate("p", engine=engine, data_dir=tmp)
+        )
+
+    assert "校验失败" not in result["rounds"][0]["change_summary"]
+    assert result["final_code"].strip() == V2_CODE.strip()
+    assert engine.reloads == 2  # v1 + 修复后的 v2
+    assert result["rounds"][1]["change_summary"] == "最终版回测"
 
 
 def test_iterate_final_backtest_appended(monkeypatch):

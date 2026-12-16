@@ -37,7 +37,13 @@ type Form = {
 
 function toForm(d: StrategyDetail): Form {
   return {
-    basic_filter: { ...d.basic_filter },
+    basic_filter: {
+      ...d.basic_filter,
+      boards: Array.isArray(d.basic_filter.boards) && d.basic_filter.boards.length
+        ? d.basic_filter.boards
+        : [...BOARD_OPTIONS],
+      enabled: d.basic_filter.enabled !== false,
+    },
     params: { ...(d.params_defaults ?? {}) } as Record<string, ParamValue>,
     stop_loss: d.stop_loss ?? null,
     take_profit: d.take_profit ?? null,
@@ -205,15 +211,31 @@ function BasicFilterSection({
     onChange({ ...value, boards: next.length ? next : [...BOARD_OPTIONS] })
   }
 
+  const filterEnabled = value.enabled !== false
   return (
     <>
       <div className="sect">基础过滤</div>
+      <div className="fld">
+        <label>启用基础过滤</label>
+        <div
+          className="switch"
+          data-on={String(filterEnabled)}
+          role="switch"
+          aria-checked={filterEnabled}
+          tabIndex={0}
+          onClick={() => onChange({ ...value, enabled: !filterEnabled })}
+          onKeyDown={(e) => {
+            if (e.key === ' ' || e.key === 'Enter') {
+              e.preventDefault()
+              onChange({ ...value, enabled: !filterEnabled })
+            }
+          }}
+        />
+      </div>
       <RangeRow label="价格" unit="元" min={num('price_min')} max={num('price_max')}
-        onMin={(v) => set('price_min', v)} onMax={(v) => set('price_max', v)} step="0.5" />
-      <RangeRow label="总市值" unit="亿" min={yi('market_cap_min')} max={yi('market_cap_max')}
-        onMin={(v) => set('market_cap_min', v, 1e8)} onMax={(v) => set('market_cap_max', v, 1e8)} step="10" />
+        onMin={(v) => set('price_min', v)} onMax={(v) => set('price_max', v)} step="1" />
       <RangeRow label="流通市值" unit="亿" min={yi('float_cap_min')} max={yi('float_cap_max')}
-        onMin={(v) => set('float_cap_min', v, 1e8)} onMax={(v) => set('float_cap_max', v, 1e8)} step="10" />
+        onMin={(v) => set('float_cap_min', v, 1e8)} onMax={(v) => set('float_cap_max', v, 1e8)} step="5" />
       <RangeRow label="成交额" unit="亿" min={yi('amount_min')} max={yi('amount_max')}
         onMin={(v) => set('amount_min', v, 1e8)} onMax={(v) => set('amount_max', v, 1e8)} step="0.5" />
       <RangeRow label="换手率" unit="%" min={num('turnover_min')} max={num('turnover_max')}
@@ -234,21 +256,14 @@ function BasicFilterSection({
         </div>
       </div>
       <div className="fld">
-        <label>排除 ST</label>
-        <div
-          className="switch"
-          data-on={String(Boolean(value.exclude_st))}
-          role="switch"
-          aria-checked={Boolean(value.exclude_st)}
-          tabIndex={0}
+        <label>ST</label>
+        <button
+          type="button"
+          className="btn"
           onClick={() => onChange({ ...value, exclude_st: !value.exclude_st })}
-          onKeyDown={(e) => {
-            if (e.key === ' ' || e.key === 'Enter') {
-              e.preventDefault()
-              onChange({ ...value, exclude_st: !value.exclude_st })
-            }
-          }}
-        />
+        >
+          {value.exclude_st ? '排除 ST' : '包含 ST'}
+        </button>
       </div>
     </>
   )

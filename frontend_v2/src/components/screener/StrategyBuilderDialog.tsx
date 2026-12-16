@@ -294,15 +294,32 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
   const [iterateEnabled, setIterateEnabled] = useState(false)
   const [iterateRounds, setIterateRounds] = useState<AiIterateRound[]>([])
   const [iterateDraftId, setIterateDraftId] = useState('')
+  const [decomposing, setDecomposing] = useState(false)
+  const [repairing, setRepairing] = useState(false)
+  // 生成前的需求拆解结果 (入场/离场信号、矛盾点、可编辑的新提示词)
+  const [plan, setPlan] = useState<{
+    key: string
+    entrySignals: string[]
+    exitSignals: string[]
+    conflicts: string[]
+    refinedPrompt: string
+  } | null>(null)
   const suppressPersistRef = useRef(false)
   // 迭代落盘的代码基准 (检测用户在编辑器是否改过, 见 handleSave)
   const iterateSavedCodeRef = useRef('')
+
+  const decomposeKey = useMemo(() => JSON.stringify({
+    name: name.trim(), description: description.trim(), direction, executionBackend, rules: rules.trim(),
+  }), [name, description, direction, executionBackend, rules])
+  // 表单改动后旧拆解立即失效, 必须重新拆解
+  const activePlan = plan && plan.key === decomposeKey ? plan : null
 
   const resetDraftState = useCallback(() => {
     setStep(1); setTab('ai'); setName(''); setDescription(''); setDirection('long')
     setExecutionBackend('auto_qmt'); setRules(''); setCode(''); setInstruction('')
     setPreviewTab('params'); setStrategyId(''); setSource('ai'); setValidated(false); setTestPassed(null); setError('')
     setIterateEnabled(false); setIterateRounds([]); setIterateDraftId('')
+    setPlan(null); setDecomposing(false); setRepairing(false)
     iterateSavedCodeRef.current = ''
   }, [])
 
@@ -354,6 +371,9 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
     if (!open || checkedAi) return
     api.strategyAiStatus().then(s => { setAiStatus(s); setCheckedAi(true) }).catch(() => setAiStatus({ configured: false }))
   }, [open, checkedAi])
+
+  // 打开对话框时清掉上次的拆解结果
+  useEffect(() => { if (open) { setPlan(null); setDecomposing(false); setRepairing(false) } }, [open])
 
   // 持久化
   const persist = useCallback(() => {
@@ -417,8 +437,56 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
       )
     })
 
-  // Step 1: 生成
-  const handleGenerate = async () => {
+  // Step 1 前置: 拆解用户目标 → 入场/离场信号 + 矛盾点 + 确认用提示词
+  const handleDecompose = async () => {
+    if (!name.trim() || !rules.trim()) return
+    if (!aiStatus?.configured) { setError('AI 未配置，请在设置页面配置接口密钥'); return }
+    setDecomposing(true); setError('')
+    try {
+      const res = await api.strategyAiDecompose({
+        name: name.trim(), description: description.trim(), direction,
+        execution_backend: executionBackend, rules: rules.trim(), basic_filter: defaultBF,
+      })
+      setPlan({
+        key: decomposeKey,
+        entrySignals: res.entry_signals ?? [],
+        exitSignals: res.exit_signals ?? [],
+        conflicts: res.conflicts ?? [],
+        refinedPrompt: res.refined_prompt ?? '',
+      })
+    } catch (e: any) {
+      const msg = friendlyStreamError(String(e?.message ?? ''))
+      setError(msg.includes('接口密钥') || msg.includes('api_key') ? 'AI 接口密钥未配置或无效' : (msg || '需求拆解失败'))
+    } finally { setDecomposing(false) }
+  }
+
+  // 修复拆解结果的矛盾点, 后端修复后会重新检测并返回最新 conflicts
+  const handleRepair = async () => {
+    if (!activePlan || repairing) return
+    if (!aiStatus?.configured) { setError('AI 未配置，请在设置页面配置接口密钥'); return }
+    setRepairing(true); setError('')
+    try {
+      const res = await api.strategyAiRepair({
+        name: name.trim(), description: description.trim(), direction,
+        execution_backend: executionBackend, rules: rules.trim(), basic_filter: defaultBF,
+        entry_signals: activePlan.entrySignals, exit_signals: activePlan.exitSignals,
+        refined_prompt: activePlan.refinedPrompt, conflicts: activePlan.conflicts,
+      })
+      setPlan({
+        key: decomposeKey,
+        entrySignals: res.entry_signals ?? [],
+        exitSignals: res.exit_signals ?? [],
+        conflicts: res.conflicts ?? [],
+        refinedPrompt: res.refined_prompt ?? activePlan.refinedPrompt,
+      })
+    } catch (e: any) {
+      const msg = friendlyStreamError(String(e?.message ?? ''))
+      setError(msg.includes('接口密钥') || msg.includes('api_key') ? 'AI 接口密钥未配置或无效' : (msg || '矛盾修复失败'))
+    } finally { setRepairing(false) }
+  }
+
+  // Step 1: 确认拆解后，用清晰的新提示词生成代码
+  const handleGenerate = async (refinedPrompt: string) => {
     if (!name.trim() || !rules.trim()) return
     if (!aiStatus?.configured) { setError('AI 未配置，请在设置页面配置接口密钥'); return }
     setLoading(true); setError(''); setCode(''); setValidated(false); setTestPassed(null); setIterateRounds([]); setIterateDraftId('')
@@ -427,7 +495,8 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
         // AI 迭代: 生成 → 回测 → 诊断 → 修改 闭环, 草稿已由后端落盘
         const result = await api.strategyAiIterate({
           name: name.trim(), description: description.trim(), direction,
-          execution_backend: executionBackend, rules: rules.trim(), max_rounds: 4,
+          execution_backend: executionBackend, rules: rules.trim(),
+          refined_prompt: refinedPrompt, max_rounds: 4,
         })
         setCode(result.final_code)
         iterateSavedCodeRef.current = result.final_code
@@ -447,7 +516,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
         const id = resolveStrategyId('ai')
         setStrategyId(id); setSource('ai'); setPreviewTab('code')
         let finalResult: any = null
-        for await (const evt of api.strategyBuildStream(1, { name: name.trim(), description: description.trim(), direction, execution_backend: executionBackend, rules: rules.trim(), strategy_id: id, basic_filter: defaultBF })) {
+        for await (const evt of api.strategyBuildStream(1, { name: name.trim(), description: description.trim(), direction, execution_backend: executionBackend, rules: rules.trim(), refined_prompt: refinedPrompt, strategy_id: id, basic_filter: defaultBF })) {
           if (evt.type === 'delta') {
             setCode(prev => prev + evt.content)
           } else if (evt.type === 'error') {
@@ -457,7 +526,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
           }
         }
         if (!finalResult) throw new Error('AI 未返回策略结果')
-        if (!finalResult.valid) { setError(finalResult.error ?? '生成失败'); return }
+        if (!finalResult.valid) { if (finalResult.code) setCode(finalResult.code); setError(finalResult.error ?? '生成失败'); return }
         setCode(finalResult.code); setStep(2); setValidated(true)
         setTestPassed(finalResult.smoke ? Boolean(finalResult.smoke.ok) : null)
         // 实跑没过但静态校验通过: 生成期回炉几轮还是跑不通, 当场说清楚,
@@ -494,7 +563,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
         }
       }
       if (!finalResult) throw new Error('AI 未返回策略结果')
-      if (!finalResult.valid) { setError(finalResult.error ?? '修改失败'); return }
+      if (!finalResult.valid) { if (finalResult.code) setCode(finalResult.code); setError(finalResult.error ?? '修改失败'); return }
       setCode(finalResult.code); setInstruction(''); setValidated(true)
       setTestPassed(finalResult.smoke ? Boolean(finalResult.smoke.ok) : null)
       if (finalResult.smoke && !finalResult.smoke.ok) {
@@ -646,7 +715,7 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
             {tab === 'ai' ? (
               <div className="flex items-center gap-2 text-[11px]">
                 <Sparkles className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-                <span className="text-amber-400/80">步骤 1 描述策略规则 → 步骤 2 预览代码 → 保存</span>
+                <span className="text-amber-400/80">步骤 1 描述规则并确认拆解 → 步骤 2 预览代码 → 保存</span>
                 <a href="https://gitee.com/opush_1/hamuna-quant-platform/blob/master/backend/app/strategy/prompts/strategy-guide.md"
                    target="_blank" rel="noopener noreferrer"
                    className="inline-flex items-center gap-1 text-accent/70 hover:text-accent transition-colors">
@@ -722,11 +791,71 @@ export function StrategyBuilderDialog({ open, onClose, onSavedId, mode = 'create
                 {iterateEnabled && (
                   <div className="text-[10px] text-muted/60 leading-relaxed">开启后 AI 会先回测再诊断修改，最多迭代 4 轮，耗时更长；结果保存为草稿，仍需你点「保存策略」加入策略池。</div>
                 )}
+                {activePlan && (
+                  <div className="rounded-xl border border-amber-400/25 bg-amber-400/[0.03] px-4 py-3 space-y-3">
+                    <div className="grid grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <div className="text-[10px] text-emerald-400 uppercase tracking-wider">入场信号</div>
+                        {activePlan.entrySignals.length > 0 ? (
+                          <ul className="space-y-1">
+                            {activePlan.entrySignals.map((s, i) => (
+                              <li key={i} className="text-[11px] text-secondary leading-relaxed break-words">· {s}</li>
+                            ))}
+                          </ul>
+                        ) : <div className="text-[11px] text-muted">—</div>}
+                      </div>
+                      <div className="space-y-1">
+                        <div className="text-[10px] text-danger uppercase tracking-wider">离场信号</div>
+                        {activePlan.exitSignals.length > 0 ? (
+                          <ul className="space-y-1">
+                            {activePlan.exitSignals.map((s, i) => (
+                              <li key={i} className="text-[11px] text-secondary leading-relaxed break-words">· {s}</li>
+                            ))}
+                          </ul>
+                        ) : <div className="text-[11px] text-muted">—</div>}
+                      </div>
+                    </div>
+                    {activePlan.conflicts.length > 0 ? (
+                      <div className="rounded-lg border border-danger/25 bg-danger/5 px-3 py-2 space-y-1">
+                        <div className="flex items-center gap-1 text-[10px] text-danger">
+                          <AlertTriangle className="h-3 w-3" />矛盾点
+                          <button
+                            type="button"
+                            onClick={() => { void handleRepair() }}
+                            disabled={repairing || decomposing || loading}
+                            className="ctl ctl-sm ctl-btn ml-auto px-1.5 text-[10px]"
+                          >
+                            {repairing ? '修复中...' : '修复矛盾点'}
+                          </button>
+                        </div>
+                        <ul className="space-y-1">
+                          {activePlan.conflicts.map((c, i) => (
+                            <li key={i} className="text-[11px] text-danger/90 leading-relaxed break-words">· {c}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    ) : (
+                      <div className="rounded-lg border border-emerald-400/25 bg-emerald-400/5 px-3 py-2 text-[10px] text-emerald-400">
+                        未发现矛盾点
+                      </div>
+                    )}
+                    <div className="space-y-1">
+                      <div className="text-[10px] text-muted/50 uppercase tracking-wider">确认提示词</div>
+                      <textarea
+                        value={activePlan.refinedPrompt}
+                        onChange={e => setPlan(p => p ? { ...p, refinedPrompt: e.target.value } : p)}
+                        className="ctl-textarea ctl-textarea-sm w-full h-28 bg-base border-0 ring-1 ring-border/30 text-[11px] leading-relaxed focus:ring-2 focus:ring-accent/30"
+                      />
+                    </div>
+                  </div>
+                )}
                 {error && <div className="text-[11px] text-danger bg-danger/10 border border-danger/20 rounded-lg px-3 py-2">{error}</div>}
-                <button onClick={handleGenerate} disabled={loading || !name.trim() || !rules.trim()}
+                <button
+                  onClick={activePlan ? () => { void handleGenerate(activePlan.refinedPrompt) } : () => { void handleDecompose() }}
+                  disabled={decomposing || repairing || loading || !name.trim() || !rules.trim() || (activePlan != null && !activePlan.refinedPrompt.trim())}
                   className="ctl ctl-lg ctl-btn w-full bg-gradient-to-r from-amber-500/20 to-amber-500/10 border-amber-400/30 text-amber-400 flex items-center justify-center gap-2 hover:from-amber-500/30 hover:to-amber-500/20 disabled:opacity-40 transition-all">
-                  {loading ? <Loader2 className="h-[16px] w-[16px] animate-spin" /> : <Sparkles className="h-[16px] w-[16px]" />}
-                  {loading ? (iterateEnabled ? 'AI 迭代中...' : 'AI 生成中...') : code ? '重新生成' : (iterateEnabled ? 'AI 迭代生成' : 'AI 生成策略')}
+                  {decomposing ? <Loader2 className="h-[16px] w-[16px] animate-spin" /> : loading ? <Loader2 className="h-[16px] w-[16px] animate-spin" /> : <Sparkles className="h-[16px] w-[16px]" />}
+                  {decomposing ? 'AI 拆解中...' : loading ? (iterateEnabled ? 'AI 迭代中...' : 'AI 生成中...') : activePlan ? (iterateEnabled ? '确认并迭代生成' : '确认并生成策略') : code ? '重新生成' : (iterateEnabled ? 'AI 迭代生成' : 'AI 生成策略')}
                 </button>
               </>
             ) : (

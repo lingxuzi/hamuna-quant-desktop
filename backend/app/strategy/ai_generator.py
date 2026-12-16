@@ -6,23 +6,28 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib
+import json
 import logging
 import math
 import re
 import sys
 import types
+from collections import OrderedDict
 from pathlib import Path
 
+from app.config import settings
 from app.indicators.pipeline import ENRICHED_COLUMNS
+from app.strategy import custom_signals
 from app.strategy.ai_spec_check import AI_SPEC_ERROR_PREFIX, validate_ai_strategy_spec
-from app.strategy.column_guard import check_strategy_source
+from app.strategy.column_guard import _registered_signal_columns, check_strategy_source
+from app.strategy.feature_deps import collect_referenced_columns
 from app.strategy.matrix_api_check import (
     API_ERROR_PREFIX,
     api_error_message,
     check_matrix_api_calls,
 )
-from app.strategy.feature_deps import collect_referenced_columns
 from app.strategy.scoring import VIRTUAL_SCORING_DEPENDENCIES
 
 logger = logging.getLogger(__name__)
@@ -492,11 +497,54 @@ def _minute_export_problem(code: str) -> str | None:
     return None
 
 
+# 生成链路要求同一策略重复生成得到同一代码; 部分推理网关即便 temperature=0
+# 也不稳定, 因此按「完整提示词 + 模型/供应商」缓存原始输出。
+# ponytail: 进程内 LRU (64 条)。上限是重启/多 worker 后缓存不共享;
+# 需要跨进程确定性时, 换服务端固定 seed 或把该缓存落到 data/ 下。
+_LLM_CACHE_MAX = 64
+_LLM_CACHE: OrderedDict[str, str] = OrderedDict()
+
+
+def _llm_cache_key(messages: list[dict]) -> str:
+    from app.services import ai_provider
+
+    try:
+        model = ai_provider.current_ai_model()
+        provider = ai_provider.current_ai_provider()
+        base_url = ai_provider.secrets_store.get_ai_config(
+            "ai_base_url", settings.ai_base_url
+        )
+    except Exception:  # noqa: BLE001 — 无法读取配置时仅按消息区分
+        model = provider = base_url = ""
+    payload = json.dumps(
+        {"messages": messages, "model": model, "provider": provider, "base_url": base_url},
+        ensure_ascii=False, sort_keys=True,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _llm_cache_get(key: str) -> str | None:
+    value = _LLM_CACHE.get(key)
+    if value is not None:
+        _LLM_CACHE.move_to_end(key)
+    return value
+
+
+def _llm_cache_put(key: str, value: str) -> None:
+    _LLM_CACHE[key] = value
+    _LLM_CACHE.move_to_end(key)
+    while len(_LLM_CACHE) > _LLM_CACHE_MAX:
+        _LLM_CACHE.popitem(last=False)
+
+
 class AIStrategyGenerator:
     """AI 策略生成器"""
 
-    def __init__(self, *, execution_backend: str | None = None) -> None:
+    def __init__(
+        self, *, execution_backend: str | None = None, data_dir: Path | None = None
+    ) -> None:
         self._guide_cache: str | None = None
+        self._data_dir = data_dir if data_dir is not None else settings.data_dir
         # AI 生成的策略一律要求导得进 QMT —— 用户拿到的代码要能直接回测 → 导出 →
         # 上 QMT 实盘。python_history_legacy 在 QMT 侧没有等价物, 生成出来只能
         # 停在回测, 所以整条生成链路不再提供。白名单恒生效。
@@ -523,7 +571,23 @@ class AIStrategyGenerator:
                     "当前安装包不完整, 请重新安装或升级到最新版本"
                 )
             self._guide_cache = path.read_text(encoding="utf-8")
-        return self._guide_cache
+        columns = self._signal_columns()
+        catalog = "\n".join(f"- `{column}`" for column in columns)
+        return self._guide_cache + "\n\n## 当前可用信号\n\n" + (
+            catalog or "当前信号库为空，ENTRY_SIGNALS 和 EXIT_SIGNALS 应设为 []。"
+        )
+
+    def _signal_columns(self) -> list[str]:
+        columns = set(_registered_signal_columns(self._data_dir))
+        try:
+            signals = custom_signals.load_all(self._data_dir)
+            columns.update(custom_signals.build_intraday_expressions(signals))
+        except Exception as exc:  # noqa: BLE001 — 盘中信号注册表不可用时不影响日线生成
+            logger.debug("ai_generator: 盘中信号注册表不可用: %s", exc)
+        return sorted(
+            column for column in columns
+            if column.startswith(("signal_", "csg_", "csgi_"))
+        )
 
     async def generate(self, user_prompt: str) -> dict:
         """根据用户描述生成策略代码
@@ -544,16 +608,25 @@ class AIStrategyGenerator:
         from app.services.ai_provider import stream_ai_text
 
         guide = self._get_guide()
+        messages = [
+            {"role": "system", "content": _SYSTEM_PREFIX + guide},
+            {"role": "user", "content": user_prompt},
+        ]
+        key = _llm_cache_key(messages)
+        cached = _llm_cache_get(key)
+        if cached is not None:
+            yield cached
+            return
+        chunks: list[str] = []
         async for chunk in stream_ai_text(
-            [
-                {"role": "system", "content": _SYSTEM_PREFIX + guide},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.3,
+            messages,
+            temperature=0.0,
             # None = 不传上限: 策略代码较长, 推理模型思考 token 计入预算会截断代码
             max_tokens=None,
         ):
+            chunks.append(chunk)
             yield chunk
+        _llm_cache_put(key, "".join(chunks))
 
     def validate_code(self, code: str) -> dict:
         code = self._extract_code_block(code)
@@ -619,7 +692,8 @@ class AIStrategyGenerator:
             }
 
         try:
-            self._validate_source_columns(code, meta)
+            self._validate_signals(code, backend)
+            self._validate_source_columns(code, meta, self._data_dir)
         except ValueError as e:
             return {
                 "code": code,
@@ -689,6 +763,7 @@ class AIStrategyGenerator:
             _HISTORY_ENTRYPOINT_ERROR,
         } or error.startswith((
             "META.params", "META.scoring", "生成结果执行后端", "分钟策略 META.timeframes",
+            "ENTRY_SIGNALS", "EXIT_SIGNALS",
             # filter() 一个列都没引用 = 选全市场: 交回模型写出真正的选股条件。
             _EMPTY_FILTER_ERROR,
             # 矩阵 API 参数名不合法 (臆造参数): 交回模型按真实签名改一遍。
@@ -706,11 +781,49 @@ class AIStrategyGenerator:
             AI_SPEC_ERROR_PREFIX,
         ))
 
+    def _validate_signals(self, code: str, execution_backend: str) -> None:
+        """ENTRY_SIGNALS/EXIT_SIGNALS 只能引用当前可用信号 (polars 尤其要拦)。
+
+        静态列校验放行 csg_/csgi_ 前缀, 但 ENTRY_SIGNALS 里的拼错/旧名信号列
+        会在 QMT 导出或实跑时才暴露; 这里按文末信号清单前置拦截。
+        """
+        tree = ast.parse(code)
+        columns = set(self._signal_columns())
+        allowed = columns | {
+            column.removeprefix("signal_")
+            for column in columns if column.startswith("signal_")
+        }
+        unknown: set[str] = set()
+        for name in ("ENTRY_SIGNALS", "EXIT_SIGNALS"):
+            found = _top_level_assignment(tree, name)
+            if found is None or found[1] is None:
+                continue
+            try:
+                signals = ast.literal_eval(found[1])
+            except (SyntaxError, ValueError) as exc:
+                raise ValueError(f"{name} 必须为信号 ID 的字面量列表") from exc
+            if not isinstance(signals, (list, tuple)) or any(
+                not isinstance(signal, str) or not signal for signal in signals
+            ):
+                raise ValueError(f"{name} 必须为信号 ID 的列表，无匹配项可用 []")
+            if execution_backend == "polars_expr":
+                unknown.update(set(signals) - allowed)
+        # 分钟后端的 csgi_ 由自定义信号动态注册; 未注册的占位名在草稿期仍允许
+        # 通过, 由 _qmt_export_problem 的导出校验兜底。
+        if unknown:
+            raise ValueError(
+                "ENTRY_SIGNALS/EXIT_SIGNALS 引用了信号库中不可用的信号: "
+                f"{sorted(unknown)}。请使用文末「当前可用信号」里的信号列名，"
+                "无匹配项设为 []。"
+            )
+
     @staticmethod
-    def _validate_source_columns(code: str, meta: dict) -> None:
+    def _validate_source_columns(
+        code: str, meta: dict, data_dir: Path | None = None
+    ) -> None:
         """静态校验引用的列与后端匹配 (生成期与保存期共用)。"""
         backend = _strategy_execution_backend(ast.parse(code), meta)
-        problems = check_strategy_source(code, backend, meta)
+        problems = check_strategy_source(code, backend, meta, data_dir=data_dir)
         if problems:
             raise ValueError(_SOURCE_CHECK_ERROR_PREFIX + "; ".join(problems))
 
@@ -785,14 +898,14 @@ class AIStrategyGenerator:
             if not isinstance(name, str) or not name:
                 raise ValueError(
                     "META.scoring 字段名必须是非空字符串; "
-                    '正确形状是扁平的 {"字段名": 权重}, 例如 {"ma20_bias": 0.6, "vol_ratio_5d": 0.4}'
+                    '正确形状是扁平的 {"字段名": 权重}, 例如 {"amount": 1.0}；字段按策略规则选择，不要默认追高评分'
                 )
             if isinstance(weight, bool) or not isinstance(weight, (int, float)) \
                     or not math.isfinite(float(weight)) or weight < 0:
                 raise ValueError(
                     f"META.scoring[{name!r}] 权重必须是非负有限数值; "
                     '正确形状是扁平的 {"字段名": 权重} (不要嵌套 features/weights), '
-                    '例如 {"ma20_bias": 0.6, "vol_ratio_5d": 0.4}'
+                    '例如 {"amount": 1.0}'
                 )
         total_weight = sum(float(weight) for weight in scoring.values())
         if not math.isclose(total_weight, 1.0, rel_tol=0.0, abs_tol=1e-6):
@@ -857,9 +970,27 @@ class AIStrategyGenerator:
         # 跨日算子、缺 LOOKBACK_DAYS、导出闸门判不过。漏 .over 与无限记忆算子
         # 换到矩阵还是同一个错 (矩阵里对应 valid_shift / valid_rolling_*),
         # 挪后端只会让模型把同一个错误换个写法, 必须原地改表达式。
-        if backend not in self._allowed_backends or cross_day_blocked or needs_lookback or export_blocked:
+        # 用户显式锁定 polars_expr 时不能擅自换后端, 否则 validate_code 必报
+        # 「执行后端必须保持为 polars_expr」; 此时让模型原地改成已注册信号组合。
+        if (
+            self._execution_backend != "polars_expr"
+            and (backend not in self._allowed_backends or cross_day_blocked
+                 or needs_lookback or export_blocked)
+        ):
             backend = "matrix_native"
-        if backend == "matrix_native":
+        elif self._execution_backend == "polars_expr" and (
+            cross_day_blocked or needs_lookback or export_blocked
+        ):
+            backend = "polars_expr"
+        if self._execution_backend == "polars_expr" and (
+            cross_day_blocked or needs_lookback or export_blocked
+        ):
+            entrypoint_requirement = (
+                '保留 EXECUTION_BACKEND = "polars_expr" 与 filter()，'
+                "把过滤逻辑改成只引用文末「当前可用信号」里的已注册信号列，"
+                "并把所用信号写入 ENTRY_SIGNALS（最多 8 个），不得保留自算条件"
+            )
+        elif backend == "matrix_native":
             verb = "保留" if original_backend == "matrix_native" else "改为"
             # 只写「定义 MATRIX_STRATEGY」时, 模型常把 polars 版代码原样留着、
             # 只把常量改成 matrix_native, 于是撞「找不到 Matrix 策略入口」。
@@ -904,18 +1035,42 @@ class AIStrategyGenerator:
                 "补上模块顶层 LOOKBACK_DAYS = <用到的最大滚动窗口>；"
                 '所有跨日算子必须带 .over("symbol")'
             )
+        elif error.startswith(_EMPTY_FILTER_ERROR):
+            if self._execution_backend == "polars_expr":
+                entrypoint_requirement = (
+                    '保留 EXECUTION_BACKEND = "polars_expr" 与 filter()，写出真正的选股条件：'
+                    "只能使用 ENTRY_SIGNALS 中声明的信号列，信号必须来自文末「当前可用信号」，"
+                    "同步写入 ENTRY_SIGNALS（最多 8 个）；"
+                    '返回信号列的布尔表达式（如 pl.col("signal_limit_up").fill_null(False)），'
+                    "不得返回 pl.lit(True)、不得保留 TODO/NotImplementedError。"
+                    "若规则必须自算均线/量比等且清单里没有对应信号，改写为 matrix_native + MATRIX_STRATEGY"
+                )
+            else:
+                entrypoint_requirement = (
+                    "保留原执行后端，把入口函数改成真正的选股条件："
+                    "polars_expr 的 filter() 必须引用 ENTRY_SIGNALS 中已注册的信号列，"
+                    "不得返回 pl.lit(True) 或保留 TODO/NotImplementedError；"
+                    "matrix_native 在 compute_signals 中实现规则"
+                )
         else:
-            entrypoint_requirement = (
-                "保留原执行后端，并定义对应的 filter() 或 filter_history()"
-            )
+            if self._execution_backend == "polars_expr":
+                entrypoint_requirement = (
+                    '保留原执行后端（polars_expr），保留 EXECUTION_BACKEND = "polars_expr" 与 filter()，'
+                    "把过滤条件改写成只引用文末「当前可用信号」里的信号列，"
+                    "并把这些信号列写入 ENTRY_SIGNALS（最多 8 个）"
+                )
+            else:
+                entrypoint_requirement = (
+                    "保留原执行后端，并定义对应的入口函数 (polars_expr 定义 filter()，"
+                    "matrix_native 定义 MATRIX_STRATEGY，minute_filter 定义 filter_minute_history())"
+                )
         # 模型常把评分写成 {"features": {...}} / {"weights": {...}}; 只说
         # 「权重必须是非负数值」它未必知道该展平成什么, 这里直接给目标形状。
         scoring_requirement = ""
         if error.startswith("META.scoring"):
             scoring_requirement = (
                 '\nMETA.scoring 必须直接写成扁平字典 {"字段名": 权重}，例如 '
-                '{"ma20_bias": 0.6, "vol_ratio_5d": 0.4}；'
-                '不要写成 {"features": {...}} 或 {"weights": {...}}。'
+                '{"amount": 1.0}；不要写成 {"features": {...}} 或 {"weights": {...}}。'
             )
         prompt = f"""上一次生成的策略代码未通过{context}。
 
@@ -935,15 +1090,21 @@ META = {{...}}，{entrypoint_requirement}。{scoring_requirement}只输出完整
         """Call the configured AI provider and return generated strategy code."""
         from app.services.ai_provider import generate_ai_text
 
+        messages = [
+            {"role": "system", "content": _SYSTEM_PREFIX + guide},
+            {"role": "user", "content": user_prompt},
+        ]
+        key = _llm_cache_key(messages)
+        cached = _llm_cache_get(key)
+        if cached is not None:
+            return self._extract_code_block(cached)
         content = await generate_ai_text(
-            [
-                {"role": "system", "content": _SYSTEM_PREFIX + guide},
-                {"role": "user", "content": user_prompt},
-            ],
-            temperature=0.3,
+            messages,
+            temperature=0.0,
             # None = 不传上限: 策略代码较长, 推理模型思考 token 计入预算会截断代码
             max_tokens=None,
         )
+        _llm_cache_put(key, content)
         return self._extract_code_block(content)
 
     @staticmethod

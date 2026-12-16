@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import logging
+from pathlib import Path
 
 from app.indicators.pipeline import ENRICHED_COLUMNS, ENRICHED_STORAGE_COLS
 from app.strategy.feature_deps import collect_referenced_columns
@@ -52,16 +53,22 @@ _MINUTE_COLUMNS = frozenset({
 })
 
 
-def _registered_signal_columns() -> frozenset[str]:
+def _registered_signal_columns(data_dir: Path | None = None) -> frozenset[str]:
     """当前真实注册的信号列名 (内置种子 + 用户自定义)。
 
     注册表未就绪时返回空集 → 所有 signal_* 都被判为不存在。这是有意的
     fail-closed: 宁可让生成期报错重写, 也不放行一个运行期才炸的拼写。
     """
     try:
-        from app.indicators.pipeline import _get_custom_signal_exprs
+        from app.config import settings
+        from app.strategy.custom_signals import _dir, build_expressions, load_all
 
-        registered = set(_get_custom_signal_exprs())
+        target = data_dir if data_dir is not None else settings.data_dir
+        registered = {
+            column
+            for column in build_expressions(load_all(target))
+            if column.startswith(("signal_", "csg_"))
+        }
     except Exception as exc:  # noqa: BLE001 — 注册表不可用时按空集处理
         logger.debug("column_guard: 信号注册表不可用: %s", exc)
         registered = set()
@@ -73,7 +80,8 @@ def _registered_signal_columns() -> frozenset[str]:
         from app.strategy.custom_signals import _dir
         from app.strategy.signal_seeds import SEED_SIGNALS, SEED_VERSION
 
-        marker = _dir(settings.data_dir) / f".seeded_v{SEED_VERSION}"
+        target = data_dir if data_dir is not None else settings.data_dir
+        marker = _dir(target) / f".seeded_v{SEED_VERSION}"
         if not marker.exists():
             registered.update(
                 str(sig["column"]) for sig in SEED_SIGNALS if sig.get("column")
@@ -244,7 +252,9 @@ def _declared_lookback(tree: ast.Module, meta: dict) -> int | None:
     return max(values) if values else None
 
 
-def check_strategy_source(code: str, backend: str, meta: dict | None = None) -> list[str]:
+def check_strategy_source(
+    code: str, backend: str, meta: dict | None = None, *, data_dir: Path | None = None
+) -> list[str]:
     """静态检查策略源码; 返回问题描述列表 (空 = 通过)。"""
     meta = meta or {}
     if backend == "matrix_native":
@@ -264,7 +274,7 @@ def check_strategy_source(code: str, backend: str, meta: dict | None = None) -> 
     # 文件里写了 alias 也不代表这一列存在, 不能按「策略自造列」放行。
     local = set() if backend == "polars_expr" else _local_columns(tree)
     allowed = _allowed_columns(backend, meta)
-    registered_signals = _registered_signal_columns()
+    registered_signals = _registered_signal_columns(data_dir)
     # 自定义信号前缀按后端区分: 日线用 csg_*, 分钟用 csgi_*。混用会在运行期
     # 才炸 (日线帧没有 csgi_、分钟帧没有 csg_), 生成/保存期提前拦。
     signal_prefixes = ("csgi_",) if backend == "minute_filter" else ("csg_",)

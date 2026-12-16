@@ -5,8 +5,9 @@
  * 只给 lite 能导出 QMT 的后端（见 lib/qmt.ts）：polars_expr / matrix_native。
  * python_history_legacy 与 minute_filter 导出的脚本 QMT 跑不动，不在这里出现。
  *
- * `basic_filter` 段与 EditorPage 的旧骨架同一份默认值（价格 3~200、成交额 5000 万、
- * 排除 ST 与次新）。用户要改就在策略设置里改，不在这里再开一套输入。
+ * `basic_filter` 段与 frontend_v2 的默认基础参数同一份默认值（价格 5~200、
+ * 流通市值 30~1500 亿、换手率 ≥1%、排除 ST、沪深主板/创业板/科创板）。
+ * 用户要改就在设置页的默认基础参数里改，这里只负责填进骨架。
  */
 import type { ExecutionBackend } from './api'
 import {
@@ -152,7 +153,7 @@ export function isPristineTemplate(code: string): boolean {
 }
 
 const BASIC_FILTER_LINE =
-  /^\s*"(price_min|price_max|market_cap_min|market_cap_max|float_cap_min|float_cap_max|amount_min|amount_max|turnover_min|turnover_max|exclude_st|exclude_new_days)":.*$/gm
+  /^\s*"(price_min|price_max|market_cap_min|market_cap_max|float_cap_min|float_cap_max|amount_min|amount_max|turnover_min|turnover_max|exclude_st|exclude_new_days|boards)":.*$/gm
 
 function normalize(code: string): string {
   // 模板字面量保留了源文件的 CRLF, 而运行时填进去的行是 LF —— 先统一换行,

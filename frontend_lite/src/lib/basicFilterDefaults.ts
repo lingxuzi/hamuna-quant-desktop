@@ -1,15 +1,13 @@
 /**
  * 新建策略的默认基础过滤参数。
  *
- * 与完整版的「默认基础参数」同一套语义: 内置一份兜底, 用户在设置里改过的
- * 存在 localStorage (`lite-default-basic-filter`), 读取时合并覆盖内置值。
- * lite 目前没有这套设置 UI, 但键和形状先对齐完整版, 以后补界面不用改数据。
+ * 与完整版 frontend_v2 的「默认基础参数」同一套形状、默认值、存储键与 Python
+ * 字面量 (renderBasicFilterPy): 内置一份兜底, 用户在设置里改过的直接以对象
+ * 存在 localStorage (`default-strategy-basic-filter`), 读取时合并覆盖内置值。
  */
 export interface DefaultStrategyBasicFilter {
   price_min: number | null
   price_max: number | null
-  market_cap_min: number | null
-  market_cap_max: number | null
   float_cap_min: number | null
   float_cap_max: number | null
   amount_min: number | null
@@ -17,25 +15,25 @@ export interface DefaultStrategyBasicFilter {
   turnover_min: number | null
   turnover_max: number | null
   exclude_st: boolean
-  exclude_new_days: number
+  boards: string[]
 }
+
+export const ALL_BOARDS = ['沪主板', '深主板', '创业板', '科创板', '北交所'] as const
 
 export const BUILTIN_DEFAULT_BASIC_FILTER: DefaultStrategyBasicFilter = {
-  price_min: 3,
+  price_min: 5,
   price_max: 200,
-  market_cap_min: null,
-  market_cap_max: null,
-  float_cap_min: null,
-  float_cap_max: null,
-  amount_min: 50_000_000,
+  float_cap_min: 30e8,
+  float_cap_max: 1500e8,
+  amount_min: null,
   amount_max: null,
-  turnover_min: null,
+  turnover_min: 1,
   turnover_max: null,
   exclude_st: true,
-  exclude_new_days: 30,
+  boards: ['沪主板', '深主板', '创业板', '科创板'],
 }
 
-const STORAGE_KEY = 'lite-default-basic-filter'
+const STORAGE_KEY = 'default-strategy-basic-filter'
 
 export function saveDefaultBasicFilter(bf: DefaultStrategyBasicFilter): void {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(bf))
@@ -59,21 +57,20 @@ function py(value: number | null | boolean): string {
   return String(value)
 }
 
-/** 生成 META 里 basic_filter 的缩进块内容 (不含外层大括号) */
+/**
+ * 生成 META 里 basic_filter 的缩进块内容 (不含外层大括号)。
+ * 逐字对齐 frontend_v2 StrategyBuilderDialog.renderBasicFilterPy:
+ * 固定补 market_cap_min: None 与 exclude_new_days: 30。
+ */
 export function basicFilterPython(bf: DefaultStrategyBasicFilter): string {
-  const line = (k: string, v: number | null | boolean) => `        ${JSON.stringify(k)}: ${py(v)},`
+  const boards = bf.boards?.length ? bf.boards : [...ALL_BOARDS]
   return [
-    line('price_min', bf.price_min),
-    line('price_max', bf.price_max),
-    line('market_cap_min', bf.market_cap_min),
-    line('market_cap_max', bf.market_cap_max),
-    line('float_cap_min', bf.float_cap_min),
-    line('float_cap_max', bf.float_cap_max),
-    line('amount_min', bf.amount_min),
-    line('amount_max', bf.amount_max),
-    line('turnover_min', bf.turnover_min),
-    line('turnover_max', bf.turnover_max),
-    line('exclude_st', bf.exclude_st),
-    line('exclude_new_days', bf.exclude_new_days),
+    `        "price_min": ${py(bf.price_min)}, "price_max": ${py(bf.price_max)},`,
+    `        "market_cap_min": None,`,
+    `        "float_cap_min": ${py(bf.float_cap_min)}, "float_cap_max": ${py(bf.float_cap_max)},`,
+    `        "amount_min": ${py(bf.amount_min)}, "amount_max": ${py(bf.amount_max)},`,
+    `        "turnover_min": ${py(bf.turnover_min)}, "turnover_max": ${py(bf.turnover_max)},`,
+    `        "exclude_st": ${py(bf.exclude_st)}, "exclude_new_days": 30,`,
+    `        "boards": [${boards.map((b) => `"${b}"`).join(', ')}],`,
   ].join('\n')
 }

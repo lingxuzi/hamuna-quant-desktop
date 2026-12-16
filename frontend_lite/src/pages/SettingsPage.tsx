@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { TopBar } from '../components/TopBar'
 import { api, ApiError } from '../lib/api'
 import { BasicFilterForm } from '../components/BasicFilterForm'
@@ -43,12 +43,48 @@ export function SettingsPage() {
   })
 
   // 默认基础参数: 新建策略骨架里的 META.basic_filter 用它 (存在本地, 不进后端)
+  const qc = useQueryClient()
   const [bf, setBf] = useState(() => loadDefaultBasicFilter())
   const [bfMsg, setBfMsg] = useState('')
+  const [applying, setApplying] = useState('')
+  // 一键应用只动 basic_filter，不碰各策略已调的 params/风控；与完整版同一条 PATCH 通道
+  const strategiesQ = useQuery({
+    queryKey: ['strategies'],
+    queryFn: () => api.strategies('stock', '1d'),
+    staleTime: 30_000,
+  })
+  const strategyCount = strategiesQ.data?.strategies.length ?? 0
 
   const saveBf = () => {
     saveDefaultBasicFilter(bf)
     setBfMsg('已保存，之后新建的策略会带上这些参数')
+  }
+  const applyAll = async () => {
+    const ids = (strategiesQ.data?.strategies ?? []).map((s) => s.id)
+    if (!ids.length) return
+    if (!window.confirm(`覆盖全部 ${ids.length} 个股票策略的基础参数？（只动基础过滤，不影响其他配置）`)) return
+    setBfMsg('')
+    setApplying(`应用中 0/${ids.length}`)
+    let failed = 0
+    const CHUNK = 8
+    for (let i = 0; i < ids.length; i += CHUNK) {
+      const res = await Promise.allSettled(
+        ids.slice(i, i + CHUNK).map((id) =>
+          api.strategyPatchConfig(id, { basic_filter: { ...bf } }),
+        ),
+      )
+      failed += res.filter((r) => r.status === 'rejected').length
+      setApplying(`应用中 ${Math.min(i + CHUNK, ids.length)}/${ids.length}`)
+    }
+    saveDefaultBasicFilter(bf)
+    void qc.invalidateQueries({ queryKey: ['strategies'] })
+    void qc.invalidateQueries({ queryKey: ['screenerStrategies'] })
+    setApplying('')
+    setBfMsg(
+      failed === 0
+        ? `已应用到全部 ${ids.length} 个策略并保存为默认配置`
+        : `已应用 ${ids.length - failed}/${ids.length} 个策略（${failed} 个失败），并保存为默认配置`,
+    )
   }
   const resetBf = () => {
     const next = { ...BUILTIN_DEFAULT_BASIC_FILTER }
@@ -154,11 +190,18 @@ export function SettingsPage() {
             </div>
           )}
           <div className="acts">
-            <button className="btn primary" onClick={saveBf}>
+            <button className="btn primary" onClick={saveBf} disabled={!!applying}>
               保存
             </button>
-            <button className="btn" onClick={resetBf}>
+            <button className="btn" onClick={resetBf} disabled={!!applying}>
               恢复默认
+            </button>
+            <button
+              className="btn"
+              onClick={applyAll}
+              disabled={!strategyCount || !!applying}
+            >
+              {applying || `一键应用到全部策略（${strategyCount}）`}
             </button>
           </div>
           <div className="hint" style={{ padding: '0 16px 16px' }}>

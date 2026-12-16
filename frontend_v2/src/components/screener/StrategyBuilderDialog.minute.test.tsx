@@ -11,6 +11,8 @@ vi.mock('@/lib/api', () => ({
   friendlyStreamError: (message: string) => message,
   api: {
     strategyAiStatus: vi.fn(async () => ({ configured: true })),
+    strategyAiDecompose: vi.fn(),
+    strategyAiRepair: vi.fn(),
     strategyBuildStream: vi.fn(),
     strategyAiIterate: vi.fn(),
   },
@@ -27,6 +29,9 @@ beforeEach(() => {
   container = document.createElement('div')
   document.body.appendChild(container)
   root = createRoot(container)
+  vi.mocked(api.strategyAiDecompose).mockResolvedValue({
+    entry_signals: ['涨幅达到2%'], exit_signals: ['止损'], refined_prompt: '拆解后的清晰提示词', conflicts: [],
+  })
   vi.mocked(api.strategyBuildStream).mockImplementation(async function* () {
     yield { type: 'result', valid: true, code: minuteCode, meta: {}, error: null }
   })
@@ -71,7 +76,11 @@ it('sends the minute backend for generation and subsequent edits', async () => {
   await click('一分钟策略')
   expect(container.querySelector('button[aria-pressed="true"]')?.textContent).toContain('一分钟策略')
   await click('AI 生成策略')
-  expect(api.strategyBuildStream).toHaveBeenCalledWith(1, expect.objectContaining({ execution_backend: 'minute_filter' }))
+  expect(api.strategyAiDecompose).toHaveBeenCalledWith(expect.objectContaining({ execution_backend: 'minute_filter' }))
+  await click('确认并生成策略')
+  expect(api.strategyBuildStream).toHaveBeenCalledWith(1, expect.objectContaining({
+    execution_backend: 'minute_filter', refined_prompt: '拆解后的清晰提示词',
+  }))
 
   const instruction = container.querySelector('input[placeholder^="调整策略逻辑"]') as HTMLInputElement
   input(instruction, '涨幅改成3%')
@@ -90,7 +99,10 @@ it('passes the selected backend through automatic iteration', async () => {
   await click('一分钟策略')
   await click('AI 迭代（')
   await click('AI 迭代生成')
-  expect(api.strategyAiIterate).toHaveBeenCalledWith(expect.objectContaining({ execution_backend: 'minute_filter' }))
+  await click('确认并迭代生成')
+  expect(api.strategyAiIterate).toHaveBeenCalledWith(expect.objectContaining({
+    execution_backend: 'minute_filter', refined_prompt: '拆解后的清晰提示词',
+  }))
 })
 
 it('switches unchanged templates while preserving edited custom code', async () => {
@@ -116,6 +128,7 @@ it('restores old minute drafts without a backend field', async () => {
   await render(false)
   await render()
   await click('重新生成')
+  await click('确认并生成策略')
   expect(api.strategyBuildStream).toHaveBeenCalledWith(1, expect.objectContaining({ execution_backend: 'minute_filter' }))
 })
 
@@ -127,9 +140,38 @@ it('shows a failed generation and keeps the chosen backend for retry', async () 
   await render()
   await click('一分钟策略')
   await click('AI 生成策略')
+  await click('确认并生成策略')
   expect(container.textContent).toContain('分钟生成失败')
   expect(container.querySelector('button[aria-pressed="true"]')?.textContent).toContain('一分钟策略')
   expect(storage.strategyDraft.get(null)?.rules).toContain('2%')
+})
+
+it('repairs conflicts and shows the rechecked result', async () => {
+  vi.mocked(api.strategyAiDecompose).mockResolvedValue({
+    entry_signals: ['16日均线上穿66日均线'],
+    exit_signals: ['跌破120日均线'],
+    refined_prompt: '旧提示词',
+    conflicts: ['买入信号成立时可能同时满足卖出条件'],
+  })
+  vi.mocked(api.strategyAiRepair).mockResolvedValue({
+    entry_signals: ['16日均线上穿66日均线'],
+    exit_signals: ['持仓后跌破120日均线'],
+    refined_prompt: '买入当日若已跌破120日均线则不买入',
+    conflicts: [],
+  })
+  seed()
+  await render()
+  await click('AI 生成策略')
+  expect(container.textContent).toContain('买入信号成立时可能同时满足卖出条件')
+  await click('修复矛盾点')
+  expect(api.strategyAiRepair).toHaveBeenCalledWith(expect.objectContaining({
+    refined_prompt: '旧提示词',
+    conflicts: ['买入信号成立时可能同时满足卖出条件'],
+    execution_backend: 'auto_qmt',
+  }))
+  expect(container.textContent).toContain('未发现矛盾点')
+  const promptBox = [...container.querySelectorAll('textarea')].find(t => (t as HTMLTextAreaElement).value.includes('买入当日')) as HTMLTextAreaElement
+  expect(promptBox).toBeTruthy()
 })
 
 it('keeps manual minute authoring available when AI is not configured', async () => {

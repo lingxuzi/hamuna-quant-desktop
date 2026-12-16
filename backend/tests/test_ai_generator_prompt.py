@@ -136,3 +136,11 @@ async def test_generate_only_repairs_structural_output_once(monkeypatch):
     assert calls == 2
     assert result["valid"] is False
     assert "找不到 META 字典" in result["error"]
+
+
+def test_guide_does_not_bake_in_chasing_scoring_or_tight_stop_defaults():
+    """回归: 模板默认值会被模型照抄; 不能把追高评分/紧止损写成所有策略的默认。"""
+    guide = AIStrategyGenerator()._get_guide()
+    assert '"ma20_bias": 0.6' not in guide
+    assert "STOP_LOSS = -0.05" not in guide
+    assert "追高" in guide

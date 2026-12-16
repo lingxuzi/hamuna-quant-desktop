@@ -15,31 +15,117 @@ import {
 } from '../lib/api'
 import { pct, rawPct, fixed, int, tone } from '../lib/format'
 import { isQmtExportable } from '../lib/qmt'
-import { backtestTask, buildOverrides, startBacktest } from '../lib/strategyTasks'
+import {
+  backtestTask,
+  buildOverrides,
+  defaultStrategyParams,
+  normalizeOverrides,
+  startBacktest,
+} from '../lib/strategyTasks'
 import { recallStrategyResult, rememberStrategyResult } from '../lib/backtestResults'
 import { SweepDialog } from './SweepDialog'
 
 /** 后端 delete_strategy 允许删除的源 (strategy.py:1498)。内置种子不在其中。 */
 const DELETABLE_SOURCES = new Set(['custom', 'ai', 'composite'])
 
-// 用本地日期而非 toISOString：容器 UTC 会把东八区的「今天」算成昨天
-function today(): string {
-  const d = new Date()
-  const p = (n: number) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+// 全系统北京时间口径：容器 UTC、浏览器不在东八区时不能直接用本地日期
+function cnToday(): string {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Shanghai',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(new Date())
+  const get = (t: string) => parts.find((p) => p.type === t)?.value ?? ''
+  return `${get('year')}-${get('month')}-${get('day')}`
 }
 
-/** 回测默认取 10 年。写死年份会随时间推移越来越短，所以按当天倒推。
- *
- *  从 `today` 字符串反推而不是再调一次 `new Date()`：两次取「今天」跨过午夜
- *  会算出不同的日子，起止日期不再是整 10 年。 */
-function tenYearsAgo(todayStr: string): string {
-  const [y, m, d] = todayStr.split('-')
-  return `${Number(y) - 10}-${m}-${d}`
+/** 按自然月前后推, 月末对齐到目标月最后一天 (同 frontend_v2 cnAddMonths) */
+function addMonths(date: string, months: number): string {
+  const [y, m, d] = date.split('-').map(Number)
+  const first = new Date(Date.UTC(y, m - 1 + months, 1))
+  const lastDay = new Date(
+    Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0),
+  ).getUTCDate()
+  const dt = new Date(
+    Date.UTC(first.getUTCFullYear(), first.getUTCMonth(), Math.min(d, lastDay)),
+  )
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())}`
 }
 
-const TODAY = today()
-const DEFAULT_START = tenYearsAgo(TODAY)
+const TODAY = cnToday()
+const THREE_MONTHS_AGO = addMonths(TODAY, -3)
+
+// 回测配置持久化键与形状对齐 frontend_v2 storage.strategyBacktestLast
+const BACKTEST_LAST_KEY = 'strategy-backtest-last'
+
+type SavedBacktestConfig = {
+  selectedStrategy?: string | null
+  symbols?: string
+  assetType?: 'stock' | 'etf'
+  start?: string
+  end?: string
+  matching?: 'close_t' | 'open_t+1'
+  entryFill?: 'close_t' | 'open_t+1'
+  exitFill?: 'close_t' | 'open_t+1' | 'signal_next_minute'
+  fees?: string
+  stampTax?: string
+  slippage?: string
+  maxPositions?: string
+  maxExposure?: string
+  initialCapital?: string
+  positionSizing?: 'equal' | 'score_weight' | 'policy'
+  positionPolicyId?: string
+  positionPolicyParams?: Record<string, number | boolean | string>
+  mode?: 'position' | 'full'
+  holdingDays?: string
+  minuteFill?: boolean
+  regimeStates?: string[]
+  regimeMinScore?: number | ''
+  params?: Record<string, unknown>
+  overrides?: Record<string, unknown>
+  strategyConfigSignature?: string
+}
+
+function loadSavedBacktestConfig(): SavedBacktestConfig | null {
+  try {
+    const raw = localStorage.getItem(BACKTEST_LAST_KEY)
+    return raw ? (JSON.parse(raw) as SavedBacktestConfig) : null
+  } catch {
+    return null
+  }
+}
+
+/** 与 frontend_v2 strategyBacktestConfigSignature 同口径, 策略配置变了就重载参数 */
+function configSignature(s: StrategyDetail): string {
+  return JSON.stringify({
+    execution_backend: s.execution_backend,
+    basic_filter: s.basic_filter,
+    params: s.params,
+    params_defaults: s.params_defaults,
+    scoring: s.scoring,
+    scoring_directions: s.scoring_directions,
+    entry_signals: s.entry_signals,
+    exit_signals: s.exit_signals,
+    overlay_filter: s.overlay_filter ?? [],
+    stop_loss: s.stop_loss,
+    take_profit: s.take_profit,
+    trailing_stop: s.trailing_stop,
+    trailing_take_profit_activate: s.trailing_take_profit_activate,
+    trailing_take_profit_drawdown: s.trailing_take_profit_drawdown,
+    max_hold_days: s.max_hold_days,
+  })
+}
+
+/** 市场环境枚举/颜色与 frontend_v2 api.ts REGIME_STATE_* 对齐 */
+const REGIME_STATES = [
+  { id: 'strong', label: '强势', color: '#ef4444', text: '#0a0a0b' },
+  { id: 'lean_strong', label: '偏强', color: '#f97316', text: '#0a0a0b' },
+  { id: 'range', label: '震荡', color: '#6b7280', text: '#ffffff' },
+  { id: 'lean_weak', label: '偏弱', color: '#2C5F4A', text: '#ffffff' },
+  { id: 'weak', label: '弱势', color: '#10b981', text: '#0a0a0b' },
+] as const
 
 export function WorkbenchPage({ embedded = false, onSwitch }: {
   embedded?: boolean
@@ -66,11 +152,43 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
   }, [justSaved])
 
   const [filter, setFilter] = useState('')
-  const [start, setStart] = useState(DEFAULT_START)
-  const [end, setEnd] = useState(TODAY)
-  const [maxPositions, setMaxPositions] = useState(10)
-  const [capital, setCapital] = useState(1_000_000)
-  const [params, setParams] = useState<Record<string, number | string | boolean>>({})
+  // 回测参数: 字段、默认值、单位换算与持久化键全部对齐 frontend_v2 StrategyBacktest
+  const [savedCfg] = useState<SavedBacktestConfig | null>(() => loadSavedBacktestConfig())
+  const [symbols, setSymbols] = useState(savedCfg?.symbols ?? '')
+  const [assetType, setAssetType] = useState<'stock' | 'etf'>(savedCfg?.assetType ?? 'stock')
+  const [start, setStart] = useState(savedCfg?.start ?? THREE_MONTHS_AGO)
+  const [end, setEnd] = useState(savedCfg?.end ?? TODAY)
+  const [matching] = useState<'close_t' | 'open_t+1'>(savedCfg?.matching ?? 'open_t+1')
+  const [entryFill, setEntryFill] = useState<'close_t' | 'open_t+1'>(
+    savedCfg?.entryFill ?? savedCfg?.matching ?? 'open_t+1',
+  )
+  const [exitFill, setExitFill] = useState<'close_t' | 'open_t+1' | 'signal_next_minute'>(
+    savedCfg ? (savedCfg.exitFill ?? savedCfg.matching ?? 'close_t') : 'open_t+1',
+  )
+  const [fees, setFees] = useState(savedCfg?.fees ?? '2')
+  const [stampTax, setStampTax] = useState(savedCfg?.stampTax ?? '1')
+  const [slippage, setSlippage] = useState(savedCfg?.slippage ?? '5')
+  const [maxPositions, setMaxPositions] = useState(savedCfg?.maxPositions ?? '10')
+  const [maxExposure, setMaxExposure] = useState(savedCfg?.maxExposure ?? '100')
+  const [initialCapital, setInitialCapital] = useState(savedCfg?.initialCapital ?? '1000000')
+  const [positionSizing, setPositionSizing] = useState<'equal' | 'score_weight' | 'policy'>(
+    savedCfg?.positionSizing ?? 'equal',
+  )
+  const [positionPolicyId, setPositionPolicyId] = useState(savedCfg?.positionPolicyId ?? '')
+  const [positionPolicyParams, setPositionPolicyParams] = useState<
+    Record<string, number | boolean | string>
+  >(savedCfg?.positionPolicyParams ?? {})
+  const [simMode, setSimMode] = useState<'position' | 'full'>(savedCfg?.mode ?? 'position')
+  const [holdingDays, setHoldingDays] = useState(savedCfg?.holdingDays ?? '5')
+  const [highGranularity, setHighGranularity] = useState(savedCfg?.minuteFill ?? false)
+  const [regimeStates, setRegimeStates] = useState<string[]>(savedCfg?.regimeStates ?? [])
+  const [regimeMinScore, setRegimeMinScore] = useState<number | ''>(
+    savedCfg?.regimeMinScore ?? '',
+  )
+  const [strategyParams, setStrategyParams] = useState<Record<string, unknown>>(
+    savedCfg?.params ?? {},
+  )
+  const [overrides, setOverrides] = useState<Record<string, unknown>>(savedCfg?.overrides ?? {})
   const [error, setError] = useState('')
   const [sweepMode, setSweepMode] = useState<'robust' | 'walkforward' | null>(null)
   const [evidenceOpen, setEvidenceOpen] = useState(false)
@@ -85,9 +203,21 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
   const taskResult = task?.result ?? null
 
   const strategiesQ = useQuery({
-    queryKey: ['strategies'],
-    queryFn: () => api.strategies('stock', '1d'),
+    queryKey: ['strategies', assetType],
+    queryFn: () => api.strategies(assetType, '1d'),
     staleTime: 30_000,
+  })
+  const capsQ = useQuery({
+    queryKey: ['capabilities'],
+    queryFn: api.capabilities,
+    staleTime: 60_000,
+  })
+  const hasMinuteBatch = Boolean(capsQ.data?.capabilities?.['kline.minute.batch'])
+  const positionPoliciesQ = useQuery({
+    queryKey: ['positionPolicies'],
+    queryFn: api.positionPolicyList,
+    staleTime: 60_000,
+    enabled: positionSizing === 'policy',
   })
 
   // 只留能导 QMT 的 —— 跑完导不出去的策略在 lite 里没有意义
@@ -163,20 +293,151 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
 
   const running = Boolean(task?.isPending)
 
-  const run = () => {
+  const selectedSignature = selected ? configSignature(selected) : ''
+  // 策略切换/配置变化: 恢复同一策略已存的参数与 overrides; 否则回到策略默认值
+  useEffect(() => {
+    if (!selected) return
+    const same =
+      savedCfg?.selectedStrategy === selected.id &&
+      (savedCfg.assetType ?? 'stock') === assetType &&
+      savedCfg.strategyConfigSignature === selectedSignature &&
+      (savedCfg.params || savedCfg.overrides)
+    if (same) {
+      setStrategyParams({ ...defaultStrategyParams(selected), ...(savedCfg.params ?? {}) })
+      setOverrides(normalizeOverrides(selected, savedCfg.overrides ?? buildOverrides(selected)))
+    } else {
+      setStrategyParams(defaultStrategyParams(selected))
+      setOverrides(buildOverrides(selected))
+    }
+    // 只在策略或配置签名变化时重载, 不覆盖用户当前编辑
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected?.id, selectedSignature, assetType])
+
+  const isMinuteStrategy = selected?.execution_backend === 'minute_filter'
+  const effectiveExitSignals =
+    (overrides.exit_signals as string[] | undefined) ??
+    selected?.exit_signals ??
+    []
+  const minuteTriggerSignals = selected?.minute_exit_trigger_supported_signals ?? []
+  const minuteExitTriggerSupported =
+    effectiveExitSignals.length > 0 &&
+    effectiveExitSignals.every((sig) => minuteTriggerSignals.includes(sig))
+  const targetPositionPct =
+    Number(maxPositions) > 0 ? Number(maxExposure) / Number(maxPositions) : 0
+
+  // 分钟成交开关: 与 frontend_v2 toggleMinuteFill 同口径 (能力门控 + 关闭时清退分钟卖出)
+  const toggleMinuteFill = () => {
+    if (!hasMinuteBatch || isMinuteStrategy) return
+    if (highGranularity && exitFill === 'signal_next_minute') setExitFill('close_t')
+    setHighGranularity((v) => !v)
+  }
+  useEffect(() => {
+    if (highGranularity && minuteExitTriggerSupported && !isMinuteStrategy) return
+    if (exitFill === 'signal_next_minute') setExitFill('close_t')
+  }, [exitFill, highGranularity, minuteExitTriggerSupported, isMinuteStrategy])
+
+  // 配置一变就落盘 (键/形状对齐 frontend_v2 strategy-backtest-last)
+  useEffect(() => {
+    const payload: SavedBacktestConfig = {
+      selectedStrategy: selected?.id ?? null,
+      symbols,
+      assetType,
+      start,
+      end,
+      matching,
+      entryFill,
+      exitFill,
+      fees,
+      stampTax,
+      slippage,
+      maxPositions,
+      maxExposure,
+      initialCapital,
+      positionSizing,
+      positionPolicyId,
+      positionPolicyParams,
+      mode: simMode,
+      holdingDays,
+      minuteFill: isMinuteStrategy ? false : highGranularity,
+      regimeStates,
+      regimeMinScore,
+      params: strategyParams,
+      overrides,
+      strategyConfigSignature: selected ? selectedSignature : undefined,
+    }
+    try {
+      localStorage.setItem(BACKTEST_LAST_KEY, JSON.stringify(payload))
+    } catch {
+      /* 配额满不影响回测 */
+    }
+  }, [
+    selected?.id,
+    selectedSignature,
+    symbols,
+    assetType,
+    start,
+    end,
+    matching,
+    entryFill,
+    exitFill,
+    fees,
+    stampTax,
+    slippage,
+    maxPositions,
+    maxExposure,
+    initialCapital,
+    positionSizing,
+    positionPolicyId,
+    positionPolicyParams,
+    simMode,
+    holdingDays,
+    highGranularity,
+    isMinuteStrategy,
+    regimeStates,
+    regimeMinScore,
+    strategyParams,
+    overrides,
+  ])
+
+  const run = (force = false) => {
     if (!selected) return
     setError('')
     runStrategyRef.current = selected.id
+    const requestOverrides = normalizeOverrides(selected, overrides)
     startBacktest({
       strategy_id: selected.id,
-      start,
-      end,
-      max_positions: maxPositions,
-      initial_capital: capital,
+      asset_type: assetType,
+      symbols: symbols ? symbols.split(',').map((v) => v.trim()).filter(Boolean) : null,
+      start: start || null,
+      end: end || undefined,
+      matching,
+      entry_fill: entryFill,
+      exit_fill: exitFill,
+      commission_pct: Number(fees) / 10000,
+      stamp_tax_pct: Number(stampTax) / 1000,
+      slippage_bps: Number(slippage),
+      max_positions: Number(maxPositions),
+      max_exposure_pct: Number(maxExposure) / 100,
+      initial_capital: Number(initialCapital),
+      position_sizing: positionSizing,
+      ...(positionSizing === 'policy' && positionPolicyId
+        ? { position_policy: positionPolicyId, position_policy_params: positionPolicyParams }
+        : {}),
       // 未覆盖的参数固定为策略当前值，basic_filter / 信号 / 风控一并带入，
       // 否则跑的是被剥光配置的裸策略，和编辑器里那份对不上
-      params: Object.keys(params).length ? params : (selected.params_defaults as Record<string, unknown>),
-      overrides: buildOverrides(selected),
+      params: { ...defaultStrategyParams(selected), ...strategyParams },
+      overrides: requestOverrides,
+      mode: simMode,
+      holding_days: Number(holdingDays) || 5,
+      minute_fill: isMinuteStrategy ? false : highGranularity,
+      regime_filter:
+        regimeStates.length > 0 || regimeMinScore !== ''
+          ? {
+              ...(regimeStates.length > 0 ? { states: regimeStates } : {}),
+              ...(regimeMinScore !== '' ? { min_score: Number(regimeMinScore) } : {}),
+            }
+          : null,
+      force,
     })
   }
 
@@ -185,9 +446,9 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
     setError('')
     try {
       const blob = await api.strategyQmtExport(selected.id, {
-        amount: Math.round(capital / Math.max(maxPositions, 1)),
-        maxPositions,
-        entryFill: 'open_t+1',
+        amount: Math.round(Number(initialCapital) / Math.max(Number(maxPositions), 1)),
+        maxPositions: Number(maxPositions),
+        entryFill: entryFill === 'close_t' ? 'close_t' : 'open_t+1',
         universe: '沪深A股',
         accountId: '',
         liveTrade: false,
@@ -206,7 +467,8 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
       await api.strategyDelete(selected.id)
       // 删掉的正是当前选中项: 先清选中, 列表刷新后会自动落到第一项
       setSelectedId(null)
-      setParams({})
+      setStrategyParams({})
+      setOverrides({})
       backtestTask.clear()
       void qc.invalidateQueries({ queryKey: ['strategies'] })
     } catch (e) {
@@ -217,8 +479,11 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
   // 换策略: 只清参数覆盖, 不清结果 —— 结果按策略各存各的 (见上面的 effect),
   // 切回来拿回自己那份, 不会拿 A 的结果配 B 的标题。
   const pick = (s: StrategyDetail) => {
+    if (s.id !== selected?.id) {
+      setStrategyParams({})
+      setOverrides({})
+    }
     setSelectedId(s.id)
-    setParams({})
     setError('')
     backtestTask.clear()
   }
@@ -348,6 +613,24 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
           </div>
 
           <div className="params">
+            <div className="sect">回测范围</div>
+            <div className="fld">
+              <label>资产类型</label>
+              <select
+                className="input"
+                value={assetType}
+                onChange={(e) => {
+                  const next = e.target.value as 'stock' | 'etf'
+                  if (next === assetType) return
+                  setAssetType(next)
+                  setSelectedId(null)
+                  setSymbols('')
+                }}
+              >
+                <option value="stock">股票</option>
+                <option value="etf">ETF</option>
+              </select>
+            </div>
             <div className="fld">
               <label>起始日期</label>
               <input className="input" type="date" value={start} onChange={(e) => setStart(e.target.value)} />
@@ -357,27 +640,344 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
               <input className="input" type="date" value={end} onChange={(e) => setEnd(e.target.value)} />
             </div>
             <div className="fld">
-              <label>初始资金</label>
+              <label>股票池</label>
               <input
                 className="input"
-                type="number"
-                min={10_000}
-                step={100_000}
-                value={capital}
-                onChange={(e) => setCapital(Number(e.target.value) || 0)}
+                style={{ width: 150 }}
+                value={symbols}
+                onChange={(e) => setSymbols(e.target.value)}
+                placeholder="全市场（留空）"
+                title="逗号分隔的代码，留空 = 全市场"
               />
+            </div>
+
+            <div className="divider" />
+            <div className="sect">成交方式</div>
+            <div className="fld">
+              <label>建仓口径</label>
+              {isMinuteStrategy ? (
+                <input className="input" disabled value="信号分钟收盘" />
+              ) : (
+                <select
+                  className="input"
+                  value={entryFill}
+                  onChange={(e) => setEntryFill(e.target.value as 'close_t' | 'open_t+1')}
+                >
+                  <option value="open_t+1">次日开盘（推荐）</option>
+                  <option value="close_t">信号日收盘</option>
+                </select>
+              )}
             </div>
             <div className="fld">
-              <label>最大持仓</label>
+              <label>清仓口径</label>
+              <select
+                className="input"
+                value={exitFill}
+                onChange={(e) =>
+                  setExitFill(e.target.value as 'close_t' | 'open_t+1' | 'signal_next_minute')
+                }
+              >
+                <option value="close_t">信号日收盘（推荐）</option>
+                <option value="open_t+1">次日开盘</option>
+                {highGranularity && minuteExitTriggerSupported && !isMinuteStrategy && (
+                  <option value="signal_next_minute">信号触发卖出（内测）</option>
+                )}
+              </select>
+            </div>
+            {!isMinuteStrategy && (entryFill === 'close_t' || exitFill === 'close_t') && (
+              <div className="hint warn">信号日收盘仅适合收盘前已确认的信号</div>
+            )}
+            {exitFill === 'signal_next_minute' && (
+              <div className="hint">
+                分钟收盘确认卖出信号后，按下一分钟开盘成交；尾盘或分钟数据缺失时顺延到下一交易日开盘
+              </div>
+            )}
+
+            <div className="divider" />
+            <div className="sect">模拟模式</div>
+            <div className="fld">
+              <label>回测模式</label>
+              <select
+                className="input"
+                value={simMode}
+                onChange={(e) => setSimMode(e.target.value as 'position' | 'full')}
+              >
+                <option value="position">仓位模拟</option>
+                <option value="full">全量模拟</option>
+              </select>
+            </div>
+            {simMode === 'full' && (
+              <div className="fld stack">
+                <label>兜底上限</label>
+                <div className="chip-row">
+                  {(['1', '5', '10', '20'] as const).map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      aria-pressed={holdingDays === d}
+                      className={'chip' + (holdingDays === d ? ' on' : '')}
+                      onClick={() => setHoldingDays(d)}
+                    >
+                      {d}天
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div className="fld">
+              <label>分钟成交</label>
+              <div
+                className="switch"
+                data-on={String(highGranularity && hasMinuteBatch && !isMinuteStrategy)}
+                role="switch"
+                aria-checked={highGranularity && hasMinuteBatch && !isMinuteStrategy}
+                aria-disabled={!hasMinuteBatch || isMinuteStrategy}
+                tabIndex={0}
+                style={{ opacity: !hasMinuteBatch || isMinuteStrategy ? 0.45 : 1 }}
+                title={
+                  isMinuteStrategy
+                    ? '分钟策略固定按分钟成交'
+                    : hasMinuteBatch
+                      ? '分钟K成交价细化'
+                      : '服务端未开启分钟K批量数据'
+                }
+                onClick={toggleMinuteFill}
+                onKeyDown={(e) => {
+                  if (e.key === ' ' || e.key === 'Enter') {
+                    e.preventDefault()
+                    toggleMinuteFill()
+                  }
+                }}
+              />
+            </div>
+
+            {simMode === 'position' ? (
+              <>
+                <div className="divider" />
+                <div className="sect">资金与成本</div>
+                <div className="fld">
+                  <label>初始资金</label>
+                  <input
+                    className="input"
+                    type="number"
+                    value={initialCapital}
+                    onChange={(e) => setInitialCapital(e.target.value)}
+                  />
+                </div>
+                <div className="fld">
+                  <label>买入权重</label>
+                  <select
+                    className="input"
+                    value={positionSizing}
+                    onChange={(e) =>
+                      setPositionSizing(e.target.value as 'equal' | 'score_weight' | 'policy')
+                    }
+                  >
+                    <option value="equal">等权买入</option>
+                    <option value="score_weight">评分加权</option>
+                    <option value="policy">自定义策略</option>
+                  </select>
+                </div>
+                {positionSizing === 'policy' && (
+                  <>
+                    <div className="fld">
+                      <label>仓位策略</label>
+                      <select
+                        className="input"
+                        value={positionPolicyId}
+                        onChange={(e) => setPositionPolicyId(e.target.value)}
+                      >
+                        <option value="">选择…</option>
+                        {(positionPoliciesQ.data?.policies ?? []).map((p) => (
+                          <option key={p.id} value={p.id}>
+                            {p.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    {(positionPoliciesQ.data?.policies ?? [])
+                      .find((p) => p.id === positionPolicyId)
+                      ?.params.map((pd) => {
+                        const cur = positionPolicyParams[pd.id] ?? pd.default
+                        const setPolicyParam = (v: number | string | boolean) =>
+                          setPositionPolicyParams((prev) => ({ ...prev, [pd.id]: v }))
+                        if (pd.type === 'bool') {
+                          return (
+                            <div className="fld" key={pd.id}>
+                              <label>{pd.label || pd.id}</label>
+                              <div
+                                className="switch"
+                                data-on={String(Boolean(cur))}
+                                role="switch"
+                                aria-checked={Boolean(cur)}
+                                tabIndex={0}
+                                onClick={() => setPolicyParam(!cur)}
+                                onKeyDown={(e) => {
+                                  if (e.key === ' ' || e.key === 'Enter') {
+                                    e.preventDefault()
+                                    setPolicyParam(!cur)
+                                  }
+                                }}
+                              />
+                            </div>
+                          )
+                        }
+                        if (pd.type === 'select') {
+                          return (
+                            <div className="fld" key={pd.id}>
+                              <label>{pd.label || pd.id}</label>
+                              <select
+                                className="input"
+                                value={String(cur)}
+                                onChange={(e) => setPolicyParam(e.target.value)}
+                              >
+                                {(pd.options ?? []).map((o) => (
+                                  <option key={o} value={o}>{o}</option>
+                                ))}
+                              </select>
+                            </div>
+                          )
+                        }
+                        return (
+                          <div className="fld" key={pd.id}>
+                            <label>{pd.label || pd.id}</label>
+                            <input
+                              className="input"
+                              type={pd.type === 'string' ? 'text' : 'number'}
+                              step={pd.step ?? 'any'}
+                              value={String(cur)}
+                              onChange={(e) =>
+                                setPolicyParam(
+                                  pd.type === 'string' ? e.target.value : Number(e.target.value),
+                                )
+                              }
+                            />
+                          </div>
+                        )
+                      })}
+                  </>
+                )}
+                <div className="fld">
+                  <label>最大持仓</label>
+                  <input
+                    className="input"
+                    type="number"
+                    min={1}
+                    value={maxPositions}
+                    onChange={(e) => setMaxPositions(e.target.value)}
+                  />
+                </div>
+                <div className="fld">
+                  <label>最大总仓位(%)</label>
+                  <input
+                    className="input"
+                    type="number"
+                    min={0}
+                    max={100}
+                    value={maxExposure}
+                    onChange={(e) => setMaxExposure(e.target.value)}
+                  />
+                </div>
+                <div className="fld">
+                  <label>佣金 ‱</label>
+                  <input
+                    className="input"
+                    type="number"
+                    min={0}
+                    value={fees}
+                    onChange={(e) => setFees(e.target.value)}
+                  />
+                </div>
+                <div className="fld">
+                  <label>印花税 ‰</label>
+                  <input
+                    className="input"
+                    type="number"
+                    min={0}
+                    value={stampTax}
+                    onChange={(e) => setStampTax(e.target.value)}
+                  />
+                </div>
+                <div className="fld">
+                  <label>滑点 ‱</label>
+                  <input
+                    className="input"
+                    type="number"
+                    min={0}
+                    value={slippage}
+                    onChange={(e) => setSlippage(e.target.value)}
+                  />
+                </div>
+                <div className="hint">
+                  单票目标约{' '}
+                  {Number.isFinite(targetPositionPct) ? targetPositionPct.toFixed(1) : '—'}%。
+                  最大总仓位控制资金投入；剩余现金不是新增持仓名额，只有实际卖出成功才释放持仓数。
+                </div>
+              </>
+            ) : (
+              <div className="hint">
+                全量模拟：每日将策略选出的全部候选独立买入，不受资金/最大持仓数限制；
+                每笔仍按策略卖点、止损、移动止盈/止损和最长持仓执行。
+              </div>
+            )}
+
+            <div className="divider" />
+            <div className="sect">市场环境过滤</div>
+            <div className="fld stack">
+              <label>前一日环境</label>
+              <div className="chip-row">
+                {REGIME_STATES.map((st) => {
+                  const active = regimeStates.includes(st.id)
+                  return (
+                    <button
+                      key={st.id}
+                      type="button"
+                      aria-pressed={active}
+                      className={'chip' + (active ? ' on' : '')}
+                      style={
+                        active
+                          ? { backgroundColor: st.color, color: st.text, borderColor: 'transparent' }
+                          : undefined
+                      }
+                      onClick={() =>
+                        setRegimeStates((prev) =>
+                          active ? prev.filter((x) => x !== st.id) : [...prev, st.id],
+                        )
+                      }
+                    >
+                      {st.label}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+            <div className="fld">
+              <label>最低分</label>
               <input
                 className="input"
                 type="number"
-                min={1}
-                max={200}
-                value={maxPositions}
-                onChange={(e) => setMaxPositions(Math.max(1, Number(e.target.value) || 1))}
+                min={0}
+                max={100}
+                value={regimeMinScore}
+                placeholder="不限"
+                onChange={(e) =>
+                  setRegimeMinScore(e.target.value ? Number(e.target.value) : '')
+                }
               />
             </div>
+            {(regimeStates.length > 0 || regimeMinScore !== '') && (
+              <button
+                type="button"
+                className="link-btn"
+                style={{ alignSelf: 'flex-end' }}
+                onClick={() => {
+                  setRegimeStates([])
+                  setRegimeMinScore('')
+                }}
+              >
+                清除
+              </button>
+            )}
 
             {selected?.params?.length ? <div className="divider" /> : null}
             {selected?.params?.length ? <div className="sect">策略参数</div> : null}
@@ -385,8 +985,10 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
               <ParamField
                 key={p.id}
                 def={p}
-                value={params[p.id] ?? p.default}
-                onChange={(v) => setParams((prev) => ({ ...prev, [p.id]: v }))}
+                value={
+                  (strategyParams[p.id] ?? p.default) as number | string | boolean
+                }
+                onChange={(v) => setStrategyParams((prev) => ({ ...prev, [p.id]: v }))}
               />
             ))}
           </div>
@@ -397,9 +999,19 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
                 停止回测
               </button>
             ) : (
-              <button className="btn primary lg block" disabled={!selected} onClick={run}>
-                运行回测
-              </button>
+              <div className="act-pair">
+                <button className="btn primary" disabled={!selected} onClick={() => run()}>
+                  运行回测
+                </button>
+                <button
+                  className="btn"
+                  disabled={!selected}
+                  title="忽略同参数结果缓存（保留 5 分钟），强制重新计算"
+                  onClick={() => run(true)}
+                >
+                  强制重跑
+                </button>
+              </div>
             )}
             <div className="act-pair">
               <button className="btn" disabled={!selected || running} onClick={() => setSweepMode('robust')}>

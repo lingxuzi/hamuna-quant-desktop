@@ -10,6 +10,9 @@ vi.mock('@/lib/api', () => ({
   friendlyStreamError: (m: string) => m,
   api: {
     strategyAiStatus: vi.fn(async () => ({ configured: true })),
+    strategyAiDecompose: vi.fn(async () => ({
+      entry_signals: [], exit_signals: [], refined_prompt: '确认后的提示词', conflicts: [],
+    })),
     strategyBuildStream: vi.fn(),
     strategySaveCodeV2: vi.fn(),
   },
@@ -62,6 +65,7 @@ async function createAndSave(researchOnly: boolean) {
   fill(nameInput()!, '测试策略')
   fill(container.querySelector('textarea') as HTMLTextAreaElement, '收盘价站上均线')
   await click('AI 生成策略')
+  await click('确认并生成策略')
   await click('保存策略')
   await act(async () => { await new Promise(r => setTimeout(r, 50)) })
 }
@@ -81,6 +85,7 @@ it('保存失败后重开仍应恢复草稿 (不能误清)', async () => {
   fill(nameInput()!, '草稿名')
   fill(container.querySelector('textarea') as HTMLTextAreaElement, '收盘价站上均线')
   await click('AI 生成策略')
+  await click('确认并生成策略')
   await click('保存策略')
   await act(async () => { await new Promise(r => setTimeout(r, 50)) })
   await render(false)
@@ -117,6 +122,7 @@ it('保存请求途中刷新 (JS 上下文销毁) 后重开仍为空状态', asy
   fill(nameInput()!, '途中刷新')
   fill(container.querySelector('textarea') as HTMLTextAreaElement, '收盘价站上均线')
   await click('AI 生成策略')
+  await click('确认并生成策略')
   await click('保存策略')
   // pending 期间草稿必须已清, 否则刷新后必然复活
   expect(storage.strategyDraft.get(null)).toBeNull()

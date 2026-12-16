@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Modal } from '../components/Modal'
 import { Seg } from '../components/Seg'
 import { BasicFilterForm } from '../components/BasicFilterForm'
-import { deriveStrategyId, saveStrategyCode } from '../lib/strategySave'
+import { saveStrategyCode } from '../lib/strategySave'
 import {
   loadDefaultBasicFilter,
   type DefaultStrategyBasicFilter,
@@ -77,9 +77,31 @@ export function AiBuildDialog({
   const [smoke, setSmoke] = useState<{ ok?: boolean; hits?: number; as_of?: string } | null>(null)
   const [error, setError] = useState('')
   const [saving, setSaving] = useState(false)
-  // 中文名派生不出 ASCII slug, 兜底后缀只取一次 (与编辑器同一套)
-  const fallbackSuffix = useRef(`s${Date.now().toString(36).slice(-5)}`)
+  const [decomposing, setDecomposing] = useState(false)
+  const [repairing, setRepairing] = useState(false)
+  // 生成前的需求拆解结果 (入场/离场信号、矛盾点、可编辑的新提示词)
+  const [plan, setPlan] = useState<{
+    key: string
+    entrySignals: string[]
+    exitSignals: string[]
+    conflicts: string[]
+    refinedPrompt: string
+  } | null>(null)
+  const decomposeKey = useMemo(() => JSON.stringify({
+    name: name.trim(), description: description.trim(), direction, backend, rules: rules.trim(), bf,
+  }), [name, description, direction, backend, rules, bf])
+  // 表单改动后旧拆解立即失效, 必须重新拆解
+  const activePlan = plan && plan.key === decomposeKey ? plan : null
   const codeBox = useRef<HTMLPreElement>(null)
+  // 生成请求与保存必须用同一个 ID: 新建走 ai_<timestamp36>, 与 frontend_v2
+  // resolveStrategyId / slugId 同口径; 修改已有代码时沿用原 ID。
+  const genIdRef = useRef(strategyId)
+  const slugId = (prefix: 'ai' | 'custom') => `${prefix}_${Date.now().toString(36)}`
+  const resolveStrategyId = (target: 'ai' | 'custom') => {
+    if (initialCode && strategyId) return strategyId
+    if (strategyId && strategyId.startsWith(`${target}_`)) return strategyId
+    return slugId(target)
+  }
 
   useEffect(() => {
     if (!showTabs || tab !== 'custom') return
@@ -95,7 +117,74 @@ export function AiBuildDialog({
     if (el) el.scrollTop = el.scrollHeight
   }, [code])
 
-  const run = async (step: 1 | 2) => {
+  // 生成前置: 拆解用户目标 → 入场/离场信号 + 矛盾点 + 确认用提示词
+  const decompose = async () => {
+    if (!aiConfigured) {
+      setError('未配置 AI。请先到设置填写接口地址与模型。')
+      return
+    }
+    setDecomposing(true)
+    setError('')
+    try {
+      const res = await api.strategyAiDecompose({
+        name: name.trim() || 'AI 策略',
+        description: description.trim(),
+        direction,
+        execution_backend: backend,
+        rules: rules.trim(),
+        basic_filter: bf,
+      })
+      setPlan({
+        key: decomposeKey,
+        entrySignals: res.entry_signals ?? [],
+        exitSignals: res.exit_signals ?? [],
+        conflicts: res.conflicts ?? [],
+        refinedPrompt: res.refined_prompt ?? '',
+      })
+    } catch (e) {
+      setError(aiErrorText(e))
+    } finally {
+      setDecomposing(false)
+    }
+  }
+
+  // 修复拆解结果的矛盾点，后端修复后重新检测并返回最新 conflicts
+  const repair = async () => {
+    if (!activePlan || repairing) return
+    if (!aiConfigured) {
+      setError('未配置 AI。请先到设置填写接口地址与模型。')
+      return
+    }
+    setRepairing(true)
+    setError('')
+    try {
+      const res = await api.strategyAiRepair({
+        name: name.trim() || 'AI 策略',
+        description: description.trim(),
+        direction,
+        execution_backend: backend,
+        rules: rules.trim(),
+        basic_filter: bf,
+        entry_signals: activePlan.entrySignals,
+        exit_signals: activePlan.exitSignals,
+        refined_prompt: activePlan.refinedPrompt,
+        conflicts: activePlan.conflicts,
+      })
+      setPlan({
+        key: decomposeKey,
+        entrySignals: res.entry_signals ?? [],
+        exitSignals: res.exit_signals ?? [],
+        conflicts: res.conflicts ?? [],
+        refinedPrompt: res.refined_prompt ?? activePlan.refinedPrompt,
+      })
+    } catch (e) {
+      setError(aiErrorText(e))
+    } finally {
+      setRepairing(false)
+    }
+  }
+
+  const run = async (step: 1 | 2, refinedPrompt = '') => {
     setLoading(true)
     setError('')
     if (step === 1) {
@@ -105,22 +194,32 @@ export function AiBuildDialog({
     }
     try {
       let result: AiBuildResult | null = null
+      let sid = genIdRef.current
+      if (step === 1) {
+        const id = resolveStrategyId('ai')
+        genIdRef.current = id
+        sid = id
+      } else if (!sid) {
+        sid = resolveStrategyId('ai')
+        genIdRef.current = sid
+      }
       const stream =
         step === 1
           ? api.strategyBuildStream(1, {
-              name: name.trim() || 'AI 策略',
+              name: name.trim(),
               description: description.trim(),
               direction,
-              rules: rules.trim(),
-              strategy_id: strategyId,
               execution_backend: backend,
+              rules: rules.trim(),
+              refined_prompt: refinedPrompt,
+              strategy_id: sid,
               basic_filter: bf,
             })
-          : // step2 不传后端：后端会跟随现有代码，改代码不该顺手换执行引擎
-            api.strategyBuildStream(2, {
+          : api.strategyBuildStream(2, {
               current_code: code,
               instruction: instruction.trim(),
-              strategy_id: strategyId,
+              strategy_id: sid,
+              execution_backend: backend,
             })
       let draft = step === 1 ? '' : code
       for await (const evt of stream) {
@@ -135,6 +234,7 @@ export function AiBuildDialog({
       }
       if (!result) throw new Error('AI 没有返回结果，请重试。')
       if (!result.valid) {
+        if (result.code) setCode(result.code)
         setError(result.error || result.smoke?.message || '生成结果未通过校验。')
         return
       }
@@ -162,7 +262,7 @@ export function AiBuildDialog({
     const body = isAi ? code : customCode
     if (!body.trim()) return
     const nm = name.trim() || '未命名策略'
-    const id = deriveStrategyId(nm, isAi, fallbackSuffix.current)
+    const id = isAi ? (genIdRef.current || resolveStrategyId('ai')) : resolveStrategyId('custom')
     setSaving(true)
     setError('')
     try {
@@ -197,7 +297,7 @@ export function AiBuildDialog({
   const canGenerate =
     !loading &&
     aiConfigured &&
-    (step === 2 ? Boolean(instruction.trim()) : Boolean(rules.trim() || description.trim()))
+    (step === 2 ? Boolean(instruction.trim()) : Boolean(name.trim() && rules.trim()))
 
   return (
     <Modal
@@ -246,8 +346,18 @@ export function AiBuildDialog({
               </button>
             </>
           ) : step === 1 ? (
-            <button className="btn primary" disabled={!canGenerate || saving} onClick={() => run(1)}>
-              {loading ? '生成中…' : '生成策略'}
+            <button
+              className="btn primary"
+              disabled={
+                loading || decomposing || repairing || saving || !aiConfigured ||
+                (activePlan ? !activePlan.refinedPrompt.trim() : !canGenerate)
+              }
+              onClick={() => {
+                if (activePlan) void run(1, activePlan.refinedPrompt)
+                else void decompose()
+              }}
+            >
+              {decomposing ? '拆解中…' : loading ? '生成中…' : activePlan ? '确认并生成' : '拆解需求'}
             </button>
           ) : (
             <>
@@ -350,7 +460,7 @@ export function AiBuildDialog({
               />
             </div>
             <div className="hint">
-              从骨架改起：名字/ID 进编辑器后会自动按名称生成；保存前会走同一条校验链。
+              从骨架改起：ID 在保存时生成；保存前会走同一条校验链。
             </div>
           </>
         ) : step === 1 ? (
@@ -428,6 +538,58 @@ export function AiBuildDialog({
                 }
               />
             </div>
+
+            {activePlan && (
+              <div className="ai-plan">
+                <div className="ai-plan-grid">
+                  <div>
+                    <div className="ai-plan-sect entry">入场信号</div>
+                    {activePlan.entrySignals.length > 0 ? (
+                      <ul className="ai-plan-list">
+                        {activePlan.entrySignals.map((s, i) => <li key={i}>{s}</li>)}
+                      </ul>
+                    ) : <div className="dim">—</div>}
+                  </div>
+                  <div>
+                    <div className="ai-plan-sect exit">离场信号</div>
+                    {activePlan.exitSignals.length > 0 ? (
+                      <ul className="ai-plan-list">
+                        {activePlan.exitSignals.map((s, i) => <li key={i}>{s}</li>)}
+                      </ul>
+                    ) : <div className="dim">—</div>}
+                  </div>
+                </div>
+                {activePlan.conflicts.length > 0 ? (
+                  <div className="ai-plan-conflicts">
+                    <div className="ai-plan-conflicts-head">
+                      <span className="ai-plan-sect">矛盾点</span>
+                      <button
+                        type="button"
+                        className="btn sm"
+                        onClick={() => { void repair() }}
+                        disabled={repairing || decomposing || loading}
+                      >
+                        {repairing ? '修复中…' : '修复矛盾点'}
+                      </button>
+                    </div>
+                    <ul className="ai-plan-list">
+                      {activePlan.conflicts.map((c, i) => <li key={i}>{c}</li>)}
+                    </ul>
+                  </div>
+                ) : (
+                  <div className="ai-plan-conflicts ok">未发现矛盾点</div>
+                )}
+                <div className="fld col">
+                  <label>确认提示词</label>
+                  <textarea
+                    className="input area"
+                    rows={5}
+                    value={activePlan.refinedPrompt}
+                    onChange={(e) => setPlan((p) => p ? { ...p, refinedPrompt: e.target.value } : p)}
+                  />
+                </div>
+              </div>
+            )}
 
             {aiQ.isSuccess && !aiConfigured && (
               <div className="hint warn">

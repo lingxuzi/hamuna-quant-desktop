@@ -201,7 +201,10 @@ async def _probe_direction(direction: dict, repo) -> dict:
         execution_backend="auto",
         basic_filter=direction.get("basic_filter"),
     )
-    generator = AIStrategyGenerator(execution_backend="auto")
+    generator = AIStrategyGenerator(
+        execution_backend="auto",
+        data_dir=repo.store.data_dir if repo is not None else None,
+    )
     # generate() 内部已含一次结构自修复 (与 /api/strategies/build 同口径)。
     result = await generator.generate(prompt)
     repaired = False

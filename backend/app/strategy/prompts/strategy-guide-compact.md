@@ -8,8 +8,8 @@
 2. AI 策略位于 `data/strategies/ai/`，`META.id` 用指定的 `ai_` ID。
 3. 禁止文件读写和 `open/exec/eval/__import__/getattr/…` 等危险调用；含 `__x__` 的名字/字符串(含拼接)与 `pl.os/np.lib` 等模块句柄一律禁用。
 4. `META.params` 只放可调项：必填 `id/label/type/default`；float/int 必须给 `min/max/step`，select 必须给 `options`。
-5. `META.scoring` 必须是扁平的 `{"字段名": 权重}`，禁止嵌套成 `{"features": {...}}` / `{"weights": {...}}`；使用真实数值字段或 `ma20_bias`；非空时权重和为 1.0。
-6. `ENTRY_SIGNALS/EXIT_SIGNALS` 只选相关信号，无匹配项可为空。
+5. `META.scoring` 必须是扁平的 `{"字段名": 权重}`（可留空 `{}`），禁止嵌套成 `{"features": {...}}` / `{"weights": {...}}`；使用真实数值字段或 `ma20_bias`；非空时权重和为 1.0。正权重=字段越大越优先，不要照抄示例或用 `ma20_bias`/`momentum_20d` 追高。
+6. `ENTRY_SIGNALS/EXIT_SIGNALS` 只选文末「当前可用信号」中的相关信号，无匹配项可为空。
 7. `RULES` 用中文列出至少 3 条核心逻辑。
 8. `META.asset_types` 必须声明（如 `["stock"]`）；`META.timeframes` 必须声明：日线 `["1d"]`、分钟 `["1m"]`。
 9. 优先 Polars 向量化；只用真实存在的方法（`rolling_mean/_sum/_std/_min/_max/_median`、`ewm_mean`；无 `rolling_count`）。
@@ -37,16 +37,18 @@ META = {
         "amount_min": 0.5e8, "exclude_st": True, "exclude_new_days": 30,
     },
     "params": [],  # type: float/int/bool/select/date/string；float/int 带 min/max/step
-    # scoring 扁平 {字段名: 权重}，权重和=1.0；字段取 enriched 真实列或 ma20_bias
-    "scoring": {"ma20_bias": 0.6, "vol_ratio_5d": 0.4},
+    # scoring 扁平 {字段名: 权重}，可留空 {}；权重和=1.0；字段取 enriched 真实列或 ma20_bias
+    # 按规则选字段；不要照抄或用 ma20_bias/momentum 追高
+    "scoring": {},
     "order_by": "score", "descending": True, "limit": 100,
 }
 
 EXECUTION_BACKEND = "polars_expr"
 ENTRY_SIGNALS = []
 EXIT_SIGNALS = []
-STOP_LOSS = -0.05
-MAX_HOLD_DAYS = 20
+# 仅在规则要求风控时设置，不要照抄
+STOP_LOSS = None
+MAX_HOLD_DAYS = None
 
 RULES = """
 1. 规则一
@@ -55,8 +57,8 @@ RULES = """
 """
 
 def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
-    # 写出真正的选股条件（必须引用数据列，例：pl.col("signal_ma_golden_5_20")）
-    raise NotImplementedError("TODO: 实现选股条件")
+    # 示例表达式（必须按策略规则替换，不得原样保留）：引用信号列或数据列
+    return pl.col("signal_limit_up").fill_null(False)
 ```
 
 `filter()` 一个数据列都不引用（照抄 `pl.lit(True)`）= 选全市场，引擎会判「选股逻辑为空」让模型重写。
@@ -184,22 +186,13 @@ def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 
 市值相关：`total_shares`, `float_shares`，可用 `close * total_shares` 估算总市值。
 
-## 常用信号列
+## 信号使用
 
-信号列是布尔值，用 `.fill_null(False)`；名字只能用下列的 (及自定义 `csg_*`/`csgi_*`)，编造的名字运行时报错。
-
-- 均线交叉：`signal_ma_golden_5_20` / `signal_ma_dead_5_20`（MA5 上穿/下穿 MA20）、
-  `signal_ma_golden_5_60` / `signal_ma_dead_5_60`、`signal_ma_golden_20_60`
-- MACD：`signal_macd_golden` 金叉 / `signal_macd_dead` 死叉
-- 均线突破：`signal_ma20_breakout` / `signal_ma20_breakdown`
-- 新高低：`signal_n_day_high`（60 日新高）/ `signal_n_day_low`
-- 布林：`signal_boll_breakout_upper` / `signal_boll_breakdown_lower`
-- 量价与涨跌停：`signal_volume_surge` 放量、`signal_limit_up` 涨停、
-  `signal_limit_down` 跌停、`signal_limit_down_recovery` 跌停翘板、
-  `signal_broken_limit_up` 炸板
-
-信号列只用于 `polars_expr` 的 `filter()`；矩阵策略自己算，别用「缺列回退 True」
-兜底 (会静默买全市场)。涨跌停策略优先用 `consecutive_limit_ups >= 1`。
+可用信号由文末的实时目录「当前可用信号」提供，只能用目录里的列名；编造或自行
+创建的列名不能作为注册信号使用。`polars_expr` 的 `ENTRY_SIGNALS` 和 `EXIT_SIGNALS`
+只填写目录中已注册的信号（最多 8 个），`filter()` 只引用这些信号列。信号列是布尔值，
+用 `.fill_null(False)`；矩阵策略自己算，别用「缺列回退 True」兜底（会静默买全市场）。
+涨跌停策略优先用 `consecutive_limit_ups >= 1`。
 
 ## 不可直接引用的数据
 

@@ -74,6 +74,15 @@ def _data_dir(request: Request) -> Path:
     return request.app.state.repo.store.data_dir
 
 
+def _request_data_dir(request: Request | None) -> Path | None:
+    """端点拿请求级数据目录; 单测/无 repo 场景返回 None 走默认数据目录。"""
+    state = getattr(getattr(request, "app", None), "state", None)
+    repo = getattr(state, "repo", None)
+    store = getattr(repo, "store", None)
+    data_dir = getattr(store, "data_dir", None)
+    return data_dir if data_dir is not None else None
+
+
 def _invalidate_strategy_runtime(request: Request) -> None:
     from app.services import strategy_cache
 
@@ -285,6 +294,27 @@ class AIIterateRequest(BaseModel):
     execution_backend: Literal["auto", "auto_qmt", "polars_expr", "matrix_native",
                                 "minute_filter"] = "auto"
     max_rounds: int = Field(default=4, ge=1, le=10)
+    # 用户确认过的拆解提示词; 非空时取代 rules 作为生成依据
+    refined_prompt: str = ""
+
+
+class AIDecomposeRequest(BaseModel):
+    """生成前的需求拆解请求 — 字段与 BuildRequest step1 同构"""
+    name: str = ""
+    description: str = ""
+    direction: str = "long"
+    rules: str = ""
+    execution_backend: Literal["auto", "auto_qmt", "polars_expr", "matrix_native",
+                                "minute_filter"] = "auto"
+    basic_filter: dict[str, Any] | None = None
+
+
+class AIRepairRequest(AIDecomposeRequest):
+    """拆解后的矛盾点修复请求"""
+    refined_prompt: str = ""
+    conflicts: list[str] = []
+    entry_signals: list[str] = []
+    exit_signals: list[str] = []
 
 
 class AISaveRequest(BaseModel):
@@ -633,6 +663,8 @@ class BuildRequest(BaseModel):
                                 "minute_filter"] = "auto"
     # 用户「默认基础参数」(策略页设置): 生成代码的 META.basic_filter 优先采用
     basic_filter: dict[str, Any] | None = None
+    # 用户确认过的拆解提示词; 非空时取代 rules 作为生成依据
+    refined_prompt: str = ""
     # step2 字段
     current_code: str = ""
     instruction: str = ""
@@ -1187,6 +1219,7 @@ def _build_prompt(req: BuildRequest) -> str:
             req.strategy_id,
             req.execution_backend,
             basic_filter=req.basic_filter,
+            refined_prompt=req.refined_prompt,
         )
     if req.step == 2:
         return build_step2(req.current_code, req.instruction)
@@ -1233,7 +1266,10 @@ async def build_strategy(req: BuildRequest, request: Request):
     step1: name + description + direction + rules → 完整策略
     step2: current_code + instruction → 修改任意部分
     """
-    gen = AIStrategyGenerator(execution_backend=_build_execution_backend(req))
+    gen = AIStrategyGenerator(
+        execution_backend=_build_execution_backend(req),
+        data_dir=_request_data_dir(request),
+    )
 
     try:
         prompt = _build_prompt(req)
@@ -1258,7 +1294,10 @@ async def build_strategy_stream(req: BuildRequest, request: Request):
         raise HTTPException(status_code=400, detail=str(e)) from e
 
     async def event_generator():
-        gen = AIStrategyGenerator(execution_backend=_build_execution_backend(req))
+        gen = AIStrategyGenerator(
+            execution_backend=_build_execution_backend(req),
+            data_dir=_request_data_dir(request),
+        )
         chunks: list[str] = []
         yield json.dumps({"type": "meta", "strategy_id": req.strategy_id, "step": req.step}, ensure_ascii=False)
         try:
@@ -1296,7 +1335,7 @@ async def build_strategy_stream(req: BuildRequest, request: Request):
 @router.post("/ai/generate")
 async def ai_generate(req: AIGenerateRequest, request: Request):
     try:
-        gen = AIStrategyGenerator()
+        gen = AIStrategyGenerator(data_dir=_request_data_dir(request))
         result = await gen.generate(req.prompt)
     except RuntimeError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
@@ -1304,6 +1343,54 @@ async def ai_generate(req: AIGenerateRequest, request: Request):
         raise HTTPException(status_code=500, detail=f"AI生成失败: {e}") from e
     result = await _verify_generated(gen, result, request)
     return result
+
+
+@router.post("/ai/decompose")
+async def ai_decompose(req: AIDecomposeRequest, request: Request):
+    """生成代码前拆解用户需求: 入场/离场信号、矛盾点与确认用的新提示词。"""
+    from app.strategy.ai_decompose import decompose_strategy_request
+
+    gen = AIStrategyGenerator(data_dir=_request_data_dir(request))
+    try:
+        return await decompose_strategy_request(
+            name=req.name,
+            description=req.description,
+            direction=req.direction,
+            rules=req.rules,
+            execution_backend=req.execution_backend,
+            basic_filter=req.basic_filter,
+            signal_columns=gen._signal_columns(),
+        )
+    except (RuntimeError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"AI 需求拆解失败: {e}") from e
+
+
+@router.post("/ai/repair")
+async def ai_repair(req: AIRepairRequest, request: Request):
+    """修复拆解结果中的矛盾点，并返回重新检测后的拆解结果。"""
+    from app.strategy.ai_decompose import repair_decomposition_request
+
+    gen = AIStrategyGenerator(data_dir=_request_data_dir(request))
+    try:
+        return await repair_decomposition_request(
+            name=req.name,
+            description=req.description,
+            direction=req.direction,
+            rules=req.rules,
+            execution_backend=req.execution_backend,
+            basic_filter=req.basic_filter,
+            signal_columns=gen._signal_columns(),
+            refined_prompt=req.refined_prompt,
+            conflicts=req.conflicts,
+            entry_signals=req.entry_signals,
+            exit_signals=req.exit_signals,
+        )
+    except (RuntimeError, ValueError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"AI 矛盾修复失败: {e}") from e
 
 
 @router.post("/ai/iterate")
@@ -1325,11 +1412,12 @@ async def ai_iterate(req: AIIterateRequest, request: Request):
         prompt = build_step1(
             req.name, req.description, req.direction, req.rules,
             strategy_id="", execution_backend=req.execution_backend,
+            refined_prompt=req.refined_prompt,
         )
         iterator = AIStrategyIterator(max_rounds=req.max_rounds)
         result = await iterator.iterate(
             prompt, engine=engine, data_dir=str(data_dir), execution_backend=req.execution_backend,
-            repo=request.app.state.repo,
+            repo=request.app.state.repo, name=req.name, description=req.description,
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e)) from e

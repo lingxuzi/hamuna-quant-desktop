@@ -55,6 +55,8 @@ class AIStrategyIterator:
         data_dir: str,
         execution_backend: str | None = None,
         repo=None,
+        name: str = "",
+        description: str = "",
     ) -> dict[str, Any]:
         """执行有界迭代, 返回:
         {
@@ -66,9 +68,8 @@ class AIStrategyIterator:
         """
         # "auto" / "auto_qmt" 都交给生成器自选 (后者额外限 QMT 可导出后端);
         # 只有显式指定单一后端时才锁定。
-        generator = (
-            AIStrategyGenerator(execution_backend=execution_backend)
-            if execution_backend else AIStrategyGenerator()
+        generator = AIStrategyGenerator(
+            execution_backend=execution_backend, data_dir=Path(data_dir)
         )
         tools = tool_catalog.build_tool_schemas()
 
@@ -81,7 +82,7 @@ class AIStrategyIterator:
 
         draft_id = self._alloc_draft_id(engine)
         code, meta = result["code"], result["meta"]
-        self._save_draft(engine, data_dir, draft_id, code, meta)
+        self._save_draft(engine, data_dir, draft_id, code, meta, name=name, description=description)
         current_code, current_meta = code, {**meta, "id": draft_id}
         # 实盘口径实跑: 回测喂整段面板, 实盘喂当日快照/历史窗口, 两者能跑通的策略
         # 不一定在实盘跑得通。实跑失败的原因回灌给模型, 让它在下一轮自己修。
@@ -96,13 +97,21 @@ class AIStrategyIterator:
                 tools,
                 execute_tool=self._make_execute_tool(engine, data_dir, repo=repo),
                 max_rounds=_CYCLE_TOOL_BUDGET,
-                temperature=0.3,
+                temperature=0.0,
                 max_tokens=None,
             )
             # stats 是本轮「改动前」的 current_code 回测基准 (LLM 先回测再产出改进版)
             stats = _extract_backtest_stats(full)
             final_text = _last_assistant_content(full)
             improved = generator.validate_code(final_text)
+            # 模型偶发漏 META / 入口等结构错误: 和初始生成一样交回模型按报错修一次,
+            # 否则一个可修复的结构问题会直接终止整轮迭代。
+            if not improved.get("valid") and generator.needs_structural_repair(improved):
+                improved = await generator.repair_code(
+                    improved.get("code") or final_text,
+                    improved.get("error") or "",
+                    context="结构校验",
+                )
             if not improved.get("valid"):
                 rounds.append({
                     "round": round_no,
@@ -122,7 +131,7 @@ class AIStrategyIterator:
                 final_backtested = True  # 收敛, final 仍是 current_code
                 break
 
-            self._save_draft(engine, data_dir, draft_id, new_code, new_meta)
+            self._save_draft(engine, data_dir, draft_id, new_code, new_meta, name=name, description=description)
             current_code, current_meta = new_code, {**new_meta, "id": draft_id}
             smoke = smoke_strategy(engine, repo, draft_id)
             smoke_issue = "" if smoke["ok"] else smoke_message(smoke)
@@ -168,16 +177,24 @@ class AIStrategyIterator:
                 return draft_id
 
     @staticmethod
-    def _save_draft(engine, data_dir: str, draft_id: str, code: str, meta: dict) -> None:
+    def _save_draft(
+        engine, data_dir: str, draft_id: str, code: str, meta: dict,
+        *, name: str = "", description: str = "",
+    ) -> None:
         """写草稿文件 + 热重载; META.id 强制对齐 draft_id (engine 以 meta["id"] 为键)。
 
         草稿强制 research_only=True (复用 #255 的发布闸): 不进公开列表、不可运行,
         只有人点 publish 才上线, 守住「回测验证与上线由人拍板」的纪律。
+        用户填写的名称/描述优先于模型自拟 (模型常照抄指南示例的占位名)。
         """
         out_dir = Path(data_dir) / "strategies" / "ai"
         out_dir.mkdir(parents=True, exist_ok=True)
         path = out_dir / f"{draft_id}.py"
         meta = {**meta, "research_only": True}
+        if name.strip():
+            meta["name"] = name.strip()
+        if description.strip():
+            meta["description"] = description.strip()
         path.write_text(_rewrite_meta_id(code, draft_id, meta), encoding="utf-8")
         engine.reload()
 

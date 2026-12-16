@@ -34,7 +34,7 @@
 
 1. **META**：id(name, description, tags, params, scoring, basic_filter, limit 等)
 2. **ENTRY_SIGNALS / EXIT_SIGNALS**：根据策略逻辑自行选择合适的信号列（参考下方可用信号表），不要照抄示例
-3. **STOP_LOSS / MAX_HOLD_DAYS**：根据策略类型合理设定，做多止损一般为 -5%~-8%，短线持有 5~20 天
+3. **STOP_LOSS / MAX_HOLD_DAYS**：仅在规则要求止损/最长持有时设置，按波动与策略逻辑取值；不要默认加 -5%~-8% 的紧止损（A 股日常波动极易扫损），也不要照抄示例数字
 4. **RULES**：中文逐条列出核心筛选逻辑（至少 3 条），准确完整
 5. **EXECUTION_BACKEND + filter() 或 filter_history()**：只选择一个后端和一份核心筛选逻辑
 
@@ -68,7 +68,8 @@ META = {
         # 只把用户可能调节的阈值放这里；每个参数含 id/label/type/default/min/max/step
     ],
     "scoring": {
-        # 只使用真实数值字段或 ma20_bias，总和 = 1.0
+        # 可按规则填写真实数值字段或 ma20_bias（总和 = 1.0），可留空；
+        # 正权重越大越优先买入，不要默认用 ma20_bias/momentum_20d 追高
     },
     "order_by": "score",
     "descending": True,
@@ -79,9 +80,9 @@ META = {
 ENTRY_SIGNALS = []
 EXIT_SIGNALS = []
 
-# 根据策略类型设定
-STOP_LOSS = -0.05
-MAX_HOLD_DAYS = 20
+# 仅在规则要求时设置；不要照抄固定数字
+STOP_LOSS = None
+MAX_HOLD_DAYS = None
 
 RULES = """
 1. 规则一
@@ -118,7 +119,8 @@ META = {
         # 只把用户可能调节的阈值放这里
     ],
     "scoring": {
-        # 根据策略核心逻辑定制权重，总和 = 1.0
+        # 根据策略核心逻辑定制权重（总和 = 1.0，可留空）；正权重越大越优先买入，
+        # 不要默认用 ma20_bias/momentum_20d 追高
     },
     "order_by": "score",
     "descending": True,
@@ -130,8 +132,8 @@ LOOKBACK_DAYS = 8  # 根据策略需要的最大回看天数设置
 ENTRY_SIGNALS = []
 EXIT_SIGNALS = []
 
-STOP_LOSS = -0.05
-MAX_HOLD_DAYS = 20
+STOP_LOSS = None  # 仅在规则要求时设置；不要照抄固定数字
+MAX_HOLD_DAYS = None
 
 RULES = """
 1. 规则一（包含时序逻辑）
@@ -194,7 +196,7 @@ def filter_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 1. 用户可能调节的阈值才放 `params`；公式常数、固定窗口边界不必参数化
 2. 信号列使用 `.fill_null(False)` 处理空值
 3. `filter()` 只返回 `pl.Expr`，`filter_history()` 返回筛选后的 `DataFrame`
-4. scoring 权重总和 = 1.0，键只能使用可用数值列或临时评分字段 `ma20_bias`，不要使用 `close_above_ma20` 等条件名称
+4. scoring 非空时权重总和 = 1.0，键只能使用可用数值列或临时评分字段 `ma20_bias`，不要使用 `close_above_ma20` 等条件名称
 5. **必须生成 RULES**：用中文逐条列出核心逻辑（至少 3 条），准确完整
 6. **贴合用户需求**：不为了用已有字段而改变用户本意。用户说"前高"就自己算前高
 7. **输出前自我检查**：确认 RULES 完整、语法正确、括号匹配、引号闭合

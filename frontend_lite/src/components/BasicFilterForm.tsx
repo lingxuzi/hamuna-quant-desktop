@@ -1,10 +1,16 @@
-import type { DefaultStrategyBasicFilter } from '../lib/basicFilterDefaults'
+import {
+  ALL_BOARDS,
+  type DefaultStrategyBasicFilter,
+} from '../lib/basicFilterDefaults'
 
 /**
- * 基础参数表单 —— 设置页的「默认基础参数」和新建策略弹窗共用同一份。
+ * 基础参数表单 —— 设置页的「默认基础参数」、新建策略弹窗、策略设置共用同一份。
+ * 字段与 frontend_v2 的 DefaultStrategyParamsDialog / StrategySettingsDialog 完全一致:
+ * 价格 / 流通市值 / 成交额 / 换手率 / 板块 / ST。不改总市值与排除次新 (后端仍按
+ * 策略原有值生效, 新建策略时由 basicFilterPython 固定输出 None / 30)。
  *
  * 单位按用户习惯显示（成交额/市值用「亿」、换手率用 %），存储仍是原始数值：
- * 表单只负责换算，别把「亿」写进 localStorage，否则换算法要迁移数据。
+ * 表单只负责换算，别把「亿」写进 localStorage。
  */
 const FIELDS: {
   minKey: keyof DefaultStrategyBasicFilter
@@ -15,10 +21,9 @@ const FIELDS: {
   step: string
 }[] = [
   { minKey: 'price_min', maxKey: 'price_max', label: '价格', unit: '元', scale: 1, step: '1' },
+  { minKey: 'float_cap_min', maxKey: 'float_cap_max', label: '流通市值', unit: '亿', scale: 1e8, step: '5' },
   { minKey: 'amount_min', maxKey: 'amount_max', label: '成交额', unit: '亿', scale: 1e8, step: '0.5' },
   { minKey: 'turnover_min', maxKey: 'turnover_max', label: '换手率', unit: '%', scale: 1, step: '0.5' },
-  { minKey: 'float_cap_min', maxKey: 'float_cap_max', label: '流通市值', unit: '亿', scale: 1e8, step: '5' },
-  { minKey: 'market_cap_min', maxKey: 'market_cap_max', label: '总市值', unit: '亿', scale: 1e8, step: '5' },
 ]
 
 const toDisplay = (v: number | null, scale: number): string =>
@@ -40,6 +45,12 @@ export function BasicFilterForm({
 }) {
   const setNum = (key: keyof DefaultStrategyBasicFilter, raw: string, scale: number) =>
     onChange({ ...value, [key]: fromDisplay(raw, scale) })
+  const boards = value.boards?.length ? value.boards : [...ALL_BOARDS]
+  const toggleBoard = (b: string) => {
+    const next = boards.includes(b) ? boards.filter((x) => x !== b) : [...boards, b]
+    // 全取消 = 不筛；与完整版一致显式回写全选，避免空数组语义不清
+    onChange({ ...value, boards: next.length ? next : [...ALL_BOARDS] })
+  }
 
   return (
     <div className="bf-form">
@@ -67,7 +78,23 @@ export function BasicFilterForm({
         </div>
       ))}
       <div className="bf-row">
-        <label>其它</label>
+        <label>板块</label>
+        <div className="chip-row" style={{ flexBasis: '100%', justifyContent: 'flex-start' }}>
+          {ALL_BOARDS.map((b) => (
+            <button
+              key={b}
+              type="button"
+              aria-pressed={boards.includes(b)}
+              className={'chip' + (boards.includes(b) ? ' on' : '')}
+              onClick={() => toggleBoard(b)}
+            >
+              {b}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="bf-row">
+        <label>ST</label>
         <label className="bf-check">
           <input
             type="checkbox"
@@ -75,21 +102,6 @@ export function BasicFilterForm({
             onChange={(e) => onChange({ ...value, exclude_st: e.target.checked })}
           />
           排除 ST
-        </label>
-        <label className="bf-check">
-          排除次新
-          <input
-            className="input num bf-days"
-            inputMode="numeric"
-            value={String(value.exclude_new_days)}
-            onChange={(e) =>
-              onChange({
-                ...value,
-                exclude_new_days: Math.max(0, Number(e.target.value) || 0),
-              })
-            }
-          />
-          天
         </label>
       </div>
     </div>
