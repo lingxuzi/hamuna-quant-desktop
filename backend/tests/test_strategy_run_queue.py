@@ -247,3 +247,15 @@ def test_strategy_execution_allows_repository_cold_cache_refresh():
     with manager.execution(), shared_heavy_job_limiter.slot("exclusive", timeout=0):
         assert shared_heavy_job_limiter.in_use == shared_heavy_job_limiter.capacity
     assert shared_heavy_job_limiter.in_use == 0
+
+
+def test_strategy_execution_preempts_matrix_prewarm(monkeypatch):
+    """策略批量计算先抢占后台矩阵缓存预热, 不白等预热占用的独占槽位。"""
+    from app.services import matrix_prewarm_owner
+
+    calls: list[int] = []
+    monkeypatch.setattr(matrix_prewarm_owner, "preempt_prewarm", lambda: calls.append(1))
+    manager = q.StrategyRunManager()
+    with manager.execution():
+        pass
+    assert calls == [1]

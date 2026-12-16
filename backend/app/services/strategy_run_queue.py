@@ -168,7 +168,11 @@ class StrategyRunManager:
     @contextmanager
     def execution(self):
         from app.services.heavy_job_limiter import shared_heavy_job_limiter
+        from app.services.matrix_prewarm_owner import preempt_prewarm
 
+        # 策略批量计算与回测/扫描同级: 用户请求优先于后台矩阵缓存预热,
+        # 否则新装机器预热独占槽位时策略计算要白等满 120s 才超时。
+        preempt_prewarm()
         if not self._admission.acquire(blocking=False):
             raise WorkBusyError("策略计算等待队列已满，请稍后重试")
         try:

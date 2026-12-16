@@ -39,6 +39,17 @@ ROOT_FILES = (
 )
 # 托盘图标等运行时资源 (在 brand/ 而非 app/ 下)
 BRAND_FILES = ("icon.ico",)
+# 回测/数据底座运行时包: 缺了不会报缺文件, 而是悄悄退化成慢路径或直接 ImportError
+RUNTIME_PACKAGES = ("numba", "llvmlite", "polars", "duckdb", "pyarrow")
+# polars 运行时后端; Windows 安装包同时带 compat, _plr.py 默认优先 compat
+POLARS_RUNTIME_DIRS = ("_polars_runtime_32",)
+
+
+def _missing_runtime_packages(internal: Path) -> list[str]:
+    expected = list(RUNTIME_PACKAGES) + list(POLARS_RUNTIME_DIRS)
+    if sys.platform == "win32":
+        expected.append("_polars_runtime_compat")
+    return [name for name in expected if not (internal / name).is_dir()]
 
 
 def _iter_files(base: Path, rel_root: Path) -> set[str]:
@@ -137,6 +148,13 @@ def main() -> int:
             print("   - 包根缺失:", name)
         for name in brand_missing:
             print("   - 图标缺失:", name)
+        return 1
+
+    # 运行时依赖包 (frozen 下漏收不会在资源检查里暴露)
+    runtime_missing = _missing_runtime_packages(internal) if internal.is_dir() else []
+    if runtime_missing:
+        for name in runtime_missing:
+            print("   - 运行时包缺失:", name)
         return 1
 
     print("资源一致: 打包产物包含 dev 运行所需的全部文件")

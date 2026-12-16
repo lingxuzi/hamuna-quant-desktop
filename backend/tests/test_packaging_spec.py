@@ -170,3 +170,25 @@ def test_spec_bundles_numba_for_backtest_kernels():
     block = SPEC_CODE.split("excludes = [", 1)[1].split("]", 1)[0]
     assert '"numba"' not in block
     assert '"llvmlite"' not in block
+
+
+def test_parity_script_checks_runtime_packages(tmp_path):
+    """parity 检查必须覆盖 numba/llvmlite/polars 等运行时包, 漏收要报缺失。"""
+    import importlib.util
+
+    script = REPO_ROOT / "scripts" / "check_package_parity.py"
+    spec = importlib.util.spec_from_file_location("check_package_parity", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    internal = tmp_path / "_internal"
+    internal.mkdir()
+    missing = mod._missing_runtime_packages(internal)
+    assert "numba" in missing
+    assert "llvmlite" in missing
+    assert "polars" in missing
+    assert "_polars_runtime_32" in missing
+
+    for name in mod.RUNTIME_PACKAGES + mod.POLARS_RUNTIME_DIRS:
+        (internal / name).mkdir()
+    assert mod._missing_runtime_packages(internal) == []

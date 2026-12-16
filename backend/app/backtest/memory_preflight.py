@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -28,8 +29,20 @@ SYSTEM_MEMORY_FLOOR_RATIO = 0.05
 SYSTEM_MEMORY_FLOOR_BYTES = 512 * 1024**2
 
 
-def system_memory_floor_bytes(total_bytes: int) -> int:
-    """整机可分配内存下限: 低于它就随时可能被内核 OOM killer 杀掉。"""
+def system_memory_floor_bytes(total_bytes: int, *, commit_limit: bool | None = None) -> int:
+    """整机可分配内存下限: 低于它就随时可能被内核 OOM killer 杀掉。
+
+    Windows 的 total_bytes 是提交上限 (物理内存 + 页面文件), 可能是物理内存的
+    1.3 倍以上; 且 Windows 没有 Linux 那种 OOM killer —— 提交耗尽表现为当前
+    进程可捕获的 MemoryError, 页面文件也会按需扩容。按 5% 比例算会把 42GiB
+    提交上限的地板抬到 2.1GiB, 还剩 1GiB 提交余量就杀掉本来跑得完的回测
+    (PyInstaller 装好的包进程 commit 比 dev 源码高, 更容易撞这条线)。
+    Windows 只用固定余量; 比例地板只给 Linux。
+    """
+    if commit_limit is None:
+        commit_limit = sys.platform.startswith("win")
+    if commit_limit:
+        return SYSTEM_MEMORY_FLOOR_BYTES
     return max(SYSTEM_MEMORY_FLOOR_BYTES, int(total_bytes * SYSTEM_MEMORY_FLOOR_RATIO))
 
 # 矩阵本体: open/high/low/close/volume 五个 float32 + 每个「额外数值字段」一个 float32,

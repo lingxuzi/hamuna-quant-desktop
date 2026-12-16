@@ -211,3 +211,14 @@ def test_small_backtest_is_never_refused(parquet_root: Path) -> None:
         physical_available_bytes=0,
     )
     assert footprint.projected_bytes < 1024**3
+
+
+def test_windows_commit_floor_stays_fixed() -> None:
+    """Windows 提交上限 42GiB 时地板仍是 512MiB, 不按 5% 抬到 2.1GiB。
+
+    42.4GiB 提交上限下 5% = 2.12GiB; 装好的包 PyInstaller 进程 commit 高,
+    还剩 1GiB 提交余量就会撞线中止, 而同样的策略 dev 能跑完。
+    """
+    total = int(42.4 * GIB)
+    assert system_memory_floor_bytes(total, commit_limit=True) == FLOOR
+    assert system_memory_floor_bytes(total, commit_limit=False) == int(total * 0.05)

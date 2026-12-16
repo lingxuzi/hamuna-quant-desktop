@@ -634,8 +634,7 @@ def run_worker_task(
                     raise BacktestWorkerError(
                         f"系统可用内存不足 (物理+虚拟合计还能再给 {_gib(available_bytes)} / "
                         f"上限 {_gib(total_bytes)}), 已主动中止回测, 避免被系统强制杀掉。"
-                        "请关闭占内存的程序, 或在 设置 → 系统设置 → 性能与内存 调低「回测内存上限」, "
-                        "或缩小回测区间与标的数量。"
+                        "请关闭占内存的程序, 或缩小回测区间与标的数量。"
                     )
             try:
                 message = events.get(timeout=0.1)
