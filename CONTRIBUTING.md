@@ -391,9 +391,9 @@ Signed-off-by: Your Name <you@example.com>
 
 The full DCO statement is at <https://developercertificate.org/>. PRs without the sign-off will not be merged; the CI DCO check will block them.
 
-### 14.1.1 Version Numbers Change Only When Releasing
+### 14.1.1 Version Numbers Bump Automatically on Every Commit
 
-Normal commits do **not** touch the version. Bump it once, when you cut a release, and let `scripts/sync_versions.py` propagate it to the companion markers:
+A pre-commit hook bumps the patch version on every commit and lets `scripts/sync_versions.py` propagate it to the companion markers:
 
 ```bash
 python3 scripts/sync_versions.py --bump   # 0.3.40 -> 0.3.41, then sync five markers
@@ -837,9 +837,9 @@ Signed-off-by: 你的名字 <you@example.com>
 
 DCO 完整声明见 <https://developercertificate.org/>。未签署的 PR 不予合并，CI 的 DCO 检查会拦下。
 
-### 14.1.1 版本号只在发版时变
+### 14.1.1 每次提交自动升版本号
 
-日常提交**不动**版本号。发版前统一升一次，由 `scripts/sync_versions.py` 同步到各处标记：
+本地 pre-commit 钩子会在每次提交时把 patch 版本号 +1，并由 `scripts/sync_versions.py` 同步到各处标记：
 
 ```bash
 python3 scripts/sync_versions.py --bump   # 0.3.40 → 0.3.41, 并同步五处
