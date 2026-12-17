@@ -72,7 +72,7 @@ def test_script_has_no_repository_imports_or_annotations(strategy_id: str) -> No
         if isinstance(node, ast.Import):
             for alias in node.names:
                 assert alias.name.split(".")[0] in (
-                    "numpy", "pandas", "time", "datetime"), alias.name
+                    "numpy", "pandas", "time", "datetime", "json"), alias.name
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             assert node.returns is None, node.name
             assert all(arg.annotation is None for arg in node.args.args), node.name
@@ -268,7 +268,17 @@ _DRIVER_FUNCS = {"_held_bars", "_exit_holds", "_trade", "_lots", "_ranked_entrie
                  "_instrument_detail", "_shares", "_stock_meta",
                  "_live_price_row", "_xt", "_fetch", "_sector_codes",
                  "_entry_band", "_scan_entry_band", "_minute_bars_from_frame",
-                 "_minute_code_bars", "_on_entry_band", "_in_session"}
+                 "_minute_code_bars", "_on_entry_band", "_in_session",
+                 "_account", "_account_rows", "_account_ready", "_positions", "_available_cash",
+                 "_order_remark", "_remark_of", "_order_rows", "_emit_order",
+                 "_buy", "_sell", "_queue_refill", "_pending_buy",
+                 "_process_refill", "_clear_refill_on_sell_exhausted",
+                 "_sweep_orders", "_kv_base", "_load_kv", "_save_kv",
+                 "_load_guard", "_commit_guard", "_load_book", "_save_book",
+                 "_reconcile_on_boot", "_cancel_stale_on_boot", "_claim_deal",
+                 "deal_callback", "_on_monitor", "_on_open"}
+_DRIVER_CONSTS = {"_BAR_FIELDS", "_ORDER_PREFIX", "_ORDER_OPEN",
+                  "_ORDER_PENDING_CANCEL", "_ORDER_CANCELED", "_DIR_BUY"}
 _DRIVER_CLASSES = {"_State"}
 
 def _driver_ns(strategy_id: str = "ma_golden_cross") -> dict:
@@ -286,13 +296,14 @@ def _driver_ns(strategy_id: str = "ma_golden_cross") -> dict:
                 "TRAILING_STOP": None,
                 "TRAILING_TAKE_PROFIT_ACTIVATE": None,
                 "TRAILING_TAKE_PROFIT_DRAWDOWN": None,
-                "xtdata": None}
+                "xtdata": None,
+                "json": __import__("json"), "time": __import__("time")}
     exec(compile(ast.Module(body=keep, type_ignores=[]), "<driver>", "exec"), ns)
-    # 驱动层的模块级常量 (_BAR_FIELDS) 不在函数过滤器里, 单独取出
+    # 驱动层的模块级常量不在函数过滤器里, 单独取出
     consts = [
         node for node in tree.body
         if isinstance(node, ast.Assign)
-        and any(getattr(target, "id", "") == "_BAR_FIELDS"
+        and any(getattr(target, "id", "") in _DRIVER_CONSTS
                 for target in node.targets)
     ]
     if consts:
@@ -979,3 +990,268 @@ def test_trade_band_backtest_fills_only_when_minute_touches() -> None:
         entry_price_low=np.array([10.0]), entry_price_high=np.array([11.0]),
         exec_date=20260105, minute_end="20260105150000")
     assert bought == []
+
+
+def test_trade_live_requires_account_and_queues_unfunded_buy() -> None:
+    import numpy as np
+
+    ns = _driver_ns()
+    ns["CONFIG"].update({"max_positions": 3, "live_trade": True,
+                         "strategy_name": "t", "amount": 10000,
+                         "account_id": "acct"})
+
+    class _LiveC:
+        do_back_test = False
+
+    market = _Market(["600000.SH"], [20260105], np.array([[10.0]]))
+    called = []
+    ns["_positions"] = lambda C: {}
+    ns["_available_cash"] = lambda C: called.append("cash") or 0.0
+    ns["_account_ready"] = lambda C: False
+    ns["_buy"] = lambda C, code, price, cash: called.append("buy") or 0.0
+    ns["_ranked_entries"] = lambda C, m, e, s: ["600000.SH"]
+    ns["_trade"](_LiveC(), market, np.ones(1, bool), np.zeros(1, bool),
+                 np.array([10.0]), 20260105)
+    # 未登录(没取到 ACCOUNT): 连余额/持仓都不查, 直接跳过
+    assert called == []
+
+    ns["_STATE"].refill_queue = []
+    ns["_account_ready"] = lambda C: True
+    called.clear()
+    ns["_trade"](_LiveC(), market, np.ones(1, bool), np.zeros(1, bool),
+                 np.array([10.0]), 20260105)
+    # 资金为 0 时不再兜底成 1e12: 目标量进补买队列, 等卖单回笼资金
+    assert called == ["cash", "buy"]
+    assert ns["_STATE"].refill_queue == [
+        {"code": "600000.SH", "price": 10.0, "volume": 1000}]
+
+
+def test_process_refill_waits_for_cash_and_skips_pending_buy() -> None:
+    ns = _driver_ns()
+    ns["CONFIG"].update({"max_positions": 3, "live_trade": True,
+                         "strategy_name": "t", "amount": 10000,
+                         "account_id": "acct"})
+    state = ns["_STATE"]
+    state.refill_queue = [{"code": "600000.SH", "price": 10.0, "volume": 1000}]
+
+    class _LiveC:
+        do_back_test = False
+
+    calls = []
+    ns["_positions"] = lambda C: {}
+    ns["_available_cash"] = lambda C: 0.0
+    ns["_buy"] = lambda C, code, price, cash, volume=None: (
+        calls.append((code, price, volume)) or volume * price)
+    ns["_process_refill"](_LiveC())
+    assert calls == []
+    assert state.refill_queue == [
+        {"code": "600000.SH", "price": 10.0, "volume": 1000}]
+
+    # 已有在途买单时不允许重复补买
+    state.submitted["r1"] = {"code": "600000.SH", "op": 23, "volume": 1000,
+                             "ts": 0.0, "resubmits": 0}
+    ns["_available_cash"] = lambda C: 20000.0
+    ns["_process_refill"](_LiveC())
+    assert calls == []
+    assert len(state.refill_queue) == 1
+
+    state.submitted = {}
+    ns["_process_refill"](_LiveC())
+    assert calls == [("600000.SH", 10.0, 1000)]
+    assert state.refill_queue == []
+    assert "600000.SH" in state.held_since
+
+
+def test_process_refill_buys_with_available_cash() -> None:
+    ns = _driver_ns()
+    ns["CONFIG"].update({"max_positions": 3, "live_trade": True,
+                         "strategy_name": "t", "amount": 10000,
+                         "account_id": "acct"})
+    state = ns["_STATE"]
+    state.refill_queue = [{"code": "600000.SH", "price": 10.0, "volume": 1000}]
+    calls = []
+
+    class _LiveC:
+        do_back_test = False
+
+    ns["_positions"] = lambda C: {}
+    ns["_available_cash"] = lambda C: 5000.0
+    ns["_buy"] = lambda C, code, price, cash, volume=None: (
+        calls.append((code, price, volume)) or volume * price)
+    ns["_process_refill"](_LiveC())
+    assert calls == [("600000.SH", 10.0, 500)]
+    assert state.refill_queue == [
+        {"code": "600000.SH", "price": 10.0, "volume": 500}]
+
+
+def test_emit_order_rival_price_unique_remark_and_timeout_cancel_resubmit() -> None:
+    ns = _driver_ns()
+    ns["CONFIG"].update({"max_positions": 3, "live_trade": True,
+                         "strategy_name": "t", "amount": 10000,
+                         "account_id": "acct", "order_ttl_sec": 30,
+                         "resubmit_limit": 5})
+    orders = []
+    cancels = []
+    ns["passorder"] = lambda *args: orders.append(args)
+    ns["cancel"] = lambda *args: cancels.append(args[:3])
+
+    class _LiveC:
+        do_back_test = False
+
+    remark = ns["_emit_order"](_LiveC(), 23, "600000.SH", 100)
+    assert remark.startswith("qmt-export_600000_")
+    args = orders[0]
+    assert args[4] == 14 and args[5] == -1  # 对手价挂单
+    assert args[8] == 2 and args[9] == remark  # 实盘 quickTrade=2 + 唯一委托备注
+    assert remark in ns["_STATE"].submitted
+
+    class _Order:
+        def __init__(self, status, sysid="S1", original=200, traded=0):
+            self.m_strRemark = remark
+            self.m_nOrderStatus = status
+            self.m_strOrderSysID = sysid
+            self.m_nVolumeTotalOriginal = original
+            self.m_nVolumeTraded = traded
+
+    rows = [_Order(50)]
+    ns["get_trade_detail_data"] = lambda acct, typ, data: rows
+    ns["_STATE"].submitted[remark]["ts"] -= 100.0
+    ns["_sweep_orders"](_LiveC())
+    assert cancels == [("S1", "acct", "stock")]
+    # 撤单请求只发一次
+    ns["_sweep_orders"](_LiveC())
+    assert cancels == [("S1", "acct", "stock")]
+
+    # 撤单完成后按剩余量重报
+    rows[0] = _Order(53, original=200, traded=100)
+    ns["_sweep_orders"](_LiveC())
+    assert len(orders) == 2
+    assert orders[1][6] == 100
+    assert orders[1][9] != remark
+    new_remark = orders[1][9]
+    assert ns["_STATE"].submitted[new_remark]["resubmits"] == 1
+    assert remark not in ns["_STATE"].submitted
+
+
+def test_cancel_stale_on_boot_only_cancels_prefixed_old_orders() -> None:
+    ns = _driver_ns()
+    ns["CONFIG"].update({"live_trade": True, "account_id": "acct"})
+    cancels = []
+    ns["cancel"] = lambda *args: cancels.append(args[:3])
+
+    class _LiveC:
+        do_back_test = False
+
+    class _Order:
+        def __init__(self, remark, status, date, time_s, sysid):
+            self.m_strRemark = remark
+            self.m_nOrderStatus = status
+            self.m_strInsertDate = date
+            self.m_strInsertTime = time_s
+            self.m_strOrderSysID = sysid
+
+    ns["get_trade_detail_data"] = lambda acct, typ, data: [
+        _Order("qmt-export_600000_20260104093000_1", 50, "20260104", "093000", "OLD"),
+        _Order("qmt-export_600000_20260105093300_2", 50, "20260105", "093300", "NEW"),
+        _Order("manual_order", 50, "20260104", "093000", "MAN"),
+    ]
+    ns["_STATE"].boot_at = "20260105093200"
+    ns["_cancel_stale_on_boot"](_LiveC())
+    assert cancels == [("OLD", "acct", "stock")]
+
+
+def test_deal_callback_claims_prefix_filters_old_and_dedups() -> None:
+    ns = _driver_ns()
+    ns["CONFIG"].update({"strategy_id": "ma_golden_cross", "account_id": "acct"})
+    saved = []
+    ns["save_py_key"] = lambda key, val: (saved.append((key, val)) or (0, ""))
+    state = ns["_STATE"]
+    state.boot_at = "20260105093000"
+
+    class _Deal:
+        def __init__(self, remark, offset=48, qty=100, tid="T1",
+                     date="20260105", time_s="093500"):
+            self.m_strRemark = remark
+            self.m_nOffsetFlag = offset
+            self.m_nVolume = qty
+            self.m_strTradeID = tid
+            self.m_strTradeDate = date
+            self.m_strTradeTime = time_s
+            self.m_strInstrumentID = "600000"
+            self.m_strExchangeID = "SH"
+
+    class _LiveC:
+        do_back_test = False
+
+    # 非本策略备注 / 启动前成交 / 无效数量都不记账
+    ns["deal_callback"](_LiveC(), _Deal("other"))
+    ns["deal_callback"](_LiveC(), _Deal("qmt-export_x", date="20260104"))
+    ns["deal_callback"](_LiveC(), _Deal("qmt-export_x", qty=0))
+    assert state.book == {}
+
+    deal = _Deal("qmt-export_600000_20260105093000_1")
+    ns["deal_callback"](_LiveC(), deal)
+    assert state.book == {"600000.SH": {"volume": 100}}
+    # 同一成交号重复回报不再累加
+    ns["deal_callback"](_LiveC(), deal)
+    assert state.book == {"600000.SH": {"volume": 100}}
+    # 卖出清仓后移出账本与持有期状态
+    ns["deal_callback"](_LiveC(), _Deal("qmt-export_x", offset=49, qty=100, tid="T2"))
+    assert state.book == {}
+    assert "600000.SH" not in state.held_since
+    assert saved and saved[-1][0].startswith("qmt-export_ma_golden_cross_stock_")
+
+
+def test_on_open_is_idempotent_and_skips_when_not_logged_in() -> None:
+    ns = _driver_ns()
+    ns["CONFIG"].update({"live_trade": True, "account_id": "acct"})
+    calls = []
+    ns["_build_market"] = lambda *a, **k: calls.append("market")
+    ns["time"] = type("T", (), {"strftime": staticmethod(lambda _f: "20260105")})
+
+    class _LiveC:
+        do_back_test = False
+
+    ns["_STATE"].last_open_date = "20260105"
+    ns["_on_open"](_LiveC())
+    assert calls == []
+
+    ns["_STATE"].last_open_date = None
+    ns["_STATE"].catchup_flag = False
+    ns["_account_ready"] = lambda C: False
+    ns["_on_open"](_LiveC())
+    assert calls == []
+    assert ns["_STATE"].catchup_flag is True
+
+
+def test_reconcile_on_boot_skips_without_account_and_converges_book() -> None:
+    ns = _driver_ns()
+    ns["CONFIG"].update({"live_trade": True, "account_id": "acct",
+                         "strategy_id": "s"})
+    saved = []
+    ns["save_py_key"] = lambda key, val: (saved.append((key, val)) or (0, ""))
+    state = ns["_STATE"]
+    state.book = {"600000.SH": {"volume": 200},
+                  "000001.SZ": {"volume": 100}}
+
+    class _LiveC:
+        do_back_test = False
+
+    class _Pos:
+        def __init__(self, code, ex, qty):
+            self.m_strInstrumentID = code
+            self.m_strExchangeID = ex
+            self.m_nVolume = qty
+
+    ns["_account_ready"] = lambda C: False
+    ns["_reconcile_on_boot"](_LiveC())
+    assert state.book == {"600000.SH": {"volume": 200},
+                          "000001.SZ": {"volume": 100}}
+    assert saved == []
+
+    ns["_account_ready"] = lambda C: True
+    ns["_account"] = lambda C: "acct"
+    ns["get_trade_detail_data"] = lambda acct, typ, data: [_Pos("600000", "SH", 100)]
+    ns["_reconcile_on_boot"](_LiveC())
+    assert state.book == {"600000.SH": {"volume": 100}}
+    assert saved and '"600000.SH"' in saved[-1][1]

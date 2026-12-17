@@ -672,6 +672,13 @@ def _signals(market):
 
 
 # ── 下单 ──────────────────────────────────────────────────────────
+_ORDER_PREFIX = "qmt-export_"
+_ORDER_OPEN = (49, 50, 55)
+_ORDER_PENDING_CANCEL = (51, 52)
+_ORDER_CANCELED = (53, 54)
+_DIR_BUY = 48
+
+
 def _account(C):
     """资金账号: 优先导出配置, 其次取 QMT 注入的全局 account
     (trading_function.md: 策略交易界面运行时 account 会被赋值为策略配置账号)。"""
@@ -680,12 +687,31 @@ def _account(C):
             or getattr(C, "account", "") or "")
 
 
+def _account_rows(C):
+    account = _account(C)
+    if not account:
+        return []
+    try:
+        return get_trade_detail_data(account, "stock", "account") or []
+    except Exception:
+        return []
+
+
+def _account_ready(C):
+    """能取到账户记录才算已登录; 未登录时 get_trade_detail_data 可能返回空。"""
+    return bool(_account_rows(C))
+
+
 def _positions(C):
     account = _account(C)
     if not account:
         return {}
+    try:
+        rows = get_trade_detail_data(account, "stock", "position") or []
+    except Exception:
+        return {}
     result = {}
-    for item in get_trade_detail_data(account, "stock", "position"):
+    for item in rows:
         code = "%s.%s" % (item.m_strInstrumentID, item.m_strExchangeID)
         volume = int(item.m_nCanUseVolume)
         if volume <= 0:
@@ -698,10 +724,7 @@ def _positions(C):
 
 
 def _available_cash(C):
-    account = _account(C)
-    if not account:
-        return 0.0
-    data = get_trade_detail_data(account, "stock", "account")
+    data = _account_rows(C)
     if not data:
         return 0.0
     return float(data[0].m_dAvailable) / 100.0
@@ -714,15 +737,53 @@ def _lots(price, amount):
     return int(amount / price / 100.0) * 100
 
 
-def _buy(C, code, price, cash_left):
-    volume = _lots(price, min(CONFIG["amount"], cash_left))
+def _order_remark(code):
+    _STATE.order_seq += 1
+    stamp = time.strftime("%Y%m%d%H%M%S")
+    sym = str(code).split(".")[0][:6]
+    return "%s%s_%s_%d" % (_ORDER_PREFIX, sym, stamp, _STATE.order_seq)
+
+
+def _remark_of(rec):
+    return getattr(rec, "m_strRemark", "") or ""
+
+
+def _order_rows(C):
+    """只认领本策略备注前缀的委托, 避免误撤手工单或其他策略单。"""
+    account = _account(C)
+    if not account:
+        return []
+    try:
+        rows = get_trade_detail_data(account, "stock", "order") or []
+    except Exception:
+        return []
+    return [rec for rec in rows if _remark_of(rec).startswith(_ORDER_PREFIX)]
+
+
+def _emit_order(C, op, code, volume):
+    remark = _order_remark(code)
+    quick = 0 if getattr(C, "do_back_test", False) else 2
+    passorder(op, 1101, _account(C), code, 14, -1, int(volume),
+              CONFIG["strategy_name"], quick, remark, C)
+    _STATE.submitted[remark] = {
+        "code": code, "op": op, "volume": int(volume),
+        "ts": time.time(), "resubmits": 0,
+    }
+    print("[order] %s %s %d @ rival %s" % (
+        "BUY" if op == 23 else "SELL", code, int(volume), remark))
+    return remark
+
+
+def _buy(C, code, price, cash_left, volume=None):
+    if volume is None:
+        volume = _lots(price, min(CONFIG["amount"], cash_left))
+    volume = int(volume)
     if volume < 100:
         return 0.0
     if not CONFIG["live_trade"]:
         print("[dry-run] BUY %s %d @ %.2f" % (code, volume, price))
     else:
-        passorder(23, 1101, _account(C), code, 5, -1, volume,
-                  CONFIG["strategy_name"], 2, "qmt-export", C)
+        _emit_order(C, 23, code, volume)
     return volume * price
 
 
@@ -730,8 +791,132 @@ def _sell(C, code, price, volume):
     if not CONFIG["live_trade"]:
         print("[dry-run] SELL %s %d @ %.2f" % (code, volume, price))
     else:
-        passorder(24, 1101, _account(C), code, 5, -1, volume,
-                  CONFIG["strategy_name"], 2, "qmt-export", C)
+        _emit_order(C, 24, code, volume)
+
+
+def _queue_refill(code, price, volume):
+    """卖单回笼资金未到账时, 把未买满的目标数量入队, 由 2s 定时器非阻塞补买。"""
+    volume = int(volume)
+    if volume < 100:
+        return
+    for item in _STATE.refill_queue:
+        if item["code"] == code:
+            if volume > item["volume"]:
+                item["volume"] = volume
+                item["price"] = price
+            return
+    _STATE.refill_queue.append({"code": code, "price": price, "volume": volume})
+
+
+def _pending_buy(code):
+    for info in _STATE.submitted.values():
+        if info["op"] == 23 and info["code"] == code:
+            return True
+    return False
+
+
+def _process_refill(C):
+    if not _STATE.refill_queue:
+        return
+    cash_left = _available_cash(C)
+    held = set(_positions(C)) | set(_STATE.band_filled)
+    for code, rec in _STATE.book.items():
+        if int(rec.get("volume", 0)) > 0:
+            held.add(code)
+    max_positions = int(CONFIG["max_positions"])
+    remaining = []
+    for item in _STATE.refill_queue:
+        code = item["code"]
+        price = float(item["price"])
+        volume = int(item["volume"])
+        if volume < 100 or not np.isfinite(price) or price <= 0.0:
+            continue
+        if _pending_buy(code):
+            remaining.append(item)
+            continue
+        if code in held:
+            continue
+        if len(held) >= max_positions:
+            continue
+        qty = min(volume, _lots(price, cash_left))
+        if qty < 100:
+            remaining.append(item)
+            continue
+        spent = _buy(C, code, price, cash_left, volume=qty)
+        if spent <= 0.0:
+            remaining.append(item)
+            continue
+        cash_left = max(0.0, cash_left - spent)
+        _STATE.held_since[code] = int(time.strftime("%Y%m%d"))
+        _STATE.peak[code] = 0.0
+        held.add(code)
+        if volume - qty >= 100:
+            remaining.append({"code": code, "price": price, "volume": volume - qty})
+        print("[refill] %s 补买 %d 股" % (code, qty))
+    _STATE.refill_queue = remaining
+
+
+def _clear_refill_on_sell_exhausted():
+    if _STATE.refill_queue:
+        print("[refill] 卖单撤重挂用尽, 放弃待补买计划: %s" % _STATE.refill_queue)
+        _STATE.refill_queue = []
+
+
+def _sweep_orders(C):
+    """超时撤单 + 撤单剩余量重报(带次数上限), 2s 定时器调用。"""
+    if not CONFIG["live_trade"] or not _STATE.submitted:
+        return
+    account = _account(C)
+    if not account:
+        return
+    by_remark = {}
+    for rec in _order_rows(C):
+        by_remark[_remark_of(rec)] = rec
+    ttl = float(CONFIG.get("order_ttl_sec", 30))
+    cap = int(CONFIG.get("resubmit_limit", 5))
+    now_ts = time.time()
+    for remark in list(_STATE.submitted.keys()):
+        info = _STATE.submitted[remark]
+        rec = by_remark.get(remark)
+        if rec is None:
+            if now_ts - info["ts"] > max(ttl * 3.0, 120.0):
+                _STATE.submitted.pop(remark, None)
+            continue
+        status = int(getattr(rec, "m_nOrderStatus", 0) or 0)
+        if status in _ORDER_OPEN:
+            sysid = getattr(rec, "m_strOrderSysID", "") or ""
+            if sysid and sysid not in _STATE.cancel_requested and now_ts - info["ts"] > ttl:
+                _STATE.cancel_requested.add(sysid)
+                cancel(sysid, account, "stock", C)
+                print("[order] 超时撤单 %s %s 已挂 %.0f 秒" % (
+                    sysid, info["code"], now_ts - info["ts"]))
+            continue
+        if status in _ORDER_PENDING_CANCEL:
+            continue
+        if status in _ORDER_CANCELED:
+            filled = int(getattr(rec, "m_nVolumeTraded", 0) or 0)
+            original = int(getattr(rec, "m_nVolumeTotalOriginal", 0) or 0)
+            if original <= 0:
+                original = info["volume"]
+            remain = original - filled
+            _STATE.submitted.pop(remark, None)
+            if remain < 100:
+                continue
+            key = (info["code"], info["op"])
+            used = int(_STATE.resubmit_tally.get(key, 0))
+            if info["resubmits"] >= cap or used >= cap:
+                if info["op"] == 24:
+                    _clear_refill_on_sell_exhausted()
+                print("[order] %s %s 撤单重报达到上限 %d, 放弃" % (
+                    info["code"], "SELL" if info["op"] == 24 else "BUY", cap))
+                continue
+            _STATE.resubmit_tally[key] = used + 1
+            new_remark = _emit_order(C, info["op"], info["code"], remain)
+            _STATE.submitted[new_remark]["resubmits"] = info["resubmits"] + 1
+            print("[order] 撤单剩余 %d 股重报 %s" % (remain, new_remark))
+            continue
+        # 已成(56)/废单(57)等终态: 停止跟踪
+        _STATE.submitted.pop(remark, None)
 
 
 def _ranked_entries(C, market, entry_row, score_row):
@@ -879,11 +1064,12 @@ def _minute_code_bars(C, code, day, end_time):
 def _trade(C, market, entry_row, exit_row, last_row, today, open_row=None,
            entry_price_low=None, entry_price_high=None, exec_date=None,
            minute_end=""):
+    if CONFIG["live_trade"] and not _account_ready(C):
+        print("[guard] 未取到账户数据(可能尚未登录), 跳过本轮调仓")
+        return
     positions = _positions(C)
     held = set(positions)
     cash_left = _available_cash(C)
-    if CONFIG["live_trade"] and cash_left <= 0:
-        cash_left = 1e12
 
     for code, reason in _exit_holds(
             market, exit_row, last_row, positions, today, open_row=open_row).items():
@@ -925,21 +1111,33 @@ def _trade(C, market, entry_row, exit_row, last_row, today, open_row=None,
             price = float(last_row[column])
         if not np.isfinite(price):
             continue
+        want = _lots(price, float(CONFIG["amount"]))
         spent = _buy(C, code, price, cash_left)
+        bought = 0
         if spent > 0:
+            if np.isfinite(price) and price > 0:
+                bought = int(round(spent / price / 100.0)) * 100
             _STATE.held_since[code] = today
             # 建仓当日的浮盈从 0 起算, 不能继承上一轮持仓的峰值
             _STATE.peak[code] = 0.0
             cash_left -= spent
             slots -= 1
+        if live and CONFIG["live_trade"]:
+            remaining = want - bought
+            if remaining >= 100:
+                # 卖单回笼资金未到账或资金不足: 剩余量入非阻塞补买队列,
+                # 不阻塞后续标的, 由 2s 定时器在资金可用后补买。
+                _queue_refill(code, price, remaining)
+                if bought <= 0:
+                    slots -= 1
 
 
 def _live_price_row(C, market):
     """实盘判断止损用的最新分笔价；取不到就退回昨收。
 
     只取持仓标的 —— 对全市场几千只调 get_full_tick 会让客户端向行情服务器
-    请求全推, 触发 QMT 的网络访问拦截。买入价由 passorder 的 prType=5
-    (最新价) 交给客户端, 这里的价格只用于判断止损与信号, 用昨收即可。
+    请求全推, 触发 QMT 的网络访问拦截。买入价由 passorder 的 prType=14
+    (对手价) 交给客户端, 这里的价格只用于判断止损与信号, 用昨收即可。
     """
     row = np.array(market.close[-1], dtype=np.float64, copy=True)
     held = [code for code in _positions(C) if code in market.symbols]
@@ -992,8 +1190,229 @@ class _State(object):
         self.band_pending = []
         self.band_filled = set()
         self.band_date = None
+        # 实盘工程护栏: 委托跟踪 / 补买队列 / 成交账本 / 当日幂等
+        self.boot_at = ""
+        self.submitted = {}
+        self.cancel_requested = set()
+        self.resubmit_tally = {}
+        self.order_seq = 0
+        self.refill_queue = []
+        self.book = {}
+        self.seen_trades = set()
+        self.last_open_date = None
+        self.catchup_flag = False
+        self.catchup_next_ts = 0.0
+        self.snapshot_date = None
+        self.kv_warned = False
 
 _STATE = _State()
+
+
+def _kv_base():
+    tag = str(CONFIG.get("strategy_id") or "qmt-export")
+    acct = str(CONFIG.get("account_id") or "default")
+    return "qmt-export_%s_stock_%s" % (tag[:24], acct)
+
+
+def _load_kv(key):
+    try:
+        raw, rc, err_txt = get_py_key(key)
+        if rc != 0:
+            print("[kv] 读取失败 %s errid=%s %s" % (key, rc, err_txt))
+            return None
+        return raw
+    except Exception as exc:
+        print("[kv] 读取异常 %s: %s" % (key, exc))
+        return None
+
+
+def _save_kv(key, value):
+    try:
+        rc, err_txt = save_py_key(key, value)
+        if rc != 0:
+            print("[kv] 写入失败 %s errid=%s %s" % (key, rc, err_txt))
+            return False
+        return True
+    except Exception as exc:
+        print("[kv] 写入异常 %s: %s" % (key, exc))
+        return False
+
+
+def _load_guard():
+    raw = _load_kv(_kv_base() + "_OPEN")
+    if raw:
+        _STATE.last_open_date = str(raw).strip() or None
+        print("[guard] 恢复当日调仓标记: %s" % _STATE.last_open_date)
+
+
+def _commit_guard(day):
+    if _save_kv(_kv_base() + "_OPEN", day):
+        _STATE.last_open_date = day
+
+
+def _load_book():
+    raw = _load_kv(_kv_base())
+    if not raw:
+        _STATE.book = {}
+        return
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        print("[book] 账本内容不是合法 JSON, 按空账本处理")
+        _STATE.book = {}
+        return
+    book = {}
+    if isinstance(parsed, dict):
+        for code, rec in parsed.items():
+            try:
+                qty = int(rec.get("volume", 0))
+            except Exception:
+                qty = 0
+            if qty > 0:
+                book[str(code)] = {"volume": qty}
+    _STATE.book = book
+    print("[book] 恢复策略账本: %s" % _STATE.book)
+
+
+def _save_book():
+    try:
+        encoded = json.dumps(_STATE.book, separators=(",", ":"))
+    except Exception:
+        return
+    _save_kv(_kv_base(), encoded)
+
+
+def _reconcile_on_boot(C):
+    """启动对账: 先查 ACCOUNT 确认已登录, 防止未登录空持仓把账本清空。"""
+    if getattr(C, "do_back_test", False):
+        return
+    if not _account_ready(C):
+        print("[book] 未取到账户记录(可能尚未登录), 跳过启动对账以保护账本")
+        return
+    account = _account(C)
+    actual = {}
+    try:
+        rows = get_trade_detail_data(account, "stock", "position") or []
+    except Exception:
+        rows = []
+    for rec in rows:
+        code = "%s.%s" % (
+            getattr(rec, "m_strInstrumentID", ""),
+            getattr(rec, "m_strExchangeID", ""))
+        qty = int(getattr(rec, "m_nVolume", 0) or 0)
+        if qty > 0:
+            actual[code] = qty
+    for code in list(_STATE.book.keys()):
+        held = int(_STATE.book[code].get("volume", 0))
+        if code not in actual or actual[code] <= 0:
+            print("[book] 柜台已无 %s, 移出策略账本" % code)
+            _STATE.book.pop(code, None)
+        elif held > actual[code]:
+            print("[book] %s 账本量 %d 高于柜台 %d, 收敛" % (code, held, actual[code]))
+            _STATE.book[code]["volume"] = actual[code]
+    _save_book()
+    print("[book] 启动对账完成: %s" % _STATE.book)
+
+
+def _cancel_stale_on_boot(C):
+    """启动时撤销上次运行遗留的挂单(只撤本策略备注前缀的委托)。"""
+    if not CONFIG["live_trade"] or getattr(C, "do_back_test", False):
+        return
+    boot = _STATE.boot_at or ""
+    account = _account(C)
+    if not account:
+        return
+    for rec in _order_rows(C):
+        status = int(getattr(rec, "m_nOrderStatus", 0) or 0)
+        if status not in _ORDER_OPEN:
+            continue
+        stamp = ((getattr(rec, "m_strInsertDate", "") or "")
+                 + (getattr(rec, "m_strInsertTime", "") or ""))
+        if boot and stamp >= boot:
+            continue
+        sysid = getattr(rec, "m_strOrderSysID", "") or ""
+        if sysid:
+            cancel(sysid, account, "stock", C)
+            print("[guard] 撤销遗留委托 %s %s" % (sysid, stamp))
+
+
+def _claim_deal(dealInfo):
+    """认领本策略成交: 备注前缀 + 启动前过滤 + 成交号去重, 写入账本。"""
+    remark = getattr(dealInfo, "m_strRemark", "") or ""
+    if not remark.startswith(_ORDER_PREFIX):
+        return
+    boot = _STATE.boot_at or ""
+    evt_stamp = ((getattr(dealInfo, "m_strTradeDate", "") or "")
+                 + (getattr(dealInfo, "m_strTradeTime", "") or ""))
+    if boot and evt_stamp and evt_stamp < boot:
+        return
+    qty = int(getattr(dealInfo, "m_nVolume", 0) or 0)
+    if qty <= 0:
+        return
+    exec_id = getattr(dealInfo, "m_strTradeID", "") or ""
+    if exec_id and exec_id in _STATE.seen_trades:
+        return
+    if exec_id:
+        _STATE.seen_trades.add(exec_id)
+    code = "%s.%s" % (
+        getattr(dealInfo, "m_strInstrumentID", ""),
+        getattr(dealInfo, "m_strExchangeID", ""))
+    buy = int(getattr(dealInfo, "m_nOffsetFlag", 0) or 0) == _DIR_BUY
+    prev = int(_STATE.book.get(code, {}).get("volume", 0))
+    nxt = prev + qty if buy else prev - qty
+    if nxt <= 0:
+        _STATE.book.pop(code, None)
+    else:
+        _STATE.book[code] = {"volume": nxt}
+    if buy:
+        if nxt > 0 and code not in _STATE.held_since:
+            _STATE.held_since[code] = int(time.strftime("%Y%m%d"))
+            _STATE.peak.setdefault(code, 0.0)
+    elif nxt <= 0:
+        _STATE.held_since.pop(code, None)
+        _STATE.peak.pop(code, None)
+    print("[deal] %s %s %d -> %d" % (
+        "BUY" if buy else "SELL", code, qty, max(nxt, 0)))
+    _save_book()
+
+
+def deal_callback(C, dealInfo):
+    """QMT 成交回报入口; 回测不触发。"""
+    if getattr(C, "do_back_test", False):
+        return
+    _claim_deal(dealInfo)
+
+
+def _on_monitor(C):
+    """2s 定时器: 盘中补跑/撤单超时/撤单重报/资金回笼补买/收盘清队列。"""
+    if getattr(C, "do_back_test", False):
+        return
+    if not CONFIG["live_trade"]:
+        return
+    import datetime as dt
+    now = dt.datetime.now()
+    today = time.strftime("%Y%m%d")
+    minutes = now.hour * 60 + now.minute
+    if minutes >= 15 * 60 + 5:
+        if _STATE.snapshot_date != today:
+            _STATE.snapshot_date = today
+            print("[close] %s 收盘快照: 可用资金 %.2f 可卖持仓=%s 账本=%s" % (
+                today, _available_cash(C), sorted(_positions(C)), _STATE.book))
+            _STATE.refill_queue = []
+            _STATE.submitted = {}
+            _STATE.cancel_requested = set()
+        return
+    if not _in_session(now):
+        return
+    if not _account_ready(C):
+        return
+    if _STATE.catchup_flag:
+        now_ts = time.time()
+        if now_ts >= _STATE.catchup_next_ts:
+            _STATE.catchup_next_ts = now_ts + 60.0
+            _on_open(C)
+    _sweep_orders(C)
+    _process_refill(C)
 
 
 def init(C):
@@ -1001,12 +1420,20 @@ def init(C):
     if C.do_back_test:
         return
     import datetime as dt
+    _STATE.boot_at = time.strftime("%Y%m%d%H%M%S")
+    if CONFIG["live_trade"]:
+        _load_book()
+        _reconcile_on_boot(C)
+        _load_guard()
+        _cancel_stale_on_boot(C)
     if MINUTE_MODE:
         # 分钟模式: 实盘每 1 分钟重算一次当日分钟特征并择机下单。
         # 用新版 schedule_run (run_time 已是旧接口, qmt-lint 会拦);
         # 起始时间取今日 09:31, 已过点会立即触发第一根再按分钟重复。
         C.schedule_run(_on_minute, time.strftime("%Y%m%d") + "093100",
                        -1, dt.timedelta(minutes=1), "qmt-minute")
+        C.schedule_run(_on_monitor, time.strftime("%Y%m%d") + "093100",
+                       -1, dt.timedelta(seconds=2), "qmt-monitor")
         return
     # CONFIG["trade_time"] 是 strftime 模板, schedule_run 需要具体日期串
     # (yyyymmddHHMMSS) 或 datetime; 直接传模板会 strptime 失败。
@@ -1014,11 +1441,19 @@ def init(C):
     # 每日一次: interval=1 天 + repeat_times=-1 (不限次数)
     C.schedule_run(_on_open, time_point, -1,
                    dt.timedelta(days=1), "qmt-export")
+    C.schedule_run(_on_monitor, time.strftime("%Y%m%d") + "093200",
+                   -1, dt.timedelta(seconds=2), "qmt-monitor")
     if HAS_MATRIX_STRATEGY:
         # 盘中价格区间触发: 每分钟检查昨夜信号行上的 entry_price_low/high。
         # 没有待触发单时回调立刻返回, 不发行情请求。
         C.schedule_run(_on_entry_band, time.strftime("%Y%m%d") + "093200",
                        -1, dt.timedelta(minutes=1), "qmt-entry-band")
+    now = dt.datetime.now()
+    hms = now.strftime("%H%M%S")
+    if time_point[8:14] < hms < "145700":
+        # 盘中启动: 补跑当日开盘调仓(由 2s 定时器在登录后立即触发)
+        _STATE.catchup_flag = True
+        print("[boot] 盘中启动, 将在账户登录后补跑一次当日调仓")
 
 
 def after_init(C):
@@ -1083,24 +1518,43 @@ def _signal_row(market, entry_fill):
 
 def _on_open(C):
     """实盘盘前：重算最近窗口，按上一交易日收盘信号下单。"""
+    if getattr(C, "do_back_test", False):
+        return
+    today = time.strftime("%Y%m%d")
+    if _STATE.last_open_date == today:
+        print("[guard] %s 当日调仓已执行, 跳过重复执行" % today)
+        _STATE.catchup_flag = False
+        return
+    if CONFIG["live_trade"] and not _account_ready(C):
+        print("[guard] 未取到账户数据(可能尚未登录), 本轮跳过, 等待补跑")
+        _STATE.catchup_flag = True
+        return
     # 股本每天可能变 (解禁 / 回购), 缓存跨天会拿到陈旧流通股本
     _INSTRUMENT_CACHE.clear()
     market = _build_market(C, _STATE.codes, int(WARMUP_BARS) + 5, "")
     if market is None:
         print("warn: no market data at open (本地没有该股票池的日线历史? "
               "需在 QMT 客户端下载)")
+        _STATE.catchup_flag = True
         return
     entry, exit_, score, band_low, band_high = _signals(market)
     row = _signal_row(market, CONFIG.get("entry_fill", "open_t+1"))
-    today = time.strftime("%Y%m%d")
     _STATE.band_pending = []
     _STATE.band_filled = set()
     _STATE.band_date = today
+    _STATE.submitted = {}
+    _STATE.cancel_requested = set()
+    _STATE.resubmit_tally = {}
+    _STATE.refill_queue = []
     _trade(C, market, entry[row], exit_[row],
            _live_price_row(C, market), int(market.trading_dates[row]),
            entry_price_low=band_low[row] if band_low is not None else None,
            entry_price_high=band_high[row] if band_high is not None else None,
            exec_date=int(today))
+    _STATE.last_open_date = today
+    _STATE.catchup_flag = False
+    if CONFIG["live_trade"]:
+        _commit_guard(today)
 
 def _on_entry_band(C, now=None):
     """实盘每分钟: 扫描当日已走出的 1 分钟 K, 触发挂起的区间入场单。"""
@@ -1116,6 +1570,8 @@ def _on_entry_band(C, now=None):
         _STATE.band_pending = []
         return
     if not _in_session(now):
+        return
+    if CONFIG["live_trade"] and not _account_ready(C):
         return
     codes = [item["code"] for item in _STATE.band_pending]
     raw = _fetch_minute(C, codes, 240, "")
@@ -1133,12 +1589,16 @@ def _on_entry_band(C, now=None):
         held = set(_positions(C)) | _STATE.band_filled
         if len(held) >= int(CONFIG["max_positions"]):
             continue  # 仓位已满: 视为错过, 不再挂起
+        want = _lots(price, float(CONFIG["amount"]))
         spent = _buy(C, code, price, cash_left)
         if spent > 0:
             _STATE.held_since[code] = int(today)
             _STATE.peak[code] = 0.0
             _STATE.band_filled.add(code)
             cash_left -= spent
+            if CONFIG["live_trade"] and np.isfinite(price) and price > 0:
+                bought = int(round(spent / price / 100.0)) * 100
+                _queue_refill(code, price, want - bought)
             continue
         remaining.append(item)
     _STATE.band_pending = remaining
@@ -1685,6 +2145,8 @@ def build_qmt_script(
     config.setdefault("max_positions", 5)
     config.setdefault("universe", "沪深A股")
     config.setdefault("trade_time", "%Y%m%d093200")
+    config.setdefault("order_ttl_sec", 30)
+    config.setdefault("resubmit_limit", 5)
     if int(config.get("warmup_bars") or 0) <= 0:
         # 与 app/backtest/strategy.py 同口径: max(60, 策略声明, 评分字段预热)
         from app.strategy.scoring import effective_scoring, scoring_warmup_bars
@@ -1717,6 +2179,7 @@ def build_qmt_script(
     script = "\n".join([
         _header(strategy, strategy_id, strategy.meta),
         "import time",
+        "import json",
         "import numpy as np",
         "",
         "# xtquant 原生接口: 返回值是纯 Python 对象, 能跨进程传;",
