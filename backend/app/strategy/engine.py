@@ -265,6 +265,10 @@ class StrategyDef:
     # 挖掘冠军在弱市满仓会吃满 beta, 发布物必须能声明「只在某类行情开仓」,
     # 否则门禁评的是无过滤版本、发布出去的也只能是无过滤版本。
     regime_filter: dict | None = None
+    # 模块 EXIT_ON_PROFIT_OPEN 常量: 持仓状态下开盘价 > 买入价即按开盘价卖出。
+    # 与固定涨幅 TAKE_PROFIT 独立, 不经过百分比归一化 (语义是「任意浮盈开盘即卖」)。
+    take_profit: float | None = None
+    exit_on_profit_open: bool = False
 
 
 @dataclass
@@ -681,6 +685,7 @@ class StrategyEngine:
             trailing_take_profit_activate=getattr(mod, "TRAILING_TAKE_PROFIT_ACTIVATE", None),
             trailing_take_profit_drawdown=getattr(mod, "TRAILING_TAKE_PROFIT_DRAWDOWN", None),
             max_hold_days=getattr(mod, "MAX_HOLD_DAYS", None),
+            take_profit=getattr(mod, "TAKE_PROFIT", None),
             filter_fn=filter_fn,
             filter_history_fn=filter_history_fn,
             required_features=_resolve_required_features(meta, mod, filter_history_fn, path),
@@ -694,6 +699,7 @@ class StrategyEngine:
             minute_daily_bars=minute_daily_bars,
             scoring_columns=scoring_columns,
             regime_filter=_normalize_regime_filter(getattr(mod, "REGIME_FILTER", None)),
+            exit_on_profit_open=bool(getattr(mod, "EXIT_ON_PROFIT_OPEN", False)),
         )
 
     def reload(self) -> None:

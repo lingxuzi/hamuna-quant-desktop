@@ -6,6 +6,11 @@
   (公告多在盘后发布, 保守取 T+1 生效), 此前保持 null;
 - 财报历史按 (symbol, period_end) 累积 (见 services/financial_sync.py),
   同一期以最新公告为准;
+- metrics 历史期覆盖不全时, 用 income / balance_sheet / cash_flow 三大报表
+  按当期口径重算历史指标兜底 (metrics 非空值优先); 估值 TTM 每股序列同样
+  由报表 + 历史总股本现算, 覆盖完整历史区间而非最新一期;
+- 上游历史行的 announce_date 会被写成下一年同期公告日, 读取时按披露滞后
+  还原真实公告日 (见 _apply_effective_announce_dates);
 - 无财务数据的标的/日期一律为 null, 绝不填 0 (填 0 会污染截面排名,
   例如资产负债率 0 会被当成最优杠杆)。下游 IC/分层/评分对 null 自动剔除。
 
@@ -90,6 +95,354 @@ def _date_expr(column: str) -> pl.Expr:
     return pl.col(column).cast(pl.Utf8).str.slice(0, 10).str.to_date(strict=False)
 
 
+# 上游历史行的 announce_date 会被写成下一年同期的公告日 (fuyao report_date_ms
+# 在次年同期作为比较期出现时刷新), 正常披露滞后 0~180 天; 超出区间视为错位。
+_ANNOUNCE_ROLLOVER_LAG_DAYS = 180
+
+# 可由三大报表重算的历史指标 (与 metrics 表列名、单位一致)。
+# 不可历史还原的列: bps (归母净资产口径与报表 total_equity 差少数股东权益,
+# 反推误差可达 2 倍)、current_ratio / quick_ratio / cash_ratio (缺流动负债
+# 与存货明细)、long_term_debt_equity_ratio (缺非流动负债明细)。
+_STATEMENT_METRIC_COLUMNS = (
+    "gross_margin",
+    "net_margin",
+    "roe",
+    "roa",
+    "debt_to_asset_ratio",
+    "revenue_yoy",
+    "net_income_yoy",
+    "calculate_operating_profit_yoy_growth_ratio",
+    "net_profit_cash_content",
+    "operating_cash_to_revenue",
+    "total_assets_turnover_ratio",
+    "total_assets_growth_ratio",
+)
+
+
+def _ratio_expr(numerator: pl.Expr, denominator: pl.Expr, scale: float = 1.0) -> pl.Expr:
+    return (
+        pl.when(
+            numerator.is_not_null()
+            & denominator.is_not_null()
+            & (denominator != 0)
+        )
+        .then(numerator / denominator * scale)
+        .otherwise(pl.lit(None, dtype=pl.Float64))
+    )
+
+
+def _apply_effective_announce_dates(frame: pl.DataFrame) -> pl.DataFrame:
+    """修正历史报告期 announce_date 被写成下一年同期公告日的错位。
+
+    frame 需含 symbol / _pe (报告期 Date) / _announce (原始公告日 Date)。
+    正常披露滞后 0~180 天, 超出视为错位: 优先用「上一年同期行的原始公告日」
+    还原原始披露日 (该行的公告日即本期真实披露日), 缺失时退到法定披露截止日
+    (一季报 4-30, 中报 8-31, 三季报 10-31, 年报次年 4-30), 且不早于报告期。
+    """
+    if frame.is_empty() or not {"symbol", "_pe", "_announce"} <= set(frame.columns):
+        return frame
+    base = frame.with_row_index("_row_id").with_columns(
+        pl.col("_pe").dt.year().alias("_year"),
+        pl.col("_pe").dt.month().alias("_month"),
+        (pl.col("_announce") - pl.col("_pe")).dt.total_days().alias("_lag"),
+    )
+    prior = (
+        base.select(
+            "symbol",
+            pl.col("_pe").dt.offset_by("1y").alias("_pe"),
+            pl.col("_announce").alias("_prior_announce"),
+        )
+        .filter(pl.col("_pe").is_not_null())
+        .unique(subset=["symbol", "_pe"], keep="last")
+    )
+    base = base.join(prior, on=["symbol", "_pe"], how="left")
+    deadline = (
+        pl.when(pl.col("_month") == 3).then(pl.date(pl.col("_year"), 4, 30))
+        .when(pl.col("_month") == 6).then(pl.date(pl.col("_year"), 8, 31))
+        .when(pl.col("_month") == 9).then(pl.date(pl.col("_year"), 10, 31))
+        .when(pl.col("_month") == 12).then(pl.date(pl.col("_year") + 1, 4, 30))
+        .otherwise(pl.col("_pe"))
+    )
+    suspect = (
+        pl.col("_announce").is_not_null()
+        & pl.col("_pe").is_not_null()
+        & (
+            (pl.col("_lag") < 0)
+            | (pl.col("_lag") > _ANNOUNCE_ROLLOVER_LAG_DAYS)
+        )
+    )
+    recovered = (
+        pl.when(
+            pl.col("_prior_announce").is_not_null()
+            & (pl.col("_prior_announce") >= pl.col("_pe"))
+        )
+        .then(pl.col("_prior_announce"))
+        .otherwise(deadline)
+    )
+    out = base.with_columns(
+        pl.when(suspect).then(recovered).otherwise(pl.col("_announce")).alias("_announce")
+    )
+    return out.sort("_row_id").drop(
+        "_row_id", "_year", "_month", "_lag", "_prior_announce"
+    )
+
+
+def _normalize_announce_dates(frame: pl.DataFrame) -> pl.DataFrame:
+    """把 frame 的 announce_date 修正为真实披露日 (保持字符串列不变)。"""
+    if "period_end" not in frame.columns or "announce_date" not in frame.columns:
+        return frame
+    enriched = frame.with_columns(
+        _date_expr("period_end").alias("_pe"),
+        _date_expr("announce_date").alias("_announce"),
+    )
+    corrected = _apply_effective_announce_dates(enriched)
+    return corrected.with_columns(
+        pl.coalesce(
+            pl.col("_announce").cast(pl.Utf8),
+            pl.col("announce_date").cast(pl.Utf8),
+        ).alias("announce_date")
+    ).drop("_pe", "_announce")
+
+
+def _statement_base(
+    frame: pl.DataFrame | None,
+    value_columns: tuple[str, ...],
+) -> pl.DataFrame | None:
+    """单张报表规范为 (symbol, _pe, _announce, 数值列), 并修正公告日。"""
+    if frame is None or not {"symbol", "period_end", "announce_date"} <= set(frame.columns):
+        return None
+    present = [c for c in value_columns if c in frame.columns]
+    if not present:
+        return None
+    base = (
+        frame.select(
+            pl.col("symbol").cast(pl.Utf8),
+            _date_expr("period_end").alias("_pe"),
+            _date_expr("announce_date").alias("_announce"),
+            *[pl.col(c).cast(pl.Float64, strict=False).alias(c) for c in present],
+        )
+        .filter(
+            pl.col("symbol").is_not_null()
+            & pl.col("_pe").is_not_null()
+            & pl.col("_announce").is_not_null()
+        )
+        .sort(["symbol", "_pe", "_announce"])
+        .unique(subset=["symbol", "_pe"], keep="last")
+    )
+    if base.is_empty():
+        return None
+    return _apply_effective_announce_dates(base)
+
+
+def _statement_metrics(data_dir: Path) -> pl.DataFrame | None:
+    """从 income / balance_sheet / cash_flow 重算历史财务指标。
+
+    metrics 表的历史期覆盖不全 (中心指标接口配额受限, 多数标的只有最近一期),
+    但三大报表有完整多期历史。这里按 metrics 表口径与单位重算:
+    - 利润率/周转/现金含量类按累计口径直接计算 (metrics 表同口径为累计值);
+    - ROE / ROA 分母用「期初 (上年末) 与期末平均」, 缺上年末时为空, 不近似;
+    - 同比分母口径同 metrics: 对上年同期值取绝对值后计算。
+    ROE 归属母公司口径与 metrics 披露值可能有小数级差异, 合并时 metrics
+    非空值优先, 此处仅作历史兜底。
+    返回列: symbol, _pe, announce_date (Utf8), 以及可计算的指标列。
+    """
+    income = _statement_base(
+        _read_table(data_dir, "income"),
+        (
+            "revenue",
+            "operating_cost",
+            "net_income",
+            "net_income_attributable",
+            "operating_profit",
+        ),
+    )
+    balance = _statement_base(
+        _read_table(data_dir, "balance_sheet"),
+        ("total_assets", "total_liabilities", "total_equity"),
+    )
+    cash_flow = _statement_base(
+        _read_table(data_dir, "cash_flow"),
+        ("net_operating_cash_flow",),
+    )
+    parts = [
+        (name, base)
+        for name, base in (("income", income), ("balance", balance), ("cash", cash_flow))
+        if base is not None
+    ]
+    if not parts:
+        return None
+    announce_names: list[str] = []
+    merged: pl.DataFrame | None = None
+    for name, base in parts:
+        announce_name = f"_announce_{name}"
+        announce_names.append(announce_name)
+        part = base.rename({"_announce": announce_name})
+        merged = (
+            part if merged is None
+            else merged.join(part, on=["symbol", "_pe"], how="full", coalesce=True)
+        )
+    assert merged is not None
+    merged = merged.with_columns(
+        pl.max_horizontal(*announce_names).alias("_announce")
+    )
+
+    yoy_columns = [
+        c for c in ("revenue", "net_income_attributable", "operating_profit")
+        if c in merged.columns
+    ]
+    if yoy_columns:
+        prior = (
+            merged.select(
+                "symbol",
+                pl.col("_pe").dt.offset_by("1y").alias("_pe"),
+                *[pl.col(c).alias(f"{c}__prev") for c in yoy_columns],
+            )
+            .filter(pl.col("_pe").is_not_null())
+            .unique(subset=["symbol", "_pe"], keep="last")
+        )
+        merged = merged.join(prior, on=["symbol", "_pe"], how="left")
+
+    ye_columns = [
+        c for c in ("total_assets", "total_equity") if c in merged.columns
+    ]
+    if ye_columns:
+        year_end = (
+            merged.filter(pl.col("_pe").dt.month() == 12)
+            .select(
+                "symbol",
+                (pl.col("_pe").dt.year() + 1).alias("_ye_year"),
+                *[pl.col(c).alias(f"{c}__ye") for c in ye_columns],
+            )
+            .unique(subset=["symbol", "_ye_year"], keep="last")
+        )
+        merged = merged.with_columns(
+            pl.col("_pe").dt.year().alias("_year")
+        ).join(
+            year_end,
+            left_on=["symbol", "_year"],
+            right_on=["symbol", "_ye_year"],
+            how="left",
+        )
+
+    cols = set(merged.columns)
+    expressions: dict[str, pl.Expr] = {}
+    if {"revenue", "operating_cost"} <= cols:
+        expressions["gross_margin"] = _ratio_expr(
+            pl.col("revenue") - pl.col("operating_cost"), pl.col("revenue"), 100.0
+        )
+    if {"net_income", "revenue"} <= cols:
+        expressions["net_margin"] = _ratio_expr(
+            pl.col("net_income"), pl.col("revenue"), 100.0
+        )
+    if {"total_liabilities", "total_assets"} <= cols:
+        expressions["debt_to_asset_ratio"] = _ratio_expr(
+            pl.col("total_liabilities"), pl.col("total_assets"), 100.0
+        )
+    avg_assets = None
+    if {"total_assets", "total_assets__ye"} <= cols:
+        avg_assets = (
+            pl.col("total_assets") + pl.col("total_assets__ye")
+        ) / 2.0
+    if avg_assets is not None and "net_income" in cols:
+        expressions["roa"] = _ratio_expr(pl.col("net_income"), avg_assets, 100.0)
+    if avg_assets is not None and "revenue" in cols:
+        expressions["total_assets_turnover_ratio"] = _ratio_expr(
+            pl.col("revenue"), avg_assets
+        )
+    if {"total_assets", "total_assets__ye"} <= cols:
+        expressions["total_assets_growth_ratio"] = _ratio_expr(
+            pl.col("total_assets") - pl.col("total_assets__ye"),
+            pl.col("total_assets__ye"),
+            100.0,
+        )
+    if {"total_equity", "total_equity__ye", "net_income_attributable"} <= cols:
+        avg_equity = (
+            pl.col("total_equity") + pl.col("total_equity__ye")
+        ) / 2.0
+        expressions["roe"] = _ratio_expr(
+            pl.col("net_income_attributable"), avg_equity, 100.0
+        )
+    if {"revenue", "revenue__prev"} <= cols:
+        expressions["revenue_yoy"] = _ratio_expr(
+            pl.col("revenue") - pl.col("revenue__prev"),
+            pl.col("revenue__prev").abs(),
+            100.0,
+        )
+    if {"net_income_attributable", "net_income_attributable__prev"} <= cols:
+        expressions["net_income_yoy"] = _ratio_expr(
+            pl.col("net_income_attributable") - pl.col("net_income_attributable__prev"),
+            pl.col("net_income_attributable__prev").abs(),
+            100.0,
+        )
+    if {"operating_profit", "operating_profit__prev"} <= cols:
+        expressions["calculate_operating_profit_yoy_growth_ratio"] = _ratio_expr(
+            pl.col("operating_profit") - pl.col("operating_profit__prev"),
+            pl.col("operating_profit__prev").abs(),
+            100.0,
+        )
+    if {"net_operating_cash_flow", "net_income_attributable"} <= cols:
+        expressions["net_profit_cash_content"] = _ratio_expr(
+            pl.col("net_operating_cash_flow"),
+            pl.col("net_income_attributable"),
+            100.0,
+        )
+    if {"net_operating_cash_flow", "revenue"} <= cols:
+        expressions["operating_cash_to_revenue"] = _ratio_expr(
+            pl.col("net_operating_cash_flow"), pl.col("revenue"), 100.0
+        )
+    if not expressions:
+        return None
+    out = merged.with_columns(
+        [expr.alias(name) for name, expr in expressions.items()]
+    )
+    return out.select(
+        "symbol",
+        "_pe",
+        pl.col("_announce").cast(pl.Utf8).alias("announce_date"),
+        *[pl.col(name).alias(name) for name in expressions],
+    )
+
+
+def _merge_derived_metrics(
+    frame: pl.DataFrame,
+    derived: pl.DataFrame | None,
+) -> pl.DataFrame:
+    """把报表重算的历史指标并进 metrics 快照。
+
+    - metrics 缺整期时补行 (让历史区间有财务因子);
+    - 同期行 metrics 指标为空时用重算值兜底, metrics 非空值优先。
+    """
+    if derived is None or derived.is_empty() or "period_end" not in frame.columns:
+        return frame
+    derived_columns = [c for c in _STATEMENT_METRIC_COLUMNS if c in derived.columns]
+    if not derived_columns:
+        return frame
+    base = frame.with_columns(_date_expr("period_end").alias("_pe"))
+    missing_cols = [c for c in derived_columns if c not in base.columns]
+    if missing_cols:
+        base = base.with_columns([
+            pl.lit(None, dtype=pl.Float64).alias(c) for c in missing_cols
+        ])
+    missing_rows = derived.join(
+        base.select("symbol", "_pe").unique(), on=["symbol", "_pe"], how="anti"
+    )
+    if not missing_rows.is_empty():
+        extra = missing_rows.with_columns(
+            pl.col("_pe").cast(pl.Utf8).alias("period_end")
+        ).drop("_pe")
+        base = pl.concat([base, extra], how="diagonal_relaxed")
+    fill = derived.select(
+        "symbol",
+        "_pe",
+        *[pl.col(c).alias(f"_{c}_derived") for c in derived_columns],
+    )
+    joined = base.join(fill, on=["symbol", "_pe"], how="left")
+    return joined.with_columns([
+        pl.coalesce(pl.col(c), pl.col(f"_{c}_derived")).alias(c)
+        for c in derived_columns
+    ]).drop([f"_{c}_derived" for c in derived_columns] + ["_pe"])
+
+
 def _ttm_frame(frame: pl.DataFrame, value_columns: list[str]) -> pl.DataFrame:
     """累计口径 (YTD) 报表列 → TTM。
 
@@ -106,6 +459,7 @@ def _ttm_frame(frame: pl.DataFrame, value_columns: list[str]) -> pl.DataFrame:
     )
     if base.is_empty():
         return base
+    base = _apply_effective_announce_dates(base)
     base = base.with_columns(
         pl.col("_pe").dt.year().alias("_year"),
         pl.col("_pe").dt.month().alias("_month"),
@@ -294,6 +648,8 @@ def load_fundamental_snapshot(data_dir: Path | None) -> pl.DataFrame | None:
     if not {"symbol", "announce_date"} <= set(frame.columns):
         logger.warning("财务指标快照缺少 symbol/announce_date 列")
         return None
+    frame = _normalize_announce_dates(frame)
+    frame = _merge_derived_metrics(frame, _statement_metrics(data_dir))
     frame = _with_valuation_columns(frame, data_dir)
     needed = {"symbol", "announce_date"} | {
         spec["column"] for spec in FUNDAMENTAL_FACTORS.values()

@@ -33,6 +33,9 @@ OPENAI_DEFAULT_REASONING_EFFORT = "high"
 CHAT_COMPLETIONS_PROTOCOL = "chat_completions"
 RESPONSES_PROTOCOL = "responses"
 _SUPPORTED_PROTOCOLS = {CHAT_COMPLETIONS_PROTOCOL, RESPONSES_PROTOCOL}
+# 策略生成链路的固定采样种子: 同一提示词在不同机器/进程上应尽量得到同一份代码。
+# 只对支持 seed 的 OpenAI 兼容供应商生效; 被拒绝时由 _openai_retry_kwargs 去掉。
+STRATEGY_GENERATION_SEED = 42
 
 _CODEX_ENV_ALLOWLIST = (
     "PATH",
@@ -360,6 +363,7 @@ async def generate_ai_text(
     temperature: float | None = 0.3,
     max_tokens: int | None = 3000,
     timeout: float = 180.0,
+    seed: int | None = None,
 ) -> str:
     """Return a complete AI response from the currently configured provider.
 
@@ -367,6 +371,9 @@ async def generate_ai_text(
     (如 deepseek reasoner 系)的思考 token 计入 max_tokens 预算, 显式限制
     会挤占正文甚至全部吃光(正文 0 字 + finish=length), 长分析类调用应放开。
     显式传入的数值会被钳制到配置的输出上限 (AI 设置可调)。
+
+    seed 透传给 OpenAI 兼容 chat completions (供应商不支持时由
+    _openai_retry_kwargs 去掉该参数重试); Responses/Codex CLI 协议无此参数。
     """
     max_tokens = _resolve_max_tokens(max_tokens)
     _check_input_budget(messages, max_tokens=max_tokens)
@@ -386,6 +393,7 @@ async def generate_ai_text(
         temperature=temperature,
         max_tokens=max_tokens,
         timeout=timeout,
+        seed=seed,
     )
 
 
@@ -398,6 +406,7 @@ async def generate_ai_text_with_tools(
     max_tokens: int | None = 3000,
     timeout: float = 180.0,
     max_rounds: int = 4,
+    seed: int | None = None,
 ) -> list[dict]:
     """OpenAI 原生 tools 有界循环: 调用 → 逐条执行工具 → role:tool 回填 → 循环。
 
@@ -436,6 +445,7 @@ async def generate_ai_text_with_tools(
                 max_tokens=max_tokens,
                 timeout=timeout,
                 tools=tool_schemas,
+                seed=seed,
             )
         if message is None:
             return req_messages
@@ -513,6 +523,7 @@ async def stream_ai_text(
     max_tokens: int | None = 4000,
     timeout: float = 180.0,
     prefer_final_answer: bool = False,
+    seed: int | None = None,
 ) -> AsyncIterator[str]:
     """Yield text deltas from the configured provider.
 
@@ -521,6 +532,7 @@ async def stream_ai_text(
     lets compatible providers prioritize visible content over hidden reasoning.
 
     max_tokens=None 表示不限制输出(同 generate_ai_text 的说明)。
+    seed 透传口径同 generate_ai_text。
     """
     max_tokens = _resolve_max_tokens(max_tokens)
     _check_input_budget(messages, max_tokens=max_tokens)
@@ -546,6 +558,7 @@ async def stream_ai_text(
         max_tokens=max_tokens,
         timeout=timeout,
         prefer_final_answer=prefer_final_answer,
+        seed=seed,
     ):
         yield chunk
 
@@ -556,12 +569,14 @@ async def _run_openai_once(
     temperature: float | None,
     max_tokens: int | None,
     timeout: float,
+    seed: int | None = None,
 ) -> str:
     message = await _run_openai_message_once(
         messages,
         temperature=temperature,
         max_tokens=max_tokens,
         timeout=timeout,
+        seed=seed,
     )
     if message is None:
         return ""
@@ -575,6 +590,7 @@ async def _run_openai_message_once(
     max_tokens: int | None,
     timeout: float,
     tools: Sequence[dict] | None = None,
+    seed: int | None = None,
 ):
     """一次 OpenAI create() 调用, 返回完整 message (含 tool_calls, 而非仅 content)。
 
@@ -593,7 +609,9 @@ async def _run_openai_message_once(
             base_url=secrets_store.get_ai_config("ai_base_url", settings.ai_base_url),
         ) if tools else list(messages)
     )
-    kwargs = _openai_kwargs(temperature=temperature, max_tokens=max_tokens, tools=tools)
+    kwargs = _openai_kwargs(
+        temperature=temperature, max_tokens=max_tokens, tools=tools, seed=seed
+    )
     while True:
         try:
             resp = await client.chat.completions.create(
@@ -622,6 +640,7 @@ async def _stream_openai(
     max_tokens: int | None,
     timeout: float,
     prefer_final_answer: bool,
+    seed: int | None = None,
 ) -> AsyncIterator[str]:
     ai_key = secrets_store.get_ai_key()
     if not ai_key:
@@ -638,6 +657,7 @@ async def _stream_openai(
         model=model,
         base_url=base_url,
         prefer_final_answer=prefer_final_answer,
+        seed=seed,
     )
     while True:
         try:
@@ -801,6 +821,7 @@ async def probe_ai_config(
 _TEMP_REJECT_HINTS = ("temperature", "only 1 is allowed")
 _REASONING_EFFORT_REJECT_HINTS = ("reasoning_effort", "reasoning effort")
 _THINKING_BODY_REJECT_HINTS = ("thinking",)
+_SEED_REJECT_HINTS = ("seed",)
 
 
 def _is_temperature_rejected(exc: Exception) -> bool:
@@ -833,6 +854,16 @@ def _is_thinking_body_rejected(exc: Exception) -> bool:
     )
 
 
+def _is_seed_rejected(exc: Exception) -> bool:
+    """True if the upstream 400 specifically rejects the seed param."""
+    if getattr(exc, "status_code", None) != 400:
+        return False
+    text = _openai_error_detail(exc) or str(exc)
+    return _openai_error_param(exc) == "seed" or any(
+        h in text.lower() for h in _SEED_REJECT_HINTS
+    )
+
+
 def _openai_error_param(exc: Exception) -> str:
     body = getattr(exc, "body", None)
     if not isinstance(body, dict):
@@ -857,6 +888,9 @@ def _openai_retry_kwargs(exc: Exception, kwargs: dict) -> dict | None:
         # 重试; 报告若因此被推理挤占正文, 由 _iter_openai_text 显式报错。
         retry_kwargs.pop("extra_body")
         return retry_kwargs
+    if "seed" in retry_kwargs and _is_seed_rejected(exc):
+        retry_kwargs.pop("seed")
+        return retry_kwargs
     return None
 
 
@@ -871,6 +905,7 @@ def _openai_kwargs(
     base_url: str = "",
     prefer_final_answer: bool = False,
     tools: Sequence[dict] | None = None,
+    seed: int | None = None,
 ) -> dict:
     """Build OpenAI create() kwargs and map supported provider capabilities.
 
@@ -882,6 +917,8 @@ def _openai_kwargs(
         kwargs["max_tokens"] = max_tokens
     if temperature is not None:
         kwargs["temperature"] = temperature
+    if seed is not None:
+        kwargs["seed"] = int(seed)
     if current_ai_provider() == OPENAI_PROVIDER:
         reasoning_effort = current_openai_reasoning_effort()
         if reasoning_effort:

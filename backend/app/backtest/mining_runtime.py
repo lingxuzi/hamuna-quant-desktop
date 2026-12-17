@@ -31,6 +31,7 @@ from app.backtest.fundamentals import (
 )
 from app.backtest.mining import (
     MAX_FINALISTS,
+    MAX_MINING_FACTORS,
     CandidateEvaluation,
     FactorMetric,
     MiningBudget,
@@ -894,8 +895,8 @@ def _decode_runtime_request(
     unknown_factors = sorted(set(factor_names) - known_ids)
     if unknown_factors:
         raise ValueError(f"unknown mining factors: {unknown_factors}")
-    if len(factor_names) > 48:
-        raise ValueError("mining supports at most 48 factors")
+    if len(factor_names) > MAX_MINING_FACTORS:
+        raise ValueError(f"mining supports at most {MAX_MINING_FACTORS} factors")
 
     strategy_ids = tuple(str(value) for value in request.get("strategy_ids") or ())
     if len(set(strategy_ids)) != len(strategy_ids) or len(strategy_ids) > 8:

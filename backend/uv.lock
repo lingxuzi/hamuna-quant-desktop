@@ -2752,7 +2752,7 @@ wheels = [
 
 [[package]]
 name = "tickflow-stock-panel-backend"
-version = "0.3.47"
+version = "0.3.61"
 source = { editable = "." }
 dependencies = [
     { name = "apscheduler" },

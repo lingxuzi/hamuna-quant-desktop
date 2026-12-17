@@ -278,6 +278,26 @@ def test_openai_kwargs_none_max_tokens_omits_limit():
     assert ai_provider._openai_kwargs(temperature=None, max_tokens=8) == {"max_tokens": 8}
 
 
+def test_openai_kwargs_seed_and_targeted_400_fallback():
+    kwargs = ai_provider._openai_kwargs(temperature=0.0, max_tokens=None, seed=42)
+    assert kwargs["seed"] == 42
+
+    response = httpx.Response(
+        400,
+        json={"error": {"message": "unsupported parameter: seed", "param": "seed"}},
+        request=httpx.Request("POST", "https://example.com/v1/chat/completions"),
+    )
+    exc = openai.BadRequestError(
+        "bad request",
+        response=response,
+        body={"error": {"message": "unsupported parameter: seed", "param": "seed"}},
+    )
+    assert ai_provider._is_seed_rejected(exc) is True
+    retry = ai_provider._openai_retry_kwargs(exc, kwargs)
+    assert retry == {"temperature": 0.0}
+    assert kwargs["seed"] == 42
+
+
 def test_codex_prompt_none_max_tokens_skips_length_hint():
     prompt = ai_provider._codex_prompt([{"role": "user", "content": "hi"}], max_tokens=None)
     assert "Keep the final answer" not in prompt
@@ -400,7 +420,7 @@ async def test_generate_ai_text_clamps_max_tokens_to_config_cap(monkeypatch):
     monkeypatch.setattr(ai_provider, "current_ai_max_output_tokens", lambda: 3000)
     monkeypatch.setattr(ai_provider, "current_ai_context_window", lambda: 64000)
 
-    async def fake_run(messages, *, temperature, max_tokens, timeout):
+    async def fake_run(messages, *, temperature, max_tokens, timeout, seed=None):
         captured["max_tokens"] = max_tokens
         return "ok"
 
@@ -421,7 +441,7 @@ async def test_generate_ai_text_default_cap_and_none_passthrough(monkeypatch):
     monkeypatch.setattr(ai_provider, "current_ai_max_output_tokens", lambda: 4000)
     monkeypatch.setattr(ai_provider, "current_ai_context_window", lambda: 64000)
 
-    async def fake_run(messages, *, temperature, max_tokens, timeout):
+    async def fake_run(messages, *, temperature, max_tokens, timeout, seed=None):
         captured["max_tokens"] = max_tokens
         return "ok"
 

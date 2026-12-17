@@ -131,6 +131,40 @@ keyword argument）。`matrix_feature(market, "列名")`；`valid_shift(values,
 periods=1, valid_mask=None)`、`valid_rolling_mean/max/min/std/sum(values,
 valid_mask, window)` —— 参数名照抄，别改成 `valid`/`N`。
 
+### 矩阵策略通用契约（离场 / 打分 / 参数 / 规则一致性）
+
+**离场分两层，不要混用：**
+
+1. `exit` 掩码：无状态信号离场，只能表达「当日满足某条件就卖」，不能读取买入价；
+   没有信号卖点时可留全零，但必须由下面的顶层风控常量覆盖规则里的离场要求。
+2. 顶层风控常量（由撮合引擎按持仓成本执行，QMT 导出同口径）：
+   - `STOP_LOSS = -0.10`（也接受正数，按 `abs` 当比例）：相对买入价亏损达到阈值即止损；
+   - `EXIT_ON_PROFIT_OPEN = True`：持仓且非建仓日，开盘价 > 买入价即按开盘价卖出；
+   - `TAKE_PROFIT = 0.10`：固定涨幅止盈（最小 1%，不能表达「任意浮盈开盘即卖」）；
+   - `TRAILING_STOP`、`TRAILING_TAKE_PROFIT_ACTIVATE`、`TRAILING_TAKE_PROFIT_DRAWDOWN`、`MAX_HOLD_DAYS`。
+   风控离场优先于 `exit` 信号 / `MAX_HOLD_DAYS` / 期末强平；`EXIT_ON_PROFIT_OPEN` 优先级最高。
+   **`META.params` 里的风控参数不会自动传给撮合层**：不要声明 `stop_loss_pct` 之类却只在
+   `compute_signals` 里读一下不用；规则要止损就写顶层 `STOP_LOSS`，参数表里不要留死参数。
+
+**打分与排序只有一份真相：**
+
+- `META.scoring` 非空时，引擎按字段横截面归一化加权算分并覆盖 `compute_signals` 返回的
+  `score`；此时不要再手算同权重 `score`。`META.scoring = {}` 且 `order_by = "score"` 时，
+  才使用 `compute_signals` 返回的 `score`（可用于按自定义指标如 EHH 排序）。
+- 规则要求「按某指标降序取前 N 只」必须体现在 `entry` 掩码截断或 `score` 排序里；
+  `META.limit` 只影响选股展示，不影响回测持仓数（回测由 `max_positions` 控制）。
+- `META.params` 每个参数都必须在 `compute_signals` / `required_warmup_bars` 中真正被使用。
+
+**字段与有效性：**
+
+- `required_fields()` 只列 `compute_signals` 真正用到的非 OHLCV 字段，不留未使用字段；
+  OHLCV 直接 `market.open/high/low/close/volume`，其余一律 `matrix_feature`。
+- rolling / shift 的 `valid_mask` 用 `np.isfinite(源数组)`（或 `ooo_valid` 这类派生有效掩码），
+  不要用与源无关的 `valid`；`required_warmup_bars()` 覆盖最大窗口 + 所有 shift 的叠加。
+- 代码条件与 `RULES` 必须一一对应：不要私自加 `ehh > 0`、`momentum > 0` 等规则未写的过滤，
+  也不要漏掉规则里的排序 / 数量截断。规则里的盘中实时价条件日线矩阵无法表达，必须改用
+  `minute_filter` 或明确降级为日线口径；涨跌停/停牌由引擎自动拦截，不用手写。
+
 ## minute_filter 分钟策略
 
 `META.timeframes` 必须是 `["1m"]`，`META.asset_types` 必须是 `["stock"]`，只定义

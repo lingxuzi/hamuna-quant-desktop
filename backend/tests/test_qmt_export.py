@@ -84,7 +84,7 @@ def test_script_has_no_repository_imports_or_annotations(strategy_id: str) -> No
 def test_script_declares_required_constants(strategy_id: str) -> None:
     text = _build(strategy_id).decode("gbk")
     for name in ("PARAMS =", "CONFIG =", "SCORING =", "STOP_LOSS =",
-                 "MAX_HOLD_DAYS =", "TAKE_PROFIT =", "TRAILING_STOP =",
+                 "MAX_HOLD_DAYS =", "TAKE_PROFIT =", "EXIT_ON_PROFIT_OPEN =", "TRAILING_STOP =",
                  "TRAILING_TAKE_PROFIT_ACTIVATE =",
                  "TRAILING_TAKE_PROFIT_DRAWDOWN =", "MATRIX_STRATEGY ="):
         assert name in text, (strategy_id, name)
@@ -280,7 +280,8 @@ def _driver_ns(strategy_id: str = "ma_golden_cross") -> dict:
     ]
     ns: dict = {"np": __import__("numpy"), "STOP_LOSS": -0.07,
                 "MAX_HOLD_DAYS": 20, "CONFIG": {"amount": 10000},
-                "TAKE_PROFIT": None, "TRAILING_STOP": None,
+                "TAKE_PROFIT": None, "EXIT_ON_PROFIT_OPEN": False,
+                "TRAILING_STOP": None,
                 "TRAILING_TAKE_PROFIT_ACTIVATE": None,
                 "TRAILING_TAKE_PROFIT_DRAWDOWN": None,
                 "xtdata": None}

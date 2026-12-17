@@ -487,6 +487,8 @@ class MatcherConfig:
     slippage_bps: float = 5.0
     stop_loss_pct: float | None = None
     take_profit_pct: float | None = None
+    # 持仓且非建仓日: 当日开盘价 > 买入价即按开盘价卖出 (不要求固定涨幅)。
+    exit_on_profit_open: bool = False
     trailing_stop_pct: float | None = None
     trailing_take_profit_activate_pct: float | None = None
     trailing_take_profit_drawdown_pct: float | None = None
@@ -538,7 +540,7 @@ class TradeRecord:
     exit_price: float
     pnl_pct: float
     duration: int
-    exit_reason: str  # "signal" | "stop_loss" | "take_profit" | "trailing_stop" | "trailing_take_profit" | "max_hold" | "end"
+    exit_reason: str  # "signal" | "stop_loss" | "take_profit" | "take_profit_open" | "trailing_stop" | "trailing_take_profit" | "max_hold" | "end"
     # 退出优先级 (高→低): pending_exit(历史挂单) > 风控(止损/移动止损/移动止盈) > signal(卖点) > max_hold(到期) > end
     name: str = ""
     shares: float = 0.0
@@ -1314,6 +1316,7 @@ class BacktestEngine:
             sym_ext = ext[mask]
             sym_entry_prices = entry_prices[mask]
             sym_exit_prices = exit_prices[mask]
+            sym_open = open_prices[mask]
             sym_close = close_prices[mask]
             sym_high = high_prices[mask]
             sym_low = low_prices[mask]
@@ -1335,6 +1338,15 @@ class BacktestEngine:
                     hold_days += 1
                     exit_triggered = False
                     exit_reason = ""
+                    exit_override: float | None = None
+
+                    # 开盘盈利离场: 开盘价高于买入价即按开盘价卖出 (最高优先级)
+                    if config.exit_on_profit_open:
+                        op = float(sym_open[i])
+                        if math.isfinite(op) and op > 0 and op > entry_price:
+                            exit_triggered = True
+                            exit_reason = "take_profit_open"
+                            exit_override = op
 
                     # 止损 — 用当日 close 检测 (优先级最高)
                     if config.stop_loss_pct is not None:
@@ -1355,7 +1367,7 @@ class BacktestEngine:
                             exit_reason = "max_hold"
 
                     if exit_triggered:
-                        exit_price = float(sym_exit_prices[i])
+                        exit_price = exit_override if exit_override is not None else float(sym_exit_prices[i])
                         pnl_pct = (exit_price - entry_price) / entry_price if entry_price > 0 else 0.0
                         fee_cost = config.buy_cost_pct() + config.sell_cost_pct()
                         pnl_pct -= fee_cost
@@ -1597,6 +1609,8 @@ class BacktestEngine:
             low_price = float(matrix.low[time_id, asset_id])
             high_price = float(matrix.high[time_id, asset_id])
             peak_price = float(pos["max_high"])
+            if config.exit_on_profit_open and _valid_price(open_price) and open_price > entry_price:
+                return "take_profit_open", open_price
             lines: list[tuple[float, str]] = []
             if config.stop_loss_pct is not None:
                 lines.append((entry_price * (1 - abs(config.stop_loss_pct)), "stop_loss"))
@@ -2073,6 +2087,8 @@ class BacktestEngine:
             low_price = float(low_prices[idx])
             high_price = float(high_prices[idx])
             peak_price = float(pos.get("max_high", entry_price))
+            if config.exit_on_profit_open and _valid_price(open_price) and open_price > entry_price:
+                return "take_profit_open", open_price
             risk_lines: list[tuple[float, str]] = []
 
             if config.stop_loss_pct is not None:
@@ -2799,6 +2815,7 @@ class BacktestEngine:
             or trailing_stop_mult is not None
             or tpa_enabled
             or take_profit_mult is not None
+            or config.exit_on_profit_open
         )
         for time_id, date_label in enumerate(matrix.timestamp_labels):
             date_text = date_label[:10]
@@ -2855,8 +2872,21 @@ class BacktestEngine:
                         if 0 < line < inf and (stop_price is None or line > stop_price):
                             stop_price = line
                             reason = "trailing_take_profit"
-                    need_open = stop_price is not None or take_profit_mult is not None
+                    need_open = (
+                        stop_price is not None
+                        or take_profit_mult is not None
+                        or config.exit_on_profit_open
+                    )
                     open_price = matrix.open.item(time_id, asset_id) if need_open else 0.0
+                    if (
+                        config.exit_on_profit_open
+                        and 0 < open_price < inf
+                        and open_price > entry_price
+                    ):
+                        _try_sell(
+                            time_id, asset_id, "take_profit_open", date_text, sold_today, open_price
+                        )
+                        continue
                     if stop_price is not None:
                         override = None
                         if 0 < open_price < inf and open_price <= stop_price:
@@ -3548,6 +3578,9 @@ class BacktestEngine:
                 high_price = float(high_prices[idx])
                 entry_price = float(pos["entry_price"])
                 peak_price = float(pos.get("max_high", entry_price))
+                if config.exit_on_profit_open and _valid_price(open_price) and open_price > entry_price:
+                    _try_sell(sym, idx, "take_profit_open", d_str, sold_today, open_price)
+                    continue
                 risk_lines: list[tuple[float, str]] = []
 
                 if config.stop_loss_pct is not None:

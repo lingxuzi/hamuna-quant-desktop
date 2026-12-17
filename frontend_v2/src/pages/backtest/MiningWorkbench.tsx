@@ -51,6 +51,7 @@ import { RegimeComparisonChart } from './charts/RegimeComparisonChart'
 import { cnAddMonths, cnToday } from '@/lib/cnDate'
 
 const DRAFT_KEY = 'mining_workbench_draft_v1'
+const MAX_FACTORS = 96
 const TODAY = cnToday()
 const INPUT = 'ctl ctl-md ctl-input w-full'
 const SELECT = 'ctl ctl-md ctl-select w-full'
@@ -414,7 +415,7 @@ export function MiningWorkbench() {
     if (initializedFactors.current || !factorQuery.data?.columns.length) return
     initializedFactors.current = true
     if (!draft.factorNames.length) {
-      setDraft(current => ({ ...current, factorNames: factorQuery.data!.columns.slice(0, 48).map(item => item.id) }))
+      setDraft(current => ({ ...current, factorNames: factorQuery.data!.columns.slice(0, MAX_FACTORS).map(item => item.id) }))
     }
   }, [factorQuery.data, draft.factorNames.length])
 
@@ -519,7 +520,7 @@ export function MiningWorkbench() {
       ...current,
       factorNames: current.factorNames.includes(id)
         ? current.factorNames.filter(value => value !== id)
-        : current.factorNames.length < 48 ? [...current.factorNames, id] : current.factorNames,
+        : current.factorNames.length < MAX_FACTORS ? [...current.factorNames, id] : current.factorNames,
     }))
   }
   const toggleStrategy = (id: string) => {
@@ -686,7 +687,7 @@ export function MiningWorkbench() {
             <div className="text-xs font-semibold text-foreground">挖掘配置</div>
             <div className="mt-0.5 text-[9px] text-muted">日频 · 嵌套样本外 · T-1 环境</div>
           </div>
-          <span className="font-mono text-[9px] text-muted">{draft.factorNames.length}/48</span>
+          <span className="font-mono text-[9px] text-muted">{draft.factorNames.length}/{MAX_FACTORS}</span>
         </div>
 
         <div className="space-y-4 p-3">
@@ -730,7 +731,7 @@ export function MiningWorkbench() {
           <section className="border-t border-border pt-3">
             <div className="mb-2 flex items-center justify-between">
               <span className="flex items-center gap-1.5 text-[10px] font-semibold text-secondary"><FlaskConical className="h-[12px] w-[12px]" />因子目录</span>
-              <button type="button" className="text-[9px] text-accent" onClick={() => updateDraft('factorNames', draft.factorNames.length ? [] : (factorQuery.data?.columns ?? []).slice(0, 48).map(item => item.id))}>{draft.factorNames.length ? '清空' : '全选'}</button>
+              <button type="button" className="text-[9px] text-accent" onClick={() => updateDraft('factorNames', draft.factorNames.length ? [] : (factorQuery.data?.columns ?? []).slice(0, MAX_FACTORS).map(item => item.id))}>{draft.factorNames.length ? '清空' : '全选'}</button>
             </div>
             <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
               {Object.entries(factorGroups).map(([group, items]) => (

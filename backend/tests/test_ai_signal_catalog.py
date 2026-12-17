@@ -137,3 +137,33 @@ def test_same_prompt_reuses_cached_llm_output(monkeypatch) -> None:
     assert first == second
     assert len(calls) == 1
     ai_generator._LLM_CACHE.clear()
+
+
+def test_generation_uses_fixed_seed_for_same_code_across_machines(monkeypatch) -> None:
+    ai_generator._LLM_CACHE.clear()
+    seen: list[object] = []
+
+    async def fake_generate(_messages, **kwargs):
+        seen.append(kwargs.get("seed"))
+        return '```python\nMETA = {"id": "ai_seeded"}\n```'
+
+    async def fake_stream(_messages, **kwargs):
+        seen.append(kwargs.get("seed"))
+        yield '```python\nMETA = {"id": "ai_seeded"}\n```'
+
+    monkeypatch.setattr(ai_provider, "generate_ai_text", fake_generate)
+    monkeypatch.setattr(ai_provider, "stream_ai_text", fake_stream)
+    gen = AIStrategyGenerator(execution_backend="polars_expr")
+
+    asyncio.run(gen._call_llm("固定种子", "guide"))
+
+    async def consume() -> None:
+        async for _ in gen.stream("固定种子2"):
+            pass
+
+    asyncio.run(consume())
+    assert seen == [
+        ai_provider.STRATEGY_GENERATION_SEED,
+        ai_provider.STRATEGY_GENERATION_SEED,
+    ]
+    ai_generator._LLM_CACHE.clear()

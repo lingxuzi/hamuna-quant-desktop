@@ -172,7 +172,7 @@ async def decompose_strategy_request(
     """用户策略目标 → {entry_signals, exit_signals, refined_prompt, conflicts}。"""
     if not rules.strip() and not description.strip():
         raise ValueError("请先填写策略规则或策略描述")
-    from app.services.ai_provider import generate_ai_text
+    from app.services.ai_provider import STRATEGY_GENERATION_SEED, generate_ai_text
 
     messages = build_decompose_messages(
         name=name,
@@ -188,6 +188,7 @@ async def decompose_strategy_request(
         temperature=0.0,
         # None = 不传上限: 推理模型思考 token 计入预算, 限死会截断 JSON
         max_tokens=None,
+        seed=STRATEGY_GENERATION_SEED,
     )
     return normalize_decomposition(extract_json_object(content))
 
@@ -259,7 +260,7 @@ async def repair_decomposition_request(
         raise ValueError("请先完成需求拆解")
     if not conflicts:
         raise ValueError("没有需要修复的矛盾点")
-    from app.services.ai_provider import generate_ai_text
+    from app.services.ai_provider import STRATEGY_GENERATION_SEED, generate_ai_text
 
     messages = build_repair_messages(
         name=name,
@@ -278,5 +279,6 @@ async def repair_decomposition_request(
         messages,
         temperature=0.0,
         max_tokens=None,
+        seed=STRATEGY_GENERATION_SEED,
     )
     return normalize_decomposition(extract_json_object(content))

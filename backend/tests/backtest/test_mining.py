@@ -10,6 +10,8 @@ import pytest
 
 import app.backtest.mining as mining_module
 from app.backtest.mining import (
+    MAX_MINING_FACTORS,
+    SEARCH_SINGLETON_CAP,
     CandidateEvaluation,
     CorrelationResult,
     FactorMetric,
@@ -17,7 +19,6 @@ from app.backtest.mining import (
     MiningRequest,
     MiningService,
     NestedValidationConfig,
-    SEARCH_SINGLETON_CAP,
     _factor_candidate,
     _match_refit_candidate,
     _searchable_factors,
@@ -74,7 +75,7 @@ def test_profiles_enforce_hard_limits_and_are_json_serializable():
     assert json.loads(request.to_json())["factor_names"] == ["good", "noise"]
     assert asdict(request)["validation"]["purge_bars"] == 30
     with pytest.raises(ValueError, match="max_factors"):
-        MiningBudget(max_factors=49)
+        MiningBudget(max_factors=MAX_MINING_FACTORS + 1)
     with pytest.raises(ValueError, match="beam_width"):
         MiningBudget(beam_width=33)
     with pytest.raises(ValueError, match="max_trials"):
@@ -157,6 +158,30 @@ def test_rank_correlation_reranks_after_pairwise_finite_intersection():
     assert matrix[0, 1] == pytest.approx(1.0)
     assert matrix[0, 2] == pytest.approx(1.0)
     assert matrix[1, 2] == pytest.approx(1.0)
+
+
+def test_rank_correlation_numba_and_numpy_fallback_match(monkeypatch):
+    panel = pl.DataFrame({
+        "date": [date(2024, 1, 2)] * 6 + [date(2024, 1, 3)] * 6,
+        "a": [1.0, 2.0, 2.0, 3.0, None, 5.0, 2.0, 1.0, 4.0, 3.0, 5.0, None],
+        "b": [2.0, 4.0, 4.0, 6.0, 8.0, None, 1.0, 3.0, 2.0, 4.0, None, 5.0],
+        "c": [None, 1.0, 2.0, 3.0, 4.0, 5.0, 5.0, 4.0, 3.0, None, 1.0, 2.0],
+        "d": [5.0, 4.0, 3.0, 2.0, 1.0, 5.0, 1.0, 2.0, 3.0, 4.0, 5.0, 1.0],
+    })
+    names = ["a", "b", "c", "d"]
+
+    direct = compute_rank_correlation(panel, names)
+    monkeypatch.setattr(mining_module, "_rank_occurrences_numba", None)
+    fallback = compute_rank_correlation(panel, names)
+
+    np.testing.assert_allclose(
+        np.asarray(direct.matrix),
+        np.asarray(fallback.matrix),
+        rtol=0,
+        atol=1e-12,
+        equal_nan=True,
+    )
+    assert direct.pair_counts == fallback.pair_counts
 
 
 def test_pruning_uses_deterministic_metric_order_and_reports_representative():

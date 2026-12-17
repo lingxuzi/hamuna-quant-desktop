@@ -13,9 +13,15 @@ from typing import Any, Literal, Protocol
 import numpy as np
 import polars as pl
 
+try:
+    from numba import njit
+except ImportError:  # macOS Intel 无 llvmlite wheel, 走下面 numpy 兜底
+    njit = None
+
 logger = logging.getLogger(__name__)
 
-MAX_MINING_FACTORS = 48
+# 因子池上限: 完整目录 90 项 + 自定义/复合因子余量 (与 FactorBatchRequest 对齐)
+MAX_MINING_FACTORS = 96
 MAX_EXISTING_STRATEGIES = 8
 MAX_COMBINATION_SIZE = 4
 MAX_BEAM_WIDTH = 32
@@ -639,6 +645,72 @@ class FactorMetricProvider(Protocol):
 CancelCheck = Callable[[], bool] | Any
 
 
+if njit is not None:
+    @njit(cache=True, nogil=True)
+    def _rank_occurrences_numba(
+        all_rows: np.ndarray,
+        all_spos: np.ndarray,
+        all_epos: np.ndarray,
+        col_offsets: np.ndarray,
+        mask_matrix: np.ndarray,
+        row_prefix: np.ndarray,
+        occ_cols: np.ndarray,
+        group_base: np.ndarray,
+        group_k: np.ndarray,
+        occ_offsets: np.ndarray,
+        rank_data: np.ndarray,
+        scratch: np.ndarray,
+    ) -> None:
+        groups = group_base.size
+        for g in range(groups):
+            base = group_base[g]
+            k = group_k[g]
+            for ci in range(k):
+                occ = base + ci
+                col = occ_cols[occ]
+                start = col_offsets[col]
+                stop = col_offsets[col + 1]
+                width = stop - start
+                scratch[0] = 0
+                for pos in range(width):
+                    row = all_rows[start + pos]
+                    scratch[pos + 1] = scratch[pos] + (
+                        1 if mask_matrix[g, row] else 0
+                    )
+                out_base = occ_offsets[occ]
+                for pos in range(width):
+                    row = all_rows[start + pos]
+                    if mask_matrix[g, row]:
+                        before = scratch[all_spos[start + pos]]
+                        after = scratch[all_epos[start + pos]]
+                        rank_data[out_base + row_prefix[g, row]] = (
+                            before + 1 + after
+                        ) * 0.5
+else:
+    _rank_occurrences_numba = None
+
+
+def _fill_ranks_numpy(
+    all_rows: np.ndarray,
+    all_spos: np.ndarray,
+    all_epos: np.ndarray,
+    start: int,
+    stop: int,
+    row_mask: np.ndarray,
+    local_prefix: np.ndarray,
+    out: np.ndarray,
+) -> None:
+    rows = all_rows[start:stop]
+    selected = row_mask[rows]
+    cumulative = np.cumsum(selected, dtype=np.int32)
+    idx = np.flatnonzero(selected)
+    starts = all_spos[start:stop][idx]
+    ends = all_epos[start:stop][idx]
+    before = np.where(starts > 0, cumulative[np.maximum(starts - 1, 0)], 0)
+    after = cumulative[ends - 1]
+    out[local_prefix[rows[idx]]] = (before + 1 + after) * 0.5
+
+
 def compute_rank_correlation(
     panel: pl.DataFrame,
     factor_names: Sequence[str],
@@ -678,45 +750,215 @@ def compute_rank_correlation(
     filter_ms = (time.perf_counter() - filter_started) * 1000.0
 
     width = len(names)
-    pair_columns: dict[tuple[int, int], str] = {}
-    pair_expressions: list[pl.Expr] = []
-    for left in range(width):
-        for right in range(left + 1, width):
-            column = f"_rho_{left}_{right}"
-            pair_columns[(left, right)] = column
-            pair_expressions.append(
-                pl.corr(names[left], names[right], method="spearman").alias(column)
-            )
-    observation_columns = [f"_n_{index}" for index in range(width)]
-
     rank_started = time.perf_counter()
-    daily = scoped.group_by(date_column).agg([
-        *pair_expressions,
-        *(
-            pl.col(name).count().alias(column)
-            for name, column in zip(names, observation_columns, strict=True)
-        ),
-    ])
+    sums = np.zeros((width, width), dtype=np.float64)
+    counts = np.zeros((width, width), dtype=np.int32)
+    diagonal_counts = np.zeros(width, dtype=np.int32)
+    n_dates = 0
+    for daily in scoped.partition_by(date_column, maintain_order=True):
+        n_dates += 1
+        values = daily.select(names).to_numpy().astype(np.float64)
+        valid = np.isfinite(values)
+        diagonal_counts += (valid.sum(axis=0) >= 2)
+        rows = values.shape[0]
+        if rows < 2:
+            continue
+
+        # 每列只在当日排序一次; 同一缺失模式下的列共享交集掩码,
+        # 按掩码分组后在选中子集上重算秩, 再做一次 BLAS 相关矩阵。
+        col_offsets = np.zeros(width + 1, dtype=np.int64)
+        sorted_rows_parts: list[np.ndarray] = []
+        spos_parts: list[np.ndarray] = []
+        epos_parts: list[np.ndarray] = []
+        for col in range(width):
+            finite_rows = np.flatnonzero(valid[:, col]).astype(np.int32)
+            size = finite_rows.size
+            col_offsets[col + 1] = col_offsets[col] + size
+            if size == 0:
+                continue
+            column_values = values[finite_rows, col]
+            order = np.argsort(column_values, kind="stable")
+            sorted_rows = finite_rows[order]
+            sorted_values = column_values[order]
+            is_new = np.empty(size, dtype=bool)
+            is_new[0] = True
+            if size > 1:
+                is_new[1:] = sorted_values[1:] != sorted_values[:-1]
+            run_ids = np.cumsum(is_new, dtype=np.int32) - 1
+            run_starts = np.flatnonzero(is_new).astype(np.int32)
+            run_ends = np.empty_like(run_starts)
+            run_ends[:-1] = run_starts[1:]
+            run_ends[-1] = size
+            sorted_rows_parts.append(sorted_rows)
+            spos_parts.append(run_starts[run_ids])
+            epos_parts.append(run_ends[run_ids])
+        if not sorted_rows_parts:
+            continue
+        all_rows = np.concatenate(sorted_rows_parts)
+        all_spos = np.concatenate(spos_parts)
+        all_epos = np.concatenate(epos_parts)
+
+        mask_to_id: dict[bytes, int] = {}
+        unique_masks: list[np.ndarray] = []
+        col_mask_id = np.empty(width, dtype=np.int32)
+        for col in range(width):
+            key = valid[:, col].tobytes()
+            mask_id = mask_to_id.get(key)
+            if mask_id is None:
+                mask_id = len(unique_masks)
+                mask_to_id[key] = mask_id
+                unique_masks.append(valid[:, col])
+            col_mask_id[col] = mask_id
+        mask_count = len(unique_masks)
+        intersections: dict[tuple[int, int], bytes] = {}
+        for left in range(mask_count):
+            left_mask = unique_masks[left]
+            for right in range(left, mask_count):
+                intersections[(left, right)] = (
+                    left_mask & unique_masks[right]
+                ).tobytes()
+        pair_groups: dict[bytes, list[tuple[int, int]]] = {}
+        for left in range(width):
+            left_mask_id = col_mask_id[left]
+            for right in range(left + 1, width):
+                right_mask_id = col_mask_id[right]
+                key = intersections[
+                    (left_mask_id, right_mask_id)
+                    if left_mask_id <= right_mask_id
+                    else (right_mask_id, left_mask_id)
+                ]
+                pair_groups.setdefault(key, []).append((left, right))
+
+        masks: list[np.ndarray] = []
+        group_cols: list[list[int]] = []
+        group_pairs: list[
+            tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+        ] = []
+        for key, pairs in pair_groups.items():
+            row_mask = np.frombuffer(key, dtype=np.bool_)
+            if int(row_mask.sum()) < 2:
+                continue
+            cols = sorted({col for pair in pairs for col in pair})
+            local = {col: index for index, col in enumerate(cols)}
+            pair_left = np.fromiter(
+                (pair[0] for pair in pairs), dtype=np.int32, count=len(pairs)
+            )
+            pair_right = np.fromiter(
+                (pair[1] for pair in pairs), dtype=np.int32, count=len(pairs)
+            )
+            local_left = np.fromiter(
+                (local[col] for col in pair_left), dtype=np.int32, count=len(pairs)
+            )
+            local_right = np.fromiter(
+                (local[col] for col in pair_right), dtype=np.int32, count=len(pairs)
+            )
+            masks.append(row_mask)
+            group_cols.append(cols)
+            group_pairs.append((pair_left, pair_right, local_left, local_right))
+        group_count = len(masks)
+        if group_count == 0:
+            continue
+
+        mask_matrix = np.stack(masks).astype(np.uint8)
+        row_prefix = np.zeros((group_count, rows + 1), dtype=np.int32)
+        np.cumsum(mask_matrix, axis=1, dtype=np.int32, out=row_prefix[:, 1:])
+        group_base = np.empty(group_count, dtype=np.int64)
+        group_k = np.empty(group_count, dtype=np.int64)
+        group_m = np.empty(group_count, dtype=np.int32)
+        occ_cols_list: list[int] = []
+        occ_offsets_list = [0]
+        total_rank_values = 0
+        for group in range(group_count):
+            cols = group_cols[group]
+            group_base[group] = len(occ_cols_list)
+            group_k[group] = len(cols)
+            group_size = int(mask_matrix[group].sum())
+            group_m[group] = group_size
+            for col in cols:
+                occ_cols_list.append(col)
+                total_rank_values += group_size
+                occ_offsets_list.append(total_rank_values)
+        occ_cols = np.asarray(occ_cols_list, dtype=np.int32)
+        occ_offsets = np.asarray(occ_offsets_list, dtype=np.int64)
+        rank_data = np.empty(total_rank_values, dtype=np.float64)
+        if _rank_occurrences_numba is not None:
+            scratch = np.empty(rows + 1, dtype=np.int32)
+            _rank_occurrences_numba(
+                all_rows,
+                all_spos,
+                all_epos,
+                col_offsets,
+                mask_matrix,
+                row_prefix,
+                occ_cols,
+                group_base,
+                group_k,
+                occ_offsets,
+                rank_data,
+                scratch,
+            )
+        else:
+            for group in range(group_count):
+                local_prefix = row_prefix[group]
+                row_mask = masks[group]
+                base = int(group_base[group])
+                for offset, col in enumerate(group_cols[group]):
+                    occ = base + offset
+                    start = int(col_offsets[col])
+                    stop = int(col_offsets[col + 1])
+                    out_start = int(occ_offsets[occ])
+                    out_stop = int(occ_offsets[occ + 1])
+                    _fill_ranks_numpy(
+                        all_rows,
+                        all_spos,
+                        all_epos,
+                        start,
+                        stop,
+                        row_mask,
+                        local_prefix,
+                        rank_data[out_start:out_stop],
+                    )
+
+        for group in range(group_count):
+            cols = group_cols[group]
+            group_size = int(group_m[group])
+            base = int(group_base[group])
+            rank_start = int(occ_offsets[base])
+            ranked = rank_data[
+                rank_start:rank_start + len(cols) * group_size
+            ].reshape(len(cols), group_size).T
+            centered = ranked - ranked.mean(axis=0)
+            norms = np.sqrt((centered * centered).sum(axis=0))
+            with np.errstate(invalid="ignore", divide="ignore"):
+                daily_corr = (centered.T @ centered) / (
+                    norms[:, None] * norms[None, :]
+                )
+            pair_left, pair_right, local_left, local_right = group_pairs[group]
+            daily_values = daily_corr[local_left, local_right]
+            finite = np.isfinite(daily_values)
+            if finite.any():
+                global_left = pair_left[finite]
+                global_right = pair_right[finite]
+                good_values = daily_values[finite]
+                sums[global_left, global_right] += good_values
+                sums[global_right, global_left] += good_values
+                counts[global_left, global_right] += 1
+                counts[global_right, global_left] += 1
     rank_ms = (time.perf_counter() - rank_started) * 1000.0
 
     finish_started = time.perf_counter()
     correlation = np.full((width, width), np.nan, dtype=np.float64)
-    counts = np.zeros((width, width), dtype=np.int32)
-    for (left, right), column in pair_columns.items():
-        values = daily.get_column(column).to_numpy()
-        finite = np.isfinite(values)
-        count = int(np.count_nonzero(finite))
-        if count:
-            value = float(np.mean(values[finite]))
-            correlation[left, right] = correlation[right, left] = value
-            counts[left, right] = counts[right, left] = count
-    for index, column in enumerate(observation_columns):
-        count = int(np.count_nonzero(daily.get_column(column).to_numpy() >= 2))
-        if count:
+    off_diagonal = np.triu(np.ones((width, width), dtype=bool), k=1)
+    off_diagonal |= off_diagonal.T
+    valid_pairs = off_diagonal & (counts > 0)
+    correlation[valid_pairs] = sums[valid_pairs] / counts[valid_pairs]
+    for index in range(width):
+        if diagonal_counts[index]:
             correlation[index, index] = 1.0
-            counts[index, index] = count
+            counts[index, index] = diagonal_counts[index]
+        else:
+            counts[index, index] = 0
     finish_ms = (time.perf_counter() - finish_started) * 1000.0
-    n_dates = daily.height
     elapsed_ms = (time.perf_counter() - started) * 1000.0
     timing = {
         "filter": round(filter_ms, 3),

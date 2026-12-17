@@ -2,7 +2,7 @@
 
 黄金数据为收口前 factor.py / scoring.py 的字面量副本。
 任何目录漂移 (id/label/group/desc/顺序/依赖/预热) 都必须在改动前更新这里的黄金数据,
-保证历史候选方案引用的因子 id 与挖掘调度顺序 (FACTOR_COLUMNS[:48]) 不受影响。
+保证历史候选方案引用的因子 id 与挖掘调度顺序 (完整 FACTOR_COLUMNS) 不受影响。
 """
 from __future__ import annotations
 
@@ -75,13 +75,13 @@ GOLDEN_COLUMNS: list[dict] = [
     {"id": "vol_trend_5_60", "label": "量能趋势(5/60)", "group": "量价", "desc": "5日平均成交量 / 60日平均成交量 - 1"},
     {"id": "limit_up_count_20d", "label": "涨停基因(20日)", "group": "涨停基因", "desc": "近20个交易日涨停次数"},
     {"id": "limit_up_count_60d", "label": "涨停基因(60日)", "group": "涨停基因", "desc": "近60个交易日涨停次数"},
-    {"id": "pb_latest", "label": "市净率(最新公告)", "group": "财务", "desc": "收盘价 / 最新已公告每股净资产; 无财务数据或公告前为空"},
-    {"id": "roe_latest", "label": "ROE(最新公告)", "group": "财务", "desc": "最新已公告净资产收益率(%); 无财务数据或公告前为空"},
-    {"id": "gross_margin_latest", "label": "毛利率(最新公告)", "group": "财务", "desc": "最新已公告销售毛利率(%)"},
-    {"id": "net_margin_latest", "label": "净利率(最新公告)", "group": "财务", "desc": "最新已公告销售净利率(%)"},
-    {"id": "revenue_yoy_latest", "label": "营收增速(最新公告)", "group": "财务", "desc": "最新已公告营业收入同比(%)"},
-    {"id": "net_income_yoy_latest", "label": "净利增速(最新公告)", "group": "财务", "desc": "最新已公告归母净利润同比(%)"},
-    {"id": "debt_ratio_latest", "label": "资产负债率(最新公告)", "group": "财务", "desc": "最新已公告资产负债率(%)"},
+    {"id": "pb_latest", "label": "市净率(最近一期)", "group": "财务", "desc": "收盘价 / 最近一期已公告每股净资产; 历史期无数据或公告前为空"},
+    {"id": "roe_latest", "label": "ROE(点时)", "group": "财务", "desc": "截至当日已公告净资产收益率(%, 期初期末平均权益); 无数据或公告前为空"},
+    {"id": "gross_margin_latest", "label": "毛利率(点时)", "group": "财务", "desc": "截至当日已公告销售毛利率(%)"},
+    {"id": "net_margin_latest", "label": "净利率(点时)", "group": "财务", "desc": "截至当日已公告销售净利率(%)"},
+    {"id": "revenue_yoy_latest", "label": "营收增速(点时)", "group": "财务", "desc": "截至当日已公告营业收入同比(%)"},
+    {"id": "net_income_yoy_latest", "label": "净利增速(点时)", "group": "财务", "desc": "截至当日已公告归母净利润同比(%)"},
+    {"id": "debt_ratio_latest", "label": "资产负债率(点时)", "group": "财务", "desc": "截至当日已公告资产负债率(%)"},
     # --- 扩充批次 (2026-09-05): 追加于目录尾部, 前 48 项挖掘调度顺序不变 ---
     {"id": "log_float_mv", "label": "流通市值对数", "group": "规模", "desc": "ln(收盘价 x 当日成交量 / 换手率), 由换手率反推流通股本, 高值代表大盘"},
     {"id": "momentum_120d", "label": "120日动量", "group": "动量", "desc": "120个交易日累计收益率 (中期动量, 与短窗口互补)"},
@@ -100,19 +100,19 @@ GOLDEN_COLUMNS: list[dict] = [
     {"id": "distance_to_high_240d", "label": "距一年高点", "group": "价格位置", "desc": "收盘价 / 240日最高收盘价 - 1, 接近0代表贴近一年新高"},
     {"id": "kdj_kd_diff", "label": "KDJ K-D差", "group": "趋势", "desc": "KDJ K值 - D值, 正值代表快线在慢线上方"},
     # --- 财务扩充 (2026-12-14): 追加于目录尾部, 前 48 项挖掘调度顺序不变 ---
-    {"id": "roa_latest", "label": "ROA(最新公告)", "group": "财务", "desc": "最新已公告总资产净利率(%)"},
-    {"id": "current_ratio_latest", "label": "流动比率(最新公告)", "group": "财务", "desc": "最新已公告流动比率"},
-    {"id": "quick_ratio_latest", "label": "速动比率(最新公告)", "group": "财务", "desc": "最新已公告速动比率"},
-    {"id": "cash_ratio_latest", "label": "现金比率(最新公告)", "group": "财务", "desc": "最新已公告现金比率"},
-    {"id": "cash_content_latest", "label": "净利现金含量(最新公告)", "group": "财务", "desc": "最新已公告净利润现金含量(经营现金流/净利润, %)"},
-    {"id": "ocf_to_revenue_latest", "label": "经营现金流/营收(最新公告)", "group": "财务", "desc": "最新已公告经营现金流与营业收入之比(%)"},
-    {"id": "asset_turnover_latest", "label": "总资产周转率(最新公告)", "group": "财务", "desc": "最新已公告总资产周转率"},
-    {"id": "assets_growth_latest", "label": "总资产增速(最新公告)", "group": "财务", "desc": "最新已公告总资产同比增速(%)"},
-    {"id": "operating_profit_yoy_latest", "label": "营业利润增速(最新公告)", "group": "财务", "desc": "最新已公告营业利润同比增速(%)"},
-    {"id": "lt_debt_to_equity_latest", "label": "长期负债权益比(最新公告)", "group": "财务", "desc": "最新已公告长期负债/股东权益(%)"},
-    {"id": "pe_ttm_latest", "label": "市盈率TTM(最新公告)", "group": "财务", "desc": "收盘价 / 每股收益TTM(归母净利润TTM/总股本); 亏损或公告前为空"},
-    {"id": "ps_ttm_latest", "label": "市销率TTM(最新公告)", "group": "财务", "desc": "收盘价 / 每股营收TTM(营业收入TTM/总股本); 公告前为空"},
-    {"id": "pcf_ttm_latest", "label": "市现率TTM(最新公告)", "group": "财务", "desc": "收盘价 / 每股经营现金流TTM(经营现金流TTM/总股本); 公告前为空"},
+    {"id": "roa_latest", "label": "ROA(点时)", "group": "财务", "desc": "截至当日已公告总资产净利率(%, 期初期末平均总资产)"},
+    {"id": "current_ratio_latest", "label": "流动比率(最近一期)", "group": "财务", "desc": "最近一期已公告流动比率; 历史期无数据"},
+    {"id": "quick_ratio_latest", "label": "速动比率(最近一期)", "group": "财务", "desc": "最近一期已公告速动比率; 历史期无数据"},
+    {"id": "cash_ratio_latest", "label": "现金比率(最近一期)", "group": "财务", "desc": "最近一期已公告现金比率; 历史期无数据"},
+    {"id": "cash_content_latest", "label": "净利现金含量(点时)", "group": "财务", "desc": "截至当日已公告净利润现金含量(经营现金流/净利润, %)"},
+    {"id": "ocf_to_revenue_latest", "label": "经营现金流/营收(点时)", "group": "财务", "desc": "截至当日已公告经营现金流与营业收入之比(%)"},
+    {"id": "asset_turnover_latest", "label": "总资产周转率(点时)", "group": "财务", "desc": "截至当日已公告总资产周转率(期初期末平均总资产)"},
+    {"id": "assets_growth_latest", "label": "总资产增速(点时)", "group": "财务", "desc": "截至当日已公告总资产同比增速(%)"},
+    {"id": "operating_profit_yoy_latest", "label": "营业利润增速(点时)", "group": "财务", "desc": "截至当日已公告营业利润同比增速(%)"},
+    {"id": "lt_debt_to_equity_latest", "label": "长期负债权益比(最近一期)", "group": "财务", "desc": "最近一期已公告长期负债/股东权益%; 历史期无数据"},
+    {"id": "pe_ttm_latest", "label": "市盈率TTM(点时)", "group": "财务", "desc": "收盘价 / 每股收益TTM(归母净利润TTM/总股本); 亏损或公告前为空"},
+    {"id": "ps_ttm_latest", "label": "市销率TTM(点时)", "group": "财务", "desc": "收盘价 / 每股营收TTM(营业收入TTM/总股本); 公告前为空"},
+    {"id": "pcf_ttm_latest", "label": "市现率TTM(点时)", "group": "财务", "desc": "收盘价 / 每股经营现金流TTM(经营现金流TTM/总股本); 公告前为空"},
 ]
 
 GOLDEN_VIRTUAL_DEPS: dict[str, frozenset[str]] = {
@@ -255,11 +255,11 @@ def test_catalog_counts_and_kinds() -> None:
 
 
 def test_mining_schedule_order_prefix_unchanged() -> None:
-    """挖掘调度取 FACTOR_COLUMNS[:48], 首元素必须保持 momentum_5d。"""
+    """挖掘调度取完整 FACTOR_COLUMNS, 首元素必须保持 momentum_5d。"""
     from app.backtest.factor import FACTOR_COLUMNS
 
     assert FACTOR_COLUMNS[0]["id"] == "momentum_5d"
-    assert len(FACTOR_COLUMNS) >= 48
+    assert len(FACTOR_COLUMNS) >= 90
 
 
 def test_get_factor_and_dependencies() -> None:

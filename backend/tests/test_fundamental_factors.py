@@ -369,3 +369,151 @@ def test_negative_ttm_eps_gives_null_pe(tmp_path: Path):
     panel = _daily_panel(date(2026, 3, 21), 4, ("600000.SH",))
     attached = attach_fundamental_factors(panel, snapshot, ["pe_ttm_latest"])
     assert attached["pe_ttm_latest"].null_count() == attached.height
+
+
+def test_statement_derived_metrics_backfill_history_point_in_time(tmp_path: Path):
+    """metrics 只有最近一期时, 从三大报表重算历史指标并仍按公告日门控。
+
+    中心指标接口配额受限导致多数标的 metrics 只有最新一期; 三大报表却有
+    完整历史。历史区间要用报表按当期口径重算的指标, 而不是把最新一期值
+    套到过去; 同期 metrics 非空值优先, 空列/缺列用重算值兜底。
+    """
+    for name in ("metrics", "income", "balance_sheet", "cash_flow"):
+        (tmp_path / "financials" / name).mkdir(parents=True)
+
+    # metrics 只有最新一期; revenue_yoy 显式为空 (走兜底), gross_margin 整列缺失
+    pl.DataFrame({
+        "symbol": ["600000.SH"],
+        "period_end": ["2025-09-30"],
+        "announce_date": ["2025-10-25"],
+        "roe": [9.0],
+        "revenue_yoy": [None],
+    }).write_parquet(tmp_path / "financials" / "metrics" / "part.parquet")
+
+    pl.DataFrame({
+        "symbol": ["600000.SH"] * 4,
+        "period_end": ["2023-12-31", "2024-09-30", "2024-12-31", "2025-09-30"],
+        "announce_date": ["2024-03-25", "2024-10-25", "2025-03-25", "2025-10-25"],
+        "revenue": [800.0, 700.0, 1000.0, 900.0],
+        "operating_cost": [480.0, 490.0, 600.0, 500.0],
+        "net_income": [85.0, 75.0, 110.0, 95.0],
+        "net_income_attributable": [80.0, 70.0, 100.0, 90.0],
+        "operating_profit": [100.0, 90.0, 150.0, 130.0],
+    }).write_parquet(tmp_path / "financials" / "income" / "part.parquet")
+
+    pl.DataFrame({
+        "symbol": ["600000.SH"] * 3,
+        "period_end": ["2023-12-31", "2024-12-31", "2025-09-30"],
+        "announce_date": ["2024-03-25", "2025-03-25", "2025-10-25"],
+        "total_assets": [2000.0, 2200.0, 2400.0],
+        "total_liabilities": [1200.0, 1320.0, 1440.0],
+        "total_equity": [800.0, 880.0, 960.0],
+    }).write_parquet(tmp_path / "financials" / "balance_sheet" / "part.parquet")
+
+    pl.DataFrame({
+        "symbol": ["600000.SH"] * 2,
+        "period_end": ["2024-12-31", "2025-09-30"],
+        "announce_date": ["2025-03-25", "2025-10-25"],
+        "net_operating_cash_flow": [110.0, 135.0],
+    }).write_parquet(tmp_path / "financials" / "cash_flow" / "part.parquet")
+
+    snapshot = load_fundamental_snapshot(tmp_path)
+    assert snapshot is not None
+
+    def row(announce: str):
+        rows = snapshot.filter(pl.col("announce_date") == announce)
+        assert rows.height == 1, announce
+        return rows.to_dicts()[0]
+
+    q4 = row("2025-03-25")  # 2024 年报
+    assert abs(q4["roe"] - 100.0 / 840.0 * 100.0) < 1e-9
+    assert abs(q4["gross_margin"] - 40.0) < 1e-9
+    assert abs(q4["net_margin"] - 11.0) < 1e-9
+    assert abs(q4["roa"] - 110.0 / 2100.0 * 100.0) < 1e-9
+    assert abs(q4["debt_to_asset_ratio"] - 60.0) < 1e-9
+    assert abs(q4["revenue_yoy"] - 25.0) < 1e-9
+    assert abs(q4["net_income_yoy"] - 25.0) < 1e-9
+    assert abs(q4["calculate_operating_profit_yoy_growth_ratio"] - 50.0) < 1e-9
+    assert abs(q4["net_profit_cash_content"] - 110.0) < 1e-9
+    assert abs(q4["total_assets_turnover_ratio"] - 1000.0 / 2100.0) < 1e-9
+    assert abs(q4["total_assets_growth_ratio"] - 10.0) < 1e-9
+
+    q3 = row("2025-10-25")  # 2025 三季报: metrics 的 roe 优先, 其余走报表重算
+    assert abs(q3["roe"] - 9.0) < 1e-9
+    assert abs(q3["gross_margin"] - 400.0 / 900.0 * 100.0) < 1e-9
+    assert abs(q3["revenue_yoy"] - 200.0 / 700.0 * 100.0) < 1e-9
+    assert abs(q3["net_profit_cash_content"] - 150.0) < 1e-9
+    assert abs(q3["operating_cash_to_revenue"] - 15.0) < 1e-9
+
+    # 点时门控: 年报 3-25 公告, 3-25 当日不可用, 3-26 起生效; 此前为 2024Q3
+    panel_a = _daily_panel(date(2025, 3, 24), 4, ("600000.SH",))
+    attached_a = attach_fundamental_factors(
+        panel_a, snapshot, ["roe_latest", "gross_margin_latest", "debt_ratio_latest"]
+    ).sort("date")
+    roe_a = attached_a["roe_latest"].to_list()
+    assert roe_a[0] is None and roe_a[1] is None
+    assert abs(roe_a[2] - 100.0 / 840.0 * 100.0) < 1e-9
+    assert roe_a[3] == roe_a[2]
+    assert attached_a["debt_ratio_latest"].to_list()[:2] == [None, None]
+    assert abs(attached_a["debt_ratio_latest"].to_list()[2] - 60.0) < 1e-9
+    assert attached_a["gross_margin_latest"].to_list()[0] == 30.0  # 2024Q3 重算值
+    assert abs(attached_a["gross_margin_latest"].to_list()[2] - 40.0) < 1e-9
+
+    # 三季报 10-25 公告, 10-26 起生效; 此前为 2024 年报
+    panel_b = _daily_panel(date(2025, 10, 24), 4, ("600000.SH",))
+    attached_b = attach_fundamental_factors(
+        panel_b, snapshot, ["roe_latest", "gross_margin_latest", "revenue_yoy_latest"]
+    ).sort("date")
+    assert abs(attached_b["roe_latest"].to_list()[0] - 100.0 / 840.0 * 100.0) < 1e-9
+    assert abs(attached_b["roe_latest"].to_list()[1] - 100.0 / 840.0 * 100.0) < 1e-9
+    assert abs(attached_b["roe_latest"].to_list()[2] - 9.0) < 1e-9
+    assert abs(attached_b["gross_margin_latest"].to_list()[1] - 40.0) < 1e-9
+    assert abs(attached_b["gross_margin_latest"].to_list()[2] - 400.0 / 900.0 * 100.0) < 1e-9
+    assert abs(attached_b["revenue_yoy_latest"].to_list()[1] - 25.0) < 1e-9
+    assert abs(attached_b["revenue_yoy_latest"].to_list()[2] - 200.0 / 700.0 * 100.0) < 1e-9
+
+
+def test_rolled_announce_dates_are_recovered(tmp_path: Path):
+    """上游把历史 announce_date 写成下一年同期公告日时, 还原真实披露日。
+
+    正常滞后 0~180 天的行保持不变; 错位行优先用上一年同期行还原, 无同期行
+    时退到法定披露截止日。metrics 与三大报表两条输入都要修正。
+    """
+    for name in ("metrics", "income"):
+        (tmp_path / "financials" / name).mkdir(parents=True)
+
+    # 600000: 全部历史行都错位一年 (2025Q3 为最新正常行)
+    pl.DataFrame({
+        "symbol": ["600000.SH"] * 3,
+        "period_end": ["2023-09-30", "2024-09-30", "2025-09-30"],
+        "announce_date": ["2024-10-20", "2025-10-25", "2025-10-25"],
+        "roe": [1.0, 2.0, 3.0],
+    }).write_parquet(tmp_path / "financials" / "metrics" / "part.parquet")
+
+    # 000001: 只存在于 income (metrics 无行), 验证报表路径也修正公告日
+    pl.DataFrame({
+        "symbol": ["000001.SZ"] * 3,
+        "period_end": ["2023-09-30", "2024-09-30", "2025-09-30"],
+        "announce_date": ["2024-10-20", "2025-10-25", "2025-10-25"],
+        "revenue": [100.0, 200.0, 300.0],
+        "operating_cost": [60.0, 120.0, 150.0],
+    }).write_parquet(tmp_path / "financials" / "income" / "part.parquet")
+
+    snapshot = load_fundamental_snapshot(tmp_path)
+    assert snapshot is not None
+
+    bank = snapshot.filter(pl.col("symbol") == "600000.SH").sort("_announce")
+    assert bank["announce_date"].to_list() == ["2023-10-31", "2024-10-20", "2025-10-25"]
+
+    other = snapshot.filter(pl.col("symbol") == "000001.SZ").sort("_announce")
+    assert other["announce_date"].to_list() == ["2023-10-31", "2024-10-20", "2025-10-25"]
+    assert abs(other["gross_margin"].to_list()[1] - 40.0) < 1e-9
+
+    # 2024Q3 公告日 2024-10-20: 当日仍为上期, 10-21 起切到 roe=2.0
+    panel = _daily_panel(date(2024, 10, 19), 4, ("600000.SH",))
+    attached = attach_fundamental_factors(panel, snapshot, ["roe_latest"]).sort("date")
+    roe = attached["roe_latest"].to_list()
+    assert roe[0] == 1.0
+    assert roe[1] == 1.0  # 10-20 公告日当天
+    assert roe[2] == 2.0  # 10-21
+    assert roe[3] == 2.0

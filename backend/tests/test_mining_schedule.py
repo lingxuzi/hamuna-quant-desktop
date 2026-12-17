@@ -286,7 +286,8 @@ def test_same_week_and_fingerprint_enqueue_once(scheduled_state):
     assert call["request"]["strategy_ids"] == []
     assert call["request"]["require_regime"] is True
     assert call["request"]["end"] == "2026-08-14"
-    assert len(call["request"]["factor_names"]) <= 48
+    from app.backtest.factor import FACTOR_COLUMNS
+    assert len(call["request"]["factor_names"]) == len(FACTOR_COLUMNS)
 
 
 def test_profile_change_cannot_bypass_same_week_claim(scheduled_state, monkeypatch):

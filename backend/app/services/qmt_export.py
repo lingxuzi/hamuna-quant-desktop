@@ -46,6 +46,7 @@ class QmtExportError(ValueError):
 _RISK_CONSTANTS = frozenset({
     "STOP_LOSS",
     "TAKE_PROFIT",
+    "EXIT_ON_PROFIT_OPEN",
     "TRAILING_STOP",
     "TRAILING_TAKE_PROFIT_ACTIVATE",
     "TRAILING_TAKE_PROFIT_DRAWDOWN",
@@ -751,7 +752,7 @@ def _held_bars(market, code, today):
         return None
 
 
-def _exit_holds(market, exit_row, last_row, positions, today):
+def _exit_holds(market, exit_row, last_row, positions, today, open_row=None):
     """返回需要卖出的代码 → 原因。"""
     reasons = {}
     for code, info in positions.items():
@@ -763,6 +764,11 @@ def _exit_holds(market, exit_row, last_row, positions, today):
             price = float(last_row[column])
             if np.isfinite(price) and info["cost"] > 0:
                 pnl = price / info["cost"] - 1.0
+                if EXIT_ON_PROFIT_OPEN and open_row is not None:
+                    op = float(open_row[column])
+                    if np.isfinite(op) and op > 0 and op > info["cost"]:
+                        reasons[code] = "take-profit-open"
+                        continue
                 # 止损符号不统一: 种子策略写 -0.05, 策略设置界面存 abs(v)/100 = 0.05。
                 # 回测 (backtest/engine.py:981) 用的是 -abs(stop_loss_pct), 这里同口径,
                 # 否则用户在设置里填 5% 会让每只票一建仓就「止损」。
@@ -798,7 +804,7 @@ def _exit_holds(market, exit_row, last_row, positions, today):
     return reasons
 
 
-def _trade(C, market, entry_row, exit_row, last_row, today):
+def _trade(C, market, entry_row, exit_row, last_row, today, open_row=None):
     positions = _positions(C)
     held = set(positions)
     cash_left = _available_cash(C)
@@ -806,9 +812,11 @@ def _trade(C, market, entry_row, exit_row, last_row, today):
         cash_left = 1e12
 
     for code, reason in _exit_holds(
-            market, exit_row, last_row, positions, today).items():
+            market, exit_row, last_row, positions, today, open_row=open_row).items():
         column = market.symbols.index(code)
         price = float(last_row[column])
+        if reason == "take-profit-open" and open_row is not None:
+            price = float(open_row[column])
         if not np.isfinite(price):
             continue
         _sell(C, code, price, positions[code]["volume"])
@@ -945,7 +953,7 @@ def handlebar(C):
         return  # 与仓库回测同口径: 预热区间只喂指标, 不交易
     _STATE.last_date = trade_date
     _trade(C, _STATE.market, _STATE.entry[row], _STATE.exit[row],
-           _STATE.market.close[row], trade_date)
+           _STATE.market.close[row], trade_date, open_row=_STATE.market.open[row])
 
 
 def _signal_row(market, entry_fill):
@@ -1232,7 +1240,8 @@ def _execute_pending(C, market, today):
         [code in _STATE.pending_buy for code in market.symbols], dtype=bool)
     exit_ = np.array(
         [code in _STATE.pending_sell for code in market.symbols], dtype=bool)
-    _trade(C, market, entry, exit_, market.close[-1], int(today))
+    _trade(C, market, entry, exit_, market.close[-1], int(today),
+           open_row=market.open[-1])
     _STATE.pending_buy = set()
     _STATE.pending_sell = set()
 
@@ -1382,6 +1391,7 @@ def _constants(strategy, config: dict, params: dict, *, signals=None) -> str:
         overrides, "trailing_take_profit_drawdown",
         getattr(strategy, "trailing_take_profit_drawdown", None),
     )
+    exit_on_profit_open = bool(getattr(strategy, "exit_on_profit_open", False))
 
     entry_defs, exit_defs = signals or ([], [])
     # 用 repr（Python 字面量）而非 json.dumps —— json 的 true/false/null 在
@@ -1399,6 +1409,7 @@ def _constants(strategy, config: dict, params: dict, *, signals=None) -> str:
         "MAX_HOLD_DAYS = %r" % (max_hold_days if max_hold_days is not None else None),
         # 与回测 _normalize_pct 同口径: 正数小数 (0.1 = 10%)
         "TAKE_PROFIT = %r" % (take_profit if take_profit is not None else None),
+        "EXIT_ON_PROFIT_OPEN = %r" % exit_on_profit_open,
         "TRAILING_STOP = %r" % (trailing_stop if trailing_stop is not None else None),
         "TRAILING_TAKE_PROFIT_ACTIVATE = %r" % (ttp_activate if ttp_activate is not None else None),
         "TRAILING_TAKE_PROFIT_DRAWDOWN = %r" % (ttp_drawdown if ttp_drawdown is not None else None),

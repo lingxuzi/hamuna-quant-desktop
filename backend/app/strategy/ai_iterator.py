@@ -14,7 +14,7 @@ from pprint import pformat
 from typing import Any
 
 from app.services import tool_catalog
-from app.services.ai_provider import generate_ai_text_with_tools
+from app.services.ai_provider import STRATEGY_GENERATION_SEED, generate_ai_text_with_tools
 from app.strategy.ai_generator import _SYSTEM_PREFIX, AIStrategyGenerator, find_meta_assignment
 from app.strategy.smoke import smoke_message, smoke_strategy
 
@@ -99,6 +99,7 @@ class AIStrategyIterator:
                 max_rounds=_CYCLE_TOOL_BUDGET,
                 temperature=0.0,
                 max_tokens=None,
+                seed=STRATEGY_GENERATION_SEED,
             )
             # stats 是本轮「改动前」的 current_code 回测基准 (LLM 先回测再产出改进版)
             stats = _extract_backtest_stats(full)

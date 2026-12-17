@@ -605,7 +605,7 @@ class AIStrategyGenerator:
 
     async def stream(self, user_prompt: str):
         """Yield generated strategy code deltas from the configured AI provider."""
-        from app.services.ai_provider import stream_ai_text
+        from app.services.ai_provider import STRATEGY_GENERATION_SEED, stream_ai_text
 
         guide = self._get_guide()
         messages = [
@@ -623,6 +623,7 @@ class AIStrategyGenerator:
             temperature=0.0,
             # None = 不传上限: 策略代码较长, 推理模型思考 token 计入预算会截断代码
             max_tokens=None,
+            seed=STRATEGY_GENERATION_SEED,
         ):
             chunks.append(chunk)
             yield chunk
@@ -1088,7 +1089,7 @@ META = {{...}}，{entrypoint_requirement}。{scoring_requirement}只输出完整
 
     async def _call_llm(self, user_prompt: str, guide: str) -> str:
         """Call the configured AI provider and return generated strategy code."""
-        from app.services.ai_provider import generate_ai_text
+        from app.services.ai_provider import STRATEGY_GENERATION_SEED, generate_ai_text
 
         messages = [
             {"role": "system", "content": _SYSTEM_PREFIX + guide},
@@ -1103,6 +1104,7 @@ META = {{...}}，{entrypoint_requirement}。{scoring_requirement}只输出完整
             temperature=0.0,
             # None = 不传上限: 策略代码较长, 推理模型思考 token 计入预算会截断代码
             max_tokens=None,
+            seed=STRATEGY_GENERATION_SEED,
         )
         _llm_cache_put(key, content)
         return self._extract_code_block(content)
