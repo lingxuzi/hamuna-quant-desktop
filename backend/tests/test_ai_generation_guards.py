@@ -180,3 +180,105 @@ def filter(df, params):
     assert result["valid"] is False
     assert "must not declare" in (result["error"] or "")
     assert AIStrategyGenerator.needs_structural_repair(result)
+
+
+def test_unrelated_registered_signal_is_rejected() -> None:
+    """RSI 规则却引用布林信号: 能跑但和规则无关, 必须拦下回炉。"""
+    code = _polars_code("{}", 'return pl.col("signal_boll_breakdown_lower")').replace(
+        "signal_n_day_high", "signal_boll_breakdown_lower"
+    ).replace(
+        "1. 规则一\n2. 规则二\n3. 规则三",
+        "1. RSI 低于 30 时买入\n2. 只做 A 股\n3. RSI 高于 70 时卖出",
+    )
+
+    result = AIStrategyGenerator().validate_code(code)
+
+    assert result["valid"] is False
+    assert "选股信号与规则不匹配" in (result["error"] or "")
+    assert AIStrategyGenerator.needs_structural_repair(result)
+
+
+def test_mismatch_repair_switches_to_matrix_when_not_locked(monkeypatch) -> None:
+    gen = AIStrategyGenerator()
+    captured: dict[str, str] = {}
+
+    async def fake_call(prompt: str, _guide: str) -> str:
+        captured["prompt"] = prompt
+        return _polars_code("{}", REAL_FILTER)
+
+    monkeypatch.setattr(gen, "_call_llm", fake_call)
+    code = _polars_code("{}", 'return pl.col("signal_boll_breakdown_lower")').replace(
+        "signal_n_day_high", "signal_boll_breakdown_lower"
+    ).replace(
+        "1. 规则一\n2. 规则二\n3. 规则三",
+        "1. RSI 低于 30 时买入\n2. 只做 A 股\n3. RSI 高于 70 时卖出",
+    )
+    error = gen.validate_code(code)["error"] or ""
+
+    asyncio.run(gen.repair_code(code, error))
+
+    assert '改为 EXECUTION_BACKEND = "matrix_native"' in captured["prompt"]
+
+
+def test_locked_polars_mismatch_repair_forbids_unrelated_signal(monkeypatch) -> None:
+    gen = AIStrategyGenerator(execution_backend="polars_expr")
+    captured: dict[str, str] = {}
+
+    async def fake_call(prompt: str, _guide: str) -> str:
+        captured["prompt"] = prompt
+        return _polars_code("{}", REAL_FILTER)
+
+    monkeypatch.setattr(gen, "_call_llm", fake_call)
+    code = _polars_code("{}", 'return pl.col("signal_limit_up")').replace(
+        "signal_n_day_high", "signal_limit_up"
+    ).replace(
+        "1. 规则一\n2. 规则二\n3. 规则三",
+        "1. RSI 低于 30 时买入\n2. 只做 A 股\n3. RSI 高于 70 时卖出",
+    )
+    error = gen.validate_code(code)["error"] or ""
+
+    asyncio.run(gen.repair_code(code, error))
+
+    assert '保留 EXECUTION_BACKEND = "polars_expr"' in captured["prompt"]
+    assert "无关信号" in captured["prompt"]
+    assert '改为 EXECUTION_BACKEND = "matrix_native"' not in captured["prompt"]
+
+
+def test_unused_declared_param_is_rejected() -> None:
+    code = _polars_code("{}", REAL_FILTER).replace(
+        '"params": []',
+        '"params": [{"id": "threshold", "label": "阈值", "type": "float", '
+        '"default": 1.5, "min": 0.1, "max": 5.0, "step": 0.1}]',
+    )
+
+    result = AIStrategyGenerator().validate_code(code)
+
+    assert result["valid"] is False
+    assert "参数未使用" in (result["error"] or "")
+    assert AIStrategyGenerator.needs_structural_repair(result)
+
+
+def test_placeholder_meta_is_rejected() -> None:
+    code = _polars_code("{}", REAL_FILTER).replace('"守门"', '"占位策略名"')
+
+    result = AIStrategyGenerator().validate_code(code)
+
+    assert result["valid"] is False
+    assert "模板占位元数据" in (result["error"] or "")
+    assert AIStrategyGenerator.needs_structural_repair(result)
+
+
+def test_unfenced_reasoning_is_stripped_before_code() -> None:
+    raw = (
+        "策略：先用均线判断趋势，再确认量能。\n"
+        "这里展开说明为什么这样设计……\n"
+        "import polars as pl\n"
+        'META = {"id": "ai_x"}\n'
+        "def filter(df, params):\n"
+        '    return pl.col("signal_limit_up")\n'
+    )
+
+    extracted = AIStrategyGenerator._extract_code_block(raw)
+
+    assert extracted.startswith("import polars as pl")
+    assert "策略：先用均线" not in extracted

@@ -75,7 +75,7 @@ _SYSTEM_PREFIX = """你是A股量化策略设计专家。根据用户描述的�
 2. 遵循指南中的文件结构，但优先贴合用户规则，不要为了套模板歪曲策略含义
 3. ENTRY_SIGNALS/EXIT_SIGNALS 根据策略逻辑自行选择匹配的信号列，不要照搬示例
 4. scoring 必须是扁平的 {"字段名": 权重} 字典（禁止嵌套成 {"features": {...}} / {"weights": {...}}），权重根据策略核心逻辑定制，总和 = 1.0；日线键使用真实数值字段或 ma20_bias，分钟键只能使用盘中特征列（见指南，不能用 filter_minute_history 自造的列，QMT 导出只重算盘中特征），不得创造未输出的评分列
-5. 优先使用 Polars 表达式、窗口函数、聚合和 with_columns/filter 实现，避免逐行/逐股 Python 循环；只有表达式难以描述的复杂状态机才使用 partition_by/to_dicts
+5. 按策略规则选择执行后端：filter() 能只用已注册信号拼出时才用 polars_expr，需要自算均线/量比/RSI/多日条件时必须用 matrix_native；禁止用无关的已注册信号或模板示例充当 filter；META.params 声明的每个参数必须在代码中实际使用，不得留死参数；不得照抄指南里的示例名称/描述/RULES/signal_limit_up 表达式
 6. 直接输出Python代码，不要输出其他内容
 7. 元数据必须使用模块顶层的 META = {...} 或 META: dict = {...}，不得省略或改名；并且必须定义所选执行后端要求的策略入口
 
@@ -107,6 +107,93 @@ _HISTORY_ENTRYPOINT_ERROR = (
 _SOURCE_CHECK_ERROR_PREFIX = "策略静态校验失败: "
 _EMPTY_FILTER_ERROR = "选股逻辑为空: "
 _QMT_EXPORT_ERROR_PREFIX = "生成结果导不出 QMT: "
+_SIGNAL_MISMATCH_ERROR_PREFIX = "选股信号与规则不匹配: "
+_UNUSED_PARAM_ERROR_PREFIX = "参数未使用: "
+_PLACEHOLDER_META_ERROR_PREFIX = "模板占位元数据: "
+
+# RULES/META 里出现这些指标族关键字时, filter() 用的已注册信号必须至少命中一个同族;
+# 完全不相交 = 模型用无关信号凑数 (例如 RSI 规则填 signal_boll_breakdown_lower)。
+_RULE_FAMILY_PATTERNS = {
+    "ma": re.compile(
+        r"均线|金叉|死叉|上穿|下穿|多头排列|空头排列|(?<![a-z])ma\d+|(?<![a-z])ma(?![a-z])",
+        re.IGNORECASE,
+    ),
+    "macd": re.compile(r"macd", re.IGNORECASE),
+    "boll": re.compile(r"boll|布林", re.IGNORECASE),
+    "volume": re.compile(r"放量|缩量|量比|成交量|量能|volume", re.IGNORECASE),
+    "breakout": re.compile(r"新高|新低|最高价|最低价", re.IGNORECASE),
+    "limit": re.compile(r"涨停|跌停|连板|limit[_ ]?up|limit[_ ]?down", re.IGNORECASE),
+    # 下面这些指标族没有对应已注册信号: 规则提到它们时, 任何已注册信号都算不匹配,
+    # 正确出路是 matrix_native 自算。
+    "rsi": re.compile(r"rsi", re.IGNORECASE),
+    "kdj": re.compile(r"kdj", re.IGNORECASE),
+    "atr": re.compile(r"\batr\b", re.IGNORECASE),
+    "change": re.compile(r"涨幅|涨跌幅|change_pct", re.IGNORECASE),
+}
+_SIGNAL_FAMILY_PREFIXES = (
+    ("signal_ma", "ma"),
+    ("signal_macd", "macd"),
+    ("signal_boll", "boll"),
+    ("signal_volume", "volume"),
+    ("signal_n_day", "breakout"),
+    ("signal_limit", "limit"),
+    ("signal_broken_limit", "limit"),
+)
+
+
+def _signal_family(signal: str) -> str | None:
+    for prefix, family in _SIGNAL_FAMILY_PREFIXES:
+        if signal.startswith(prefix):
+            return family
+    return None
+
+
+def _referenced_filter_columns(code: str, tree: ast.Module) -> tuple[set[str], bool]:
+    """只收集 filter() 及其调用的本文件辅助函数引用的列。"""
+    filter_node = next(
+        (node for node in tree.body
+         if isinstance(node, ast.FunctionDef) and node.name == "filter"),
+        None,
+    )
+    if filter_node is None:
+        return set(), False
+    module_functions = {
+        node.name: node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    segments: list[str] = []
+    visited: set[str] = set()
+    stack = [filter_node]
+    while stack:
+        current = stack.pop()
+        if current.name in visited:
+            continue
+        visited.add(current.name)
+        segment = ast.get_source_segment(code, current)
+        if segment:
+            segments.append(segment)
+        for child in ast.walk(current):
+            if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+                callee = module_functions.get(child.func.id)
+                if callee is not None and callee.name not in visited:
+                    stack.append(callee)
+    return collect_referenced_columns(segments)
+
+
+def _strip_unfenced_reasoning(content: str) -> str:
+    """模型偶尔漏写 ``` 代码围栏, 直接把思考过程接在代码前面。
+
+    从第一个顶层 Python 语句行 (import/from/META/class/def) 截起, 丢掉前面的
+    自然语言推理; 找不到就原样返回, 交给语法校验报错。
+    """
+    lines = content.splitlines()
+    for index, line in enumerate(lines):
+        if re.match(
+            r"^(?:import\s|from\s|META\s*[:=]|class\s|def\s|@\w|[A-Z][A-Z0-9_]*\s*=)",
+            line,
+        ):
+            return "\n".join(lines[index:]).strip()
+    return content.strip()
 
 _POLARS_SCORING_FIELDS = frozenset(
     name
@@ -705,6 +792,7 @@ class AIStrategyGenerator:
 
         try:
             self._validate_filter_has_logic(code, meta)
+            self._validate_polars_rule_alignment(code, meta)
         except ValueError as e:
             return {
                 "code": code,
@@ -744,6 +832,16 @@ class AIStrategyGenerator:
                 "error": str(e),
             }
 
+        try:
+            self._validate_params_used(code, meta)
+        except ValueError as e:
+            return {
+                "code": code,
+                "meta": meta,
+                "valid": False,
+                "error": str(e),
+            }
+
         return {
             "code": code,
             "meta": meta,
@@ -767,6 +865,9 @@ class AIStrategyGenerator:
             "ENTRY_SIGNALS", "EXIT_SIGNALS",
             # filter() 一个列都没引用 = 选全市场: 交回模型写出真正的选股条件。
             _EMPTY_FILTER_ERROR,
+            _SIGNAL_MISMATCH_ERROR_PREFIX,
+            _UNUSED_PARAM_ERROR_PREFIX,
+            _PLACEHOLDER_META_ERROR_PREFIX,
             # 矩阵 API 参数名不合法 (臆造参数): 交回模型按真实签名改一遍。
             API_ERROR_PREFIX,
             # auto_qmt 的导出闸门: 自算条件的 polars_expr 在 QMT 侧跑不起来,
@@ -839,8 +940,6 @@ class AIStrategyGenerator:
         backend = _strategy_execution_backend(ast.parse(code), meta)
         if backend != "polars_expr":
             return
-        from app.strategy.feature_deps import collect_referenced_columns
-
         tree = ast.parse(code)
         filter_node = next(
             (node for node in tree.body
@@ -851,27 +950,7 @@ class AIStrategyGenerator:
             return  # 入口缺失由 _strategy_entrypoint_error 负责
         # 只扫 filter() 及其调用的本文件辅助函数: 其它函数里的 pl.col 不能掩盖
         # filter 返回 pl.lit(True)。辅助函数递归收集, 避免把合法委托误判为空壳。
-        module_functions = {
-            node.name: node for node in tree.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        segments: list[str] = []
-        visited: set[str] = set()
-        stack = [filter_node]
-        while stack:
-            current = stack.pop()
-            if current.name in visited:
-                continue
-            visited.add(current.name)
-            segment = ast.get_source_segment(code, current)
-            if segment:
-                segments.append(segment)
-            for child in ast.walk(current):
-                if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
-                    callee = module_functions.get(child.func.id)
-                    if callee is not None and callee.name not in visited:
-                        stack.append(callee)
-        referenced, uninferable = collect_referenced_columns(segments)
+        referenced, uninferable = _referenced_filter_columns(code, tree)
         if uninferable or referenced:
             return
         raise ValueError(
@@ -882,7 +961,113 @@ class AIStrategyGenerator:
         )
 
     @staticmethod
+    def _validate_polars_rule_alignment(code: str, meta: dict) -> None:
+        """polars_expr 的 filter() 信号族必须和规则描述对得上。
+
+        强制/默认 polars 时模型常拿一个无关的已注册信号冒充规则 (RSI -> 布林信号),
+        代码能跑、回测有结果, 但和用户描述毫无关系。规则提到了可识别的指标族,
+        而 filter() 引用的信号全都不属于这些族时直接判失败。
+        """
+        backend = _strategy_execution_backend(ast.parse(code), meta)
+        if backend != "polars_expr":
+            return
+        tree = ast.parse(code)
+        found_rules = _top_level_assignment(tree, "RULES")
+        rules_text = ""
+        if found_rules is not None:
+            try:
+                value = ast.literal_eval(found_rules[1])
+                if isinstance(value, str):
+                    rules_text = value
+            except (ValueError, SyntaxError):
+                pass
+        rule_text = " ".join(
+            str(part) for part in (
+                rules_text, meta.get("name", ""), meta.get("description", ""),
+            ) if part
+        ).lower()
+        required_families = {
+            family for family, pattern in _RULE_FAMILY_PATTERNS.items()
+            if pattern.search(rule_text)
+        }
+        if not required_families:
+            return
+        referenced, uninferable = _referenced_filter_columns(code, tree)
+        if uninferable:
+            return
+        signals = {
+            column for column in referenced
+            if column.startswith("signal_") or column.startswith("csg")
+        }
+        if not signals:
+            return  # 非信号列的条件由导出闸门拦截
+        families: set[str] = set()
+        for signal in signals:
+            family = _signal_family(signal)
+            if family is None:
+                return  # 自定义 csg_ 信号无法归类, 不猜
+            families.add(family)
+        if families & required_families:
+            return
+        raise ValueError(
+            _SIGNAL_MISMATCH_ERROR_PREFIX
+            + f"策略规则描述的是 {sorted(required_families)}，"
+            f"但 filter() 只引用了 {sorted(signals)} (属于 {sorted(families)})。"
+            "不得用无关的已注册信号或模板示例冒充规则；"
+            "若需自算指标/多日条件，改用 matrix_native + MATRIX_STRATEGY 实现。"
+        )
+
+    @staticmethod
+    def _validate_params_used(code: str, meta: dict) -> None:
+        """META.params 声明的每个参数必须在代码里被真正使用, 不留死参数。"""
+        params = meta.get("params", [])
+        if not isinstance(params, (list, tuple)) or not params:
+            return
+        ids = [
+            str(item.get("id")) for item in params
+            if isinstance(item, dict) and str(item.get("id") or "").strip()
+        ]
+        if not ids:
+            return
+        tree = ast.parse(code)
+        meta_node = find_meta_assignment(code)
+        skip_start = skip_end = -1
+        if meta_node is not None:
+            target, value = meta_node
+            skip_start = target.lineno
+            skip_end = value.end_lineno or value.lineno
+        used_strings = {
+            node.value for node in ast.walk(tree)
+            if isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and not (skip_start <= node.lineno <= skip_end)
+        }
+        unused = [param_id for param_id in ids if param_id not in used_strings]
+        if unused:
+            raise ValueError(
+                _UNUSED_PARAM_ERROR_PREFIX
+                + f"META.params 声明的 {unused} 在策略代码里从未被读取。"
+                "每个参数都必须在 filter()/compute_signals() 中实际使用，"
+                "不再需要的参数请从 META.params 删除。"
+            )
+
+    @staticmethod
     def _validate_meta_semantics(code: str, meta: dict) -> None:
+        name = str(meta.get("name") or "").strip()
+        description = str(meta.get("description") or "").strip()
+        tags = [str(tag) for tag in (meta.get("tags") or []) if isinstance(tag, str)]
+        if (
+            "占位" in name
+            or name in {"策略中文名", "策略名称", "placeholder", "Placeholder"}
+            or "占位" in description
+            or "请根据实际需求修改" in description
+            or any(tag.lower() == "placeholder" for tag in tags)
+        ):
+            raise ValueError(
+                _PLACEHOLDER_META_ERROR_PREFIX
+                + "META.name/description/tags 仍是指南模板里的占位值，"
+                "请按实际策略填写中文名称、一句话说明和真实标签。"
+            )
         params = meta.get("params", [])
         if isinstance(params, (list, tuple)):
             for index, item in enumerate(params):
@@ -963,6 +1148,10 @@ class AIStrategyGenerator:
         # 导出闸门判不过: filter() 里有 QMT 侧算不出来的自算条件。补声明、补 .over
         # 都救不了, 只能换成矩阵实现。
         export_blocked = backend == "polars_expr" and _QMT_EXPORT_ERROR_PREFIX in error
+        # 信号与规则不匹配: polars 只能引用已注册信号, 对不上规则就说明该用矩阵自算。
+        mismatch_blocked = (
+            backend == "polars_expr" and _SIGNAL_MISMATCH_ERROR_PREFIX in error
+        )
         # 受限自选 (auto_qmt) 里 polars_expr 的 filter() 导不出 QMT —— 导出要求
         # filter() 等价于 ENTRY_SIGNALS 的 OR, 任何自算的跨日条件都不满足。所以
         # 跨日/窗口类错误一律落到矩阵后端, 不能靠「补 LOOKBACK_DAYS」蒙混过去。
@@ -976,20 +1165,20 @@ class AIStrategyGenerator:
         if (
             self._execution_backend != "polars_expr"
             and (backend not in self._allowed_backends or cross_day_blocked
-                 or needs_lookback or export_blocked)
+                 or needs_lookback or export_blocked or mismatch_blocked)
         ):
             backend = "matrix_native"
         elif self._execution_backend == "polars_expr" and (
-            cross_day_blocked or needs_lookback or export_blocked
+            cross_day_blocked or needs_lookback or export_blocked or mismatch_blocked
         ):
             backend = "polars_expr"
         if self._execution_backend == "polars_expr" and (
-            cross_day_blocked or needs_lookback or export_blocked
+            cross_day_blocked or needs_lookback or export_blocked or mismatch_blocked
         ):
             entrypoint_requirement = (
                 '保留 EXECUTION_BACKEND = "polars_expr" 与 filter()，'
-                "把过滤逻辑改成只引用文末「当前可用信号」里的已注册信号列，"
-                "并把所用信号写入 ENTRY_SIGNALS（最多 8 个），不得保留自算条件"
+                "把过滤逻辑改成只引用文末「当前可用信号」里与策略规则同一指标族的已注册信号列，"
+                "并把所用信号写入 ENTRY_SIGNALS（最多 8 个），不得保留自算条件或无关信号"
             )
         elif backend == "matrix_native":
             verb = "保留" if original_backend == "matrix_native" else "改为"
@@ -1073,6 +1262,16 @@ class AIStrategyGenerator:
                 '\nMETA.scoring 必须直接写成扁平字典 {"字段名": 权重}，例如 '
                 '{"amount": 1.0}；不要写成 {"features": {...}} 或 {"weights": {...}}。'
             )
+        if error.startswith(_UNUSED_PARAM_ERROR_PREFIX):
+            scoring_requirement += (
+                "\nMETA.params 声明的每个参数都必须在 filter()/compute_signals() 中"
+                "实际读取并使用；不再需要的参数从 META.params 删除。"
+            )
+        if error.startswith(_SIGNAL_MISMATCH_ERROR_PREFIX):
+            scoring_requirement += (
+                "\nfilter() 不能引用与规则无关的已注册信号或照抄示例；"
+                "若没有与规则同族的已注册信号，必须改用 matrix_native 自算条件。"
+            )
         prompt = f"""上一次生成的策略代码未通过{context}。
 
 校验错误：{error}
@@ -1127,7 +1326,7 @@ META = {{...}}，{entrypoint_requirement}。{scoring_requirement}只输出完整
                 return match.group("code").strip()
         if blocks:
             return blocks[0].group("code").strip()
-        return content.strip()
+        return _strip_unfenced_reasoning(content)
 
     # import 白名单: Polars 与矩阵策略只开放执行协议所需模块。
     # 白名单而非黑名单 — 黑名单挡不住 ctypes/importlib/builtins/pickle 等未列出的危险模块。

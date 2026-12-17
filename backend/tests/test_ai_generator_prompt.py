@@ -14,8 +14,8 @@ def test_ai_strategy_generator_uses_compact_guide():
     assert "AI 策略生成精简指南" in guide
     assert "策略示例" not in guide
     # 上限是防「提示词无限膨胀」, 不是精确预算: 评分字段形状/空壳 filter/矩阵轴序/
-    # 分钟返回值这些模型反复犯的错对应的闸, 值得占这点长度 (7.5KB 出头仍是紧凑量级)。
-    assert len(guide) < 8000
+    # 分钟返回值/矩阵通用契约这些模型反复犯的错对应的闸, 值得占这点长度。
+    assert len(guide) < 10000
 
 
 def test_missing_guide_fails_closed(monkeypatch, tmp_path):

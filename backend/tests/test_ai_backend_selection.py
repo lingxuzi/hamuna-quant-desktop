@@ -270,6 +270,12 @@ _DECLARED_SIGNAL_ONLY = _SELF_COMPUTED_SAME_DAY.replace(
     'ENTRY_SIGNALS = []',
     'ENTRY_SIGNALS = ["signal_limit_up"]',
 ).replace(
+    '"name": "均线多头放量"',
+    '"name": "涨停策略"',
+).replace(
+    "1. 均线多头\n2. 放量\n3. 只做 A 股",
+    "1. 涨停信号触发\n2. 只做 A 股\n3. 按评分排序",
+).replace(
     'return (pl.col("ma5") > pl.col("ma20")) & (pl.col("vol_ratio_5d") > 1.5)',
     'return pl.col("signal_limit_up")',
 )

@@ -21,6 +21,8 @@
     `filter()` 返回 `pl.col("signal_limit_up")`）；
     不能（自算均线/量比/涨跌幅，或上穿下穿/金叉死叉、连续 N 日、N 日新高、
     涨停后第 X 日、前高前低、最近 N 天内出现过等多日比较）→ `matrix_native` + `MATRIX_STRATEGY`；
+    不得用一个与规则无关的已注册信号凑 `filter()`（例如规则写 RSI 却填 `signal_boll_*`）；
+    规则要求的指标族（均线/MACD/布林/量能/新高/涨跌停）没有对应已注册信号时必须用 `matrix_native`；
     ③ 不得出现 `filter_history`（python_history_legacy 不可用）。
 
 ## 文件结构
@@ -62,6 +64,8 @@ def filter(df: pl.DataFrame, params: dict) -> pl.Expr:
 ```
 
 `filter()` 一个数据列都不引用（照抄 `pl.lit(True)`）= 选全市场，引擎会判「选股逻辑为空」让模型重写。
+不得照抄模板里的 `策略中文名` / 占位描述 / 占位 `RULES`；`META.params` 声明的每个参数都必须在
+`filter()` / `compute_signals()` 中实际读取，不再需要的参数从 `META.params` 删除。
 
 `filter()` 不会先跑 `with_columns`，不能引用自造辅助列。默认只拿到「当日一行一标的」；
 声明 `LOOKBACK_DAYS = N` 后输入变成「N 个交易日 × 全市场」，跨日算子才可用且必须带
