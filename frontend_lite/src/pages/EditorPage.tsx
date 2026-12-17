@@ -95,21 +95,18 @@ export function EditorPage({ embedded = false, onSwitch, onSaved, seed }: {
     }
   }, [sourceQ.data, draftKey, wantAi, editId])
 
-  // 编辑模式要名字描述：详情接口没有 source 字段，从列表里取
-  const listQ = useQuery({
-    queryKey: ['strategies'],
-    queryFn: () => api.strategies('stock', '1d'),
+  // 编辑模式要名字描述：按 id 取详情，日线/分钟策略都能拿到
+  const detailQ = useQuery({
+    queryKey: ['strategyDetail', editId],
+    queryFn: () => api.strategyGet(editId as string),
     staleTime: 30_000,
     enabled: Boolean(editId),
   })
   useEffect(() => {
-    if (!editId || !listQ.data) return
-    const s = listQ.data.strategies.find((x) => x.id === editId)
-    if (s) {
-      setName(s.name)
-      setDescription(s.description)
-    }
-  }, [editId, listQ.data])
+    if (!editId || !detailQ.data) return
+    setName(detailQ.data.name)
+    setDescription(detailQ.data.description)
+  }, [editId, detailQ.data])
 
   // 新建策略的 ID 前缀：用过 AI 生成的进 ai_，纯手写的进 custom_。
   // 之后用户手动改过 ID 就完全听用户的。

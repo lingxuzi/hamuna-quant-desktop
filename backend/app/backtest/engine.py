@@ -1490,8 +1490,15 @@ class BacktestEngine:
         }
 
         minute_cache: dict = {}
-        if config.minute_fill:
-            trigger_times, trigger_assets = np.nonzero(matrix.entry | matrix.exit)
+        if config.minute_fill or matrix.entry_price_low is not None or matrix.entry_price_high is not None:
+            trigger_mask = np.zeros(matrix.shape, dtype=bool)
+            if config.minute_fill:
+                trigger_mask |= (matrix.entry != 0) | (matrix.exit != 0)
+            if matrix.entry_price_low is not None:
+                trigger_mask |= (matrix.entry != 0) & np.isfinite(matrix.entry_price_low)
+            if matrix.entry_price_high is not None:
+                trigger_mask |= (matrix.entry != 0) & np.isfinite(matrix.entry_price_high)
+            trigger_times, trigger_assets = np.nonzero(trigger_mask)
             dates = {matrix.timestamp_labels[int(t)][:10] for t in trigger_times}
             symbols = {matrix.symbols[int(a)] for a in trigger_assets}
             if dates and symbols:
@@ -1546,6 +1553,37 @@ class BacktestEngine:
                 reference if _valid_price(reference) else None,
             )
 
+        def _entry_band(time_id: int, asset_id: int) -> tuple[float | None, float | None] | None:
+            if matrix.entry_price_low is None and matrix.entry_price_high is None:
+                return None
+            low = (
+                float(matrix.entry_price_low[time_id, asset_id])
+                if matrix.entry_price_low is not None
+                else math.nan
+            )
+            high = (
+                float(matrix.entry_price_high[time_id, asset_id])
+                if matrix.entry_price_high is not None
+                else math.nan
+            )
+            low_ok = math.isfinite(low) and low > 0
+            high_ok = math.isfinite(high) and high > 0
+            if not low_ok and not high_ok:
+                return None
+            return (low if low_ok else None, high if high_ok else None)
+
+        def _entry_band_fill(time_id: int, asset_id: int) -> tuple[str, float | None]:
+            band = _entry_band(time_id, asset_id)
+            if band is None:
+                return "none", None
+            rows = minute_cache.get((matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10]))
+            if rows is None:
+                return "no_minute", None
+            price = self._scan_minute_entry_band(rows, band[0], band[1])
+            if price is None or not _valid_price(price):
+                return "not_hit", None
+            return "hit", price
+
         def _one_price_limit(time_id: int, asset_id: int, direction: str) -> bool:
             if not matrix.tradable[time_id, asset_id]:
                 return False
@@ -1561,9 +1599,11 @@ class BacktestEngine:
 
         def _intraday_entry(time_id: int, asset_id: int) -> bool:
             """该格建仓是否发生在盘中: 分钟策略的逐格价格覆盖 (entry_price) 有限,
-            或 minute_fill 细化可用。粗粒度: 只要有分钟数据即视为盘中 — 方向保守
-            (多计入峰值 → 早退出), 不会像漏计那样高估收益。"""
+            盘中价格区间触发有限, 或 minute_fill 细化可用。粗粒度: 只要有分钟数据
+            即视为盘中 — 方向保守 (多计入峰值 → 早退出), 不会像漏计那样高估收益。"""
             if matrix.entry_price is not None and bool(np.isfinite(matrix.entry_price[time_id, asset_id])):
+                return True
+            if _entry_band(time_id, asset_id) is not None:
                 return True
             return config.minute_fill and bool(minute_cache)
 
@@ -1744,6 +1784,13 @@ class BacktestEngine:
             if config.score_max is not None and score > config.score_max:
                 _count("buy_score_filter")
                 continue
+            band_status, band_price = _entry_band_fill(time_id, asset_id)
+            if band_status == "no_minute":
+                _count("buy_entry_band_no_minute")
+                continue
+            if band_status == "not_hit":
+                _count("buy_entry_band_not_hit")
+                continue
             future_times = [
                 future for future in range(time_id + 1, matrix.shape[0])
                 if _present(future, asset_id)
@@ -1751,7 +1798,11 @@ class BacktestEngine:
             if not future_times:
                 _count("sell_no_future")
                 continue
-            entry_price = _refill(time_id, asset_id, "buy", float(entry_prices[time_id, asset_id]))
+            entry_price = (
+                band_price
+                if band_status == "hit"
+                else _refill(time_id, asset_id, "buy", float(entry_prices[time_id, asset_id]))
+            )
             entry_date = matrix.timestamp_labels[time_id][:10]
             pos = {
                 "entry_time": time_id,
@@ -2357,6 +2408,49 @@ class BacktestEngine:
         return float(closes[-1]) if np.isfinite(closes[-1]) else None
 
     @staticmethod
+    def _scan_minute_entry_band(
+        minute_arr: np.ndarray,
+        low: float | None,
+        high: float | None,
+    ) -> float | None:
+        """按分钟K扫描入场价格区间, 返回首次触达价; 未触达返回 None。
+
+        low/high 为 None 或 NaN 表示该侧无界。开盘已在区间内按开盘价成交;
+        开盘在区间外则等价格触及最近边界 (由下向上触及 low, 由上向下触及 high)。
+        与 ``_resolve_minute_fill`` 不同: 全天未进入区间不回退收盘价。
+        """
+        if minute_arr is None or len(minute_arr) == 0:
+            return None
+        has_low = low is not None and math.isfinite(low) and low > 0
+        has_high = high is not None and math.isfinite(high) and high > 0
+        if not has_low and not has_high:
+            return None
+        if has_low and has_high and low > high:
+            return None
+        ncols = minute_arr.shape[1] if minute_arr.ndim == 2 else 1
+        opens = minute_arr[:, 0]
+        highs = minute_arr[:, 1] if ncols > 1 else opens
+        lows = minute_arr[:, 2] if ncols > 2 else opens
+        for i in range(len(opens)):
+            open_price = float(opens[i])
+            if not (0 < open_price < math.inf):
+                continue
+            raw_high = float(highs[i])
+            raw_low = float(lows[i])
+            bar_high = raw_high if math.isfinite(raw_high) else open_price
+            bar_low = raw_low if math.isfinite(raw_low) else open_price
+            if has_low and open_price < low:
+                if bar_high >= low:
+                    return float(low)
+                continue
+            if has_high and open_price > high:
+                if bar_low <= high:
+                    return float(high)
+                continue
+            return open_price
+        return None
+
+    @staticmethod
     def _resolve_minute_exit_trigger(
         minute_arr: np.ndarray,
         ref_price: float | None,
@@ -2549,8 +2643,15 @@ class BacktestEngine:
         }
 
         minute_cache: dict = {}
-        if config.minute_fill:
-            trigger_times, trigger_assets = np.nonzero(matrix.entry | matrix.exit)
+        if config.minute_fill or matrix.entry_price_low is not None or matrix.entry_price_high is not None:
+            trigger_mask = np.zeros(matrix.shape, dtype=bool)
+            if config.minute_fill:
+                trigger_mask |= (matrix.entry != 0) | (matrix.exit != 0)
+            if matrix.entry_price_low is not None:
+                trigger_mask |= (matrix.entry != 0) & np.isfinite(matrix.entry_price_low)
+            if matrix.entry_price_high is not None:
+                trigger_mask |= (matrix.entry != 0) & np.isfinite(matrix.entry_price_high)
+            trigger_times, trigger_assets = np.nonzero(trigger_mask)
             trigger_dates = {matrix.timestamp_labels[int(t)][:10] for t in trigger_times}
             trigger_symbols = {matrix.symbols[int(a)] for a in trigger_assets}
             if trigger_dates and trigger_symbols:
@@ -2622,6 +2723,38 @@ class BacktestEngine:
                 reference if _valid_price(reference) else None,
             )
 
+        def _entry_band(time_id: int, asset_id: int) -> tuple[float | None, float | None] | None:
+            if matrix.entry_price_low is None and matrix.entry_price_high is None:
+                return None
+            low = (
+                float(matrix.entry_price_low[time_id, asset_id])
+                if matrix.entry_price_low is not None
+                else math.nan
+            )
+            high = (
+                float(matrix.entry_price_high[time_id, asset_id])
+                if matrix.entry_price_high is not None
+                else math.nan
+            )
+            low_ok = math.isfinite(low) and low > 0
+            high_ok = math.isfinite(high) and high > 0
+            if not low_ok and not high_ok:
+                return None
+            return (low if low_ok else None, high if high_ok else None)
+
+        def _entry_band_fill(time_id: int, asset_id: int) -> tuple[str, float | None]:
+            band = _entry_band(time_id, asset_id)
+            if band is None:
+                return "none", None
+            key = (matrix.symbols[asset_id], matrix.timestamp_labels[time_id][:10])
+            minute_rows = minute_cache.get(key)
+            if minute_rows is None:
+                return "no_minute", None
+            price = self._scan_minute_entry_band(minute_rows, band[0], band[1])
+            if price is None or not _valid_price(price):
+                return "not_hit", None
+            return "hit", price
+
         def _one_price_limit(time_id: int, asset_id: int, direction: str) -> bool:
             if not matrix.tradable[time_id, asset_id]:
                 return False
@@ -2648,9 +2781,11 @@ class BacktestEngine:
 
         def _intraday_entry(time_id: int, asset_id: int) -> bool:
             """该格建仓是否发生在盘中: 分钟策略的逐格价格覆盖 (entry_price) 有限,
-            或 minute_fill 细化可用。粗粒度: 只要有分钟数据即视为盘中 — 方向保守
-            (多计入峰值 → 早退出), 不会像漏计那样高估收益。"""
+            盘中价格区间触发有限, 或 minute_fill 细化可用。粗粒度: 只要有分钟数据
+            即视为盘中 — 方向保守 (多计入峰值 → 早退出), 不会像漏计那样高估收益。"""
             if matrix.entry_price is not None and bool(np.isfinite(matrix.entry_price[time_id, asset_id])):
+                return True
+            if _entry_band(time_id, asset_id) is not None:
                 return True
             return config.minute_fill and bool(minute_cache)
 
@@ -2935,6 +3070,7 @@ class BacktestEngine:
             if time_id < time_count - 1 and max_positions > 0:
                 c0, c1, c2, c3, c4 = entry_code_counts[time_id]
                 candidates: list[tuple[int, float]] = []
+                entry_band_prices: dict[int, float] = {}
                 if c0 + c1 + c2 + c3 + c4:
                     # 持仓/当日卖出是状态相关的: 旧实现在门控前就把它们跳过,
                     # 这里从当日类别计数里扣掉并单独记同日回补。
@@ -2990,6 +3126,15 @@ class BacktestEngine:
                             asset = entry_assets_list[k]
                             if asset in positions or asset in sold_today:
                                 continue
+                            band_status, band_price = _entry_band_fill(time_id, asset)
+                            if band_status == "no_minute":
+                                _count("buy_entry_band_no_minute")
+                                continue
+                            if band_status == "not_hit":
+                                _count("buy_entry_band_not_hit")
+                                continue
+                            if band_status == "hit" and band_price is not None:
+                                entry_band_prices[asset] = band_price
                             candidates.append((asset, entry_scores_list[k]))
                             if len(candidates) >= slots:
                                 break
@@ -3045,8 +3190,13 @@ class BacktestEngine:
                             if allocation <= 0:
                                 _count("buy_exposure")
                                 continue
-                            entry_price = _refill_price(
-                                time_id, asset_id, "buy", float(entry_prices[time_id, asset_id])
+                            band_price = entry_band_prices.get(asset_id)
+                            entry_price = (
+                                band_price
+                                if band_price is not None
+                                else _refill_price(
+                                    time_id, asset_id, "buy", float(entry_prices[time_id, asset_id])
+                                )
                             )
                             shares = float(
                                 np.floor(

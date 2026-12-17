@@ -530,11 +530,13 @@ export function AiBuildDialog({
                 value={rules}
                 onChange={(e) => setRules(e.target.value)}
                 placeholder={
-                  backend === 'matrix_native'
-                    ? '例：收盘价站上 20 日均线，且连续 3 日成交额放大（需要跨日状态时用矩阵后端）'
-                    : backend === 'polars_expr'
-                      ? '例：收盘价站上 20 日均线，且当日成交额大于 2 亿（只写当日条件）'
-                      : '例：20 日均线上穿 60 日均线，且当日成交额大于 2 亿'
+                  backend === 'minute_filter'
+                    ? '例：分时均价上穿现价且 1 分钟放量比大于 2（盘中信号触发，先在设置页创建盘中信号）'
+                    : backend === 'matrix_native'
+                      ? '例：收盘价站上 20 日均线，且连续 3 日成交额放大（需要跨日状态时用矩阵后端）'
+                      : backend === 'polars_expr'
+                        ? '例：收盘价站上 20 日均线，且当日成交额大于 2 亿（只写当日条件）'
+                        : '例：20 日均线上穿 60 日均线，且当日成交额大于 2 亿'
                 }
               />
             </div>

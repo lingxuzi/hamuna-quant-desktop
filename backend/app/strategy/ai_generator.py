@@ -75,7 +75,7 @@ _SYSTEM_PREFIX = """你是A股量化策略设计专家。根据用户描述的�
 2. 遵循指南中的文件结构，但优先贴合用户规则，不要为了套模板歪曲策略含义
 3. ENTRY_SIGNALS/EXIT_SIGNALS 根据策略逻辑自行选择匹配的信号列，不要照搬示例
 4. scoring 必须是扁平的 {"字段名": 权重} 字典（禁止嵌套成 {"features": {...}} / {"weights": {...}}），权重根据策略核心逻辑定制，总和 = 1.0；日线键使用真实数值字段或 ma20_bias，分钟键只能使用盘中特征列（见指南，不能用 filter_minute_history 自造的列，QMT 导出只重算盘中特征），不得创造未输出的评分列
-5. 按策略规则选择执行后端：filter() 能只用已注册信号拼出时才用 polars_expr，需要自算均线/量比/RSI/多日条件时必须用 matrix_native；禁止用无关的已注册信号或模板示例充当 filter；META.params 声明的每个参数必须在代码中实际使用，不得留死参数；不得照抄指南里的示例名称/描述/RULES/signal_limit_up 表达式
+5. 按策略规则选择执行后端：filter() 能只用已注册信号拼出时才用 polars_expr，需要自算均线/量比/RSI/多日条件时必须用 matrix_native；minute_filter 的 ENTRY_SIGNALS 只能填文末「当前可用信号」里已存在的 csgi_*，不得编造未注册的 csgi_ 信号，规则需要日线指标计算时改用 matrix_native；禁止用无关的已注册信号或模板示例充当 filter；META.params 声明的每个参数必须在代码中实际读取并参与计算，不得留死参数或死赋值；不得照抄指南里的示例名称/描述/RULES/signal_limit_up 表达式
 6. 直接输出Python代码，不要输出其他内容
 7. 元数据必须使用模块顶层的 META = {...} 或 META: dict = {...}，不得省略或改名；并且必须定义所选执行后端要求的策略入口
 
@@ -109,6 +109,17 @@ _EMPTY_FILTER_ERROR = "选股逻辑为空: "
 _QMT_EXPORT_ERROR_PREFIX = "生成结果导不出 QMT: "
 _SIGNAL_MISMATCH_ERROR_PREFIX = "选股信号与规则不匹配: "
 _UNUSED_PARAM_ERROR_PREFIX = "参数未使用: "
+# 撮合层直接消费的风控参数键名 (与回测 overrides / 策略顶层常量同名)。
+# 策略在 META.params 里声明这些 id 后由框架统一读取, 不需要在 compute_signals 里再引用。
+_FRAMEWORK_RISK_PARAM_IDS = frozenset({
+    "stop_loss",
+    "take_profit",
+    "exit_on_profit_open",
+    "trailing_stop",
+    "trailing_take_profit_activate",
+    "trailing_take_profit_drawdown",
+    "max_hold_days",
+})
 _PLACEHOLDER_META_ERROR_PREFIX = "模板占位元数据: "
 
 # RULES/META 里出现这些指标族关键字时, filter() 用的已注册信号必须至少命中一个同族;
@@ -908,15 +919,18 @@ class AIStrategyGenerator:
                 not isinstance(signal, str) or not signal for signal in signals
             ):
                 raise ValueError(f"{name} 必须为信号 ID 的列表，无匹配项可用 []")
-            if execution_backend == "polars_expr":
-                unknown.update(set(signals) - allowed)
-        # 分钟后端的 csgi_ 由自定义信号动态注册; 未注册的占位名在草稿期仍允许
-        # 通过, 由 _qmt_export_problem 的导出校验兜底。
+            unknown.update(set(signals) - allowed)
         if unknown:
+            hint = (
+                "分钟策略只能引用「自定义信号」里已注册的 csgi_* 盘中信号，"
+                "不能编造未注册的 csgi_ 名字；若规则需要日线指标计算，"
+                "请改用 matrix_native + MATRIX_STRATEGY。"
+                if execution_backend == "minute_filter"
+                else "请使用文末「当前可用信号」里的信号列名，无匹配项设为 []。"
+            )
             raise ValueError(
                 "ENTRY_SIGNALS/EXIT_SIGNALS 引用了信号库中不可用的信号: "
-                f"{sorted(unknown)}。请使用文末「当前可用信号」里的信号列名，"
-                "无匹配项设为 []。"
+                f"{sorted(unknown)}。" + hint
             )
 
     @staticmethod
@@ -1019,7 +1033,12 @@ class AIStrategyGenerator:
 
     @staticmethod
     def _validate_params_used(code: str, meta: dict) -> None:
-        """META.params 声明的每个参数必须在代码里被真正使用, 不留死参数。"""
+        """META.params 声明的每个参数必须在函数里被真正读取并参与计算。
+
+        只统计函数体内、不是死赋值右侧、不是 docstring 的字符串常量:
+        ``_buy_mode = params.get("buy_mode")`` 之后从不读取 ``_buy_mode``
+        不算使用; 把参数名写进 RULES/注释也不算。
+        """
         params = meta.get("params", [])
         if not isinstance(params, (list, tuple)) or not params:
             return
@@ -1030,24 +1049,49 @@ class AIStrategyGenerator:
         if not ids:
             return
         tree = ast.parse(code)
-        meta_node = find_meta_assignment(code)
-        skip_start = skip_end = -1
-        if meta_node is not None:
-            target, value = meta_node
-            skip_start = target.lineno
-            skip_end = value.end_lineno or value.lineno
-        used_strings = {
-            node.value for node in ast.walk(tree)
-            if isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and not (skip_start <= node.lineno <= skip_end)
-        }
-        unused = [param_id for param_id in ids if param_id not in used_strings]
+        used_strings: set[str] = set()
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            loads = {
+                node.id for node in ast.walk(fn)
+                if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)
+            }
+            dead_values: set[int] = set()
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Assign):
+                    targets, value = node.targets, node.value
+                elif isinstance(node, ast.AnnAssign) and node.value is not None:
+                    targets, value = [node.target], node.value
+                else:
+                    continue
+                if all(
+                    isinstance(target, ast.Name) and target.id not in loads
+                    for target in targets
+                ):
+                    dead_values.add(id(value))
+
+            stack: list[ast.AST] = [fn]
+            while stack:
+                node = stack.pop()
+                if id(node) in dead_values:
+                    continue
+                if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant) \
+                        and isinstance(node.value.value, str):
+                    continue  # docstring / 裸字符串语句
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    used_strings.add(node.value)
+                stack.extend(ast.iter_child_nodes(node))
+        unused = [
+            param_id for param_id in ids
+            if param_id not in used_strings and param_id not in _FRAMEWORK_RISK_PARAM_IDS
+        ]
         if unused:
             raise ValueError(
                 _UNUSED_PARAM_ERROR_PREFIX
-                + f"META.params 声明的 {unused} 在策略代码里从未被读取。"
-                "每个参数都必须在 filter()/compute_signals() 中实际使用，"
+                + f"META.params 声明的 {unused} 在策略代码里从未被读取使用。"
+                "每个参数都必须在 filter()/compute_signals() 中实际读取并参与计算"
+                "（框架风控键名除外），不得只赋值给从不读取的局部变量；"
                 "不再需要的参数请从 META.params 删除。"
             )
 
@@ -1152,6 +1196,13 @@ class AIStrategyGenerator:
         mismatch_blocked = (
             backend == "polars_expr" and _SIGNAL_MISMATCH_ERROR_PREFIX in error
         )
+        # 分钟策略编造了未注册的 csgi_ 盘中信号: 模型把没算过的指标当成现成信号。
+        # 未锁定时改走矩阵自算; 锁定 minute_filter 时只能改为引用已注册的 csgi_。
+        minute_signal_blocked = (
+            backend == "minute_filter"
+            and "信号库中不可用的信号" in error
+            and self._execution_backend != "minute_filter"
+        )
         # 受限自选 (auto_qmt) 里 polars_expr 的 filter() 导不出 QMT —— 导出要求
         # filter() 等价于 ENTRY_SIGNALS 的 OR, 任何自算的跨日条件都不满足。所以
         # 跨日/窗口类错误一律落到矩阵后端, 不能靠「补 LOOKBACK_DAYS」蒙混过去。
@@ -1165,7 +1216,8 @@ class AIStrategyGenerator:
         if (
             self._execution_backend != "polars_expr"
             and (backend not in self._allowed_backends or cross_day_blocked
-                 or needs_lookback or export_blocked or mismatch_blocked)
+                 or needs_lookback or export_blocked or mismatch_blocked
+                 or minute_signal_blocked)
         ):
             backend = "matrix_native"
         elif self._execution_backend == "polars_expr" and (
@@ -1200,11 +1252,13 @@ class AIStrategyGenerator:
         elif backend == "minute_filter":
             entrypoint_requirement = (
                 '保留 EXECUTION_BACKEND = "minute_filter" 和 META.timeframes=["1m"]，'
-                "只定义 filter_minute_history(df, params)。入场必须由盘中信号驱动: "
-                "把条件写成 csg_* 盘中信号对应的 csgi_* 列并列入 ENTRY_SIGNALS"
-                "（例: ENTRY_SIGNALS = [\"csgi_xxx\"]），函数里只做 "
+                "只定义 filter_minute_history(df, params)。入场必须由已注册的盘中信号驱动: "
+                "ENTRY_SIGNALS 只能填文末「当前可用信号」里实际存在的 csgi_* 列，"
+                "不得编造 csgi_ 名字（如 csgi_jjj_trigger）；函数里只做 "
                 "pl.col(\"csgi_xxx\") 过滤 + symbol/datetime/close 等聚合，"
-                "不要写价格、量比、涨跌幅这类自算条件（QMT 导出会丢掉它们）"
+                "不要写价格、量比、涨跌幅这类自算条件（QMT 导出会丢掉它们）。"
+                "若规则需要日线指标计算而清单里没有对应盘中信号，"
+                "不要用假信号冒充，改走 matrix_native 实现"
             )
         elif needs_bounded_window:
             entrypoint_requirement = (
@@ -1265,12 +1319,20 @@ class AIStrategyGenerator:
         if error.startswith(_UNUSED_PARAM_ERROR_PREFIX):
             scoring_requirement += (
                 "\nMETA.params 声明的每个参数都必须在 filter()/compute_signals() 中"
-                "实际读取并使用；不再需要的参数从 META.params 删除。"
+                "实际读取并参与计算；不得写成 _buy_mode = params.get(\"buy_mode\") "
+                "这类从未读取的死赋值，不再需要的参数从 META.params 删除。"
             )
         if error.startswith(_SIGNAL_MISMATCH_ERROR_PREFIX):
             scoring_requirement += (
                 "\nfilter() 不能引用与规则无关的已注册信号或照抄示例；"
                 "若没有与规则同族的已注册信号，必须改用 matrix_native 自算条件。"
+            )
+        if error.startswith(AI_SPEC_ERROR_PREFIX) and "不存在的字段" in error:
+            scoring_requirement += (
+                "\n只能使用指南「日线常用字段」/「矩阵内置计算字段」里列出的真实字段，"
+                "不得编造字段名（如 is_margin_tradable）；两融标的/融资余额/北向/财务/"
+                "股东/龙虎榜等数据未接入，不要用近似指标冒充规则；"
+                "若规则依赖这类数据，在 RULES 中如实注明该条件因数据未接入未实现。"
             )
         prompt = f"""上一次生成的策略代码未通过{context}。
 

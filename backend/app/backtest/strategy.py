@@ -1463,24 +1463,32 @@ class StrategyBacktestService:
             unsupported = unsupported_minute_exit_signals(exit_signals)
             if unsupported:
                 return _err(f"以下卖出信号暂不支持分钟触发回放: {', '.join(unsupported)}")
-        stop_loss = self._override_value(overrides, "stop_loss", s.stop_loss)
+        # 风控参数优先级: 本次回测兼容 overrides > 策略 META.params (框架统一键名) > 模块顶层常量。
+        # 这样策略可以把止损/止盈暴露成可调参数, 引擎直接消费, 不必把数值写死在常量里。
+        stop_loss = self._risk_value(overrides, params, "stop_loss", s.stop_loss)
+        exit_on_profit_open = bool(
+            self._risk_value(
+                overrides, params, "exit_on_profit_open",
+                getattr(s, "exit_on_profit_open", False),
+            )
+        )
         take_profit = self._normalize_pct(
-            self._override_value(overrides, "take_profit", getattr(s, "take_profit", None)),
+            self._risk_value(overrides, params, "take_profit", getattr(s, "take_profit", None)),
             0.01,
             5.0,
         )
         trailing_stop = self._normalize_pct(
-            self._override_value(overrides, "trailing_stop", getattr(s, "trailing_stop", None)),
+            self._risk_value(overrides, params, "trailing_stop", getattr(s, "trailing_stop", None)),
             0.005,
             0.5,
         )
         trailing_take_profit_activate = self._normalize_pct(
-            self._override_value(overrides, "trailing_take_profit_activate", getattr(s, "trailing_take_profit_activate", None)),
+            self._risk_value(overrides, params, "trailing_take_profit_activate", getattr(s, "trailing_take_profit_activate", None)),
             0.01,
             2.0,
         )
         trailing_take_profit_drawdown = self._normalize_pct(
-            self._override_value(overrides, "trailing_take_profit_drawdown", getattr(s, "trailing_take_profit_drawdown", None)),
+            self._risk_value(overrides, params, "trailing_take_profit_drawdown", getattr(s, "trailing_take_profit_drawdown", None)),
             0.005,
             0.5,
         )
@@ -1495,7 +1503,7 @@ class StrategyBacktestService:
                 f"移动止盈回撤({trailing_take_profit_drawdown:.0%})不能大于"
                 f"激活涨幅({trailing_take_profit_activate:.0%}), 请调整后再试"
             )
-        max_hold_days = self._override_value(overrides, "max_hold_days", s.max_hold_days)
+        max_hold_days = self._risk_value(overrides, params, "max_hold_days", s.max_hold_days)
         score_min, score_max = self._normalize_score_range(
             overrides.get("score_min"),
             overrides.get("score_max"),
@@ -1508,6 +1516,7 @@ class StrategyBacktestService:
                 config, s, params, overrides,
                 stop_loss=stop_loss,
                 take_profit=take_profit,
+                exit_on_profit_open=exit_on_profit_open,
                 trailing_stop=trailing_stop,
                 trailing_take_profit_activate=trailing_take_profit_activate,
                 trailing_take_profit_drawdown=trailing_take_profit_drawdown,
@@ -1706,7 +1715,7 @@ class StrategyBacktestService:
             slippage_bps=config.slippage_bps,
             stop_loss_pct=stop_loss,
             take_profit_pct=take_profit,
-            exit_on_profit_open=bool(getattr(s, "exit_on_profit_open", False)),
+            exit_on_profit_open=exit_on_profit_open,
             trailing_stop_pct=trailing_stop,
             trailing_take_profit_activate_pct=trailing_take_profit_activate,
             trailing_take_profit_drawdown_pct=trailing_take_profit_drawdown,
@@ -2179,7 +2188,7 @@ class StrategyBacktestService:
             "exit_signals": exit_signals,
             "stop_loss": stop_loss,
             "take_profit": take_profit,
-            "exit_on_profit_open": bool(getattr(s, "exit_on_profit_open", False)),
+            "exit_on_profit_open": exit_on_profit_open,
             "trailing_stop": trailing_stop,
             "trailing_take_profit_activate": trailing_take_profit_activate,
             "trailing_take_profit_drawdown": trailing_take_profit_drawdown,
@@ -2256,6 +2265,7 @@ class StrategyBacktestService:
         *,
         stop_loss,
         take_profit,
+        exit_on_profit_open=False,
         trailing_stop,
         trailing_take_profit_activate,
         trailing_take_profit_drawdown,
@@ -2405,7 +2415,7 @@ class StrategyBacktestService:
             slippage_bps=config.slippage_bps,
             stop_loss_pct=stop_loss,
             take_profit_pct=take_profit,
-            exit_on_profit_open=bool(getattr(s, "exit_on_profit_open", False)),
+            exit_on_profit_open=exit_on_profit_open,
             trailing_stop_pct=trailing_stop,
             trailing_take_profit_activate_pct=trailing_take_profit_activate,
             trailing_take_profit_drawdown_pct=trailing_take_profit_drawdown,
@@ -2502,7 +2512,7 @@ class StrategyBacktestService:
             "exit_signals": [],
             "stop_loss": stop_loss,
             "take_profit": take_profit,
-            "exit_on_profit_open": bool(getattr(s, "exit_on_profit_open", False)),
+            "exit_on_profit_open": exit_on_profit_open,
             "trailing_stop": trailing_stop,
             "trailing_take_profit_activate": trailing_take_profit_activate,
             "trailing_take_profit_drawdown": trailing_take_profit_drawdown,
@@ -3042,6 +3052,14 @@ class StrategyBacktestService:
     def _override_value(overrides: dict, key: str, default):
         if key in overrides:
             return overrides.get(key)
+        return default
+
+    @staticmethod
+    def _risk_value(overrides: dict, params: dict, key: str, default):
+        if key in overrides:
+            return overrides.get(key)
+        if key in params:
+            return params.get(key)
         return default
 
     @staticmethod

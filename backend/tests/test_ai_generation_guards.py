@@ -282,3 +282,26 @@ def test_unfenced_reasoning_is_stripped_before_code() -> None:
 
     assert extracted.startswith("import polars as pl")
     assert "策略：先用均线" not in extracted
+
+
+def test_dead_param_read_is_rejected() -> None:
+    """params.get 赋给从不读取的局部变量不算使用 (假参数化绕过)。"""
+    code = _polars_code("{}", (
+        '_buy_mode = params.get("buy_mode", "amount")\n'
+        '    _stop = params.get("stop_loss_pct", 0.05)\n'
+        '    return pl.col("signal_n_day_high")'
+    )).replace(
+        '"params": []',
+        '"params": ['
+        '{"id": "buy_mode", "label": "买入方式", "type": "select", "default": "amount", '
+        '"options": ["amount", "shares"]}, '
+        '{"id": "stop_loss_pct", "label": "止损", "type": "float", "default": 0.05, '
+        '"min": 0.0, "max": 0.5, "step": 0.01}]',
+    )
+
+    result = AIStrategyGenerator().validate_code(code)
+
+    assert result["valid"] is False
+    assert "buy_mode" in (result["error"] or "")
+    assert "stop_loss_pct" in (result["error"] or "")
+    assert AIStrategyGenerator.needs_structural_repair(result)

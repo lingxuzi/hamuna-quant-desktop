@@ -566,3 +566,86 @@ def test_etf_enriched_reloads_history_only_for_affected_symbols(harness):
     index_sync.sync_and_persist_etf_daily(repo, CapabilitySet(), start_date=day, end_date=day)
 
     assert calls == [["510300.SH"]]
+
+
+# ------------------------------------------ 中心日K分区就绪等待 (15:35 竞态)
+def _patch_wait_env(monkeypatch, *, hour=15, minute=36, trading=True, day=None):
+    from datetime import date, datetime
+
+    from app import market_time
+    from app.market_time import CN_TZ
+    from app.services import trading_day
+
+    d = day or date(2026, 12, 16)
+    now = datetime(d.year, d.month, d.day, hour, minute, tzinfo=CN_TZ)
+    monkeypatch.setattr(index_sync, "_CENTER_WAIT_POLL_S", 0.0)
+    monkeypatch.setattr(index_sync, "_CENTER_WAIT_MAX_S", 1.0)
+    monkeypatch.setattr(market_time, "cn_now", lambda: now)
+    monkeypatch.setattr(market_time, "cn_today", lambda: now.date())
+    monkeypatch.setattr(trading_day, "is_trading_day", lambda *a, **k: trading)
+    return now.date()
+
+
+def test_wait_center_daily_waits_for_today_partition(monkeypatch):
+    """中心 15:35 还没写出当天 ETF 分区 → 轮询到出现再放行。"""
+    target = _patch_wait_env(monkeypatch)
+    calls: list[tuple[str, float | None]] = []
+
+    class _Center:
+        def available_dates(self, dataset, timeout=None):
+            calls.append((dataset, timeout))
+            return {"2026-12-15"} if len(calls) == 1 else {"2026-12-15", "2026-12-16"}
+
+    index_sync._wait_center_daily_ready(_Center(), "etf", target)
+
+    assert len(calls) == 2, "第一次没今天分区, 第二次出现后放行"
+    assert calls[0] == ("daily_etf", 3.0)
+
+
+def test_wait_center_daily_skips_before_close_time(monkeypatch):
+    """15:35 之前中心本来就没有今天分区, 不要白等。"""
+    target = _patch_wait_env(monkeypatch, hour=10, minute=0)
+
+    class _Center:
+        def available_dates(self, dataset, timeout=None):
+            raise AssertionError("收盘前不该去问中心索引")
+
+    index_sync._wait_center_daily_ready(_Center(), "etf", target)
+
+
+def test_wait_center_daily_skips_non_trading_day(monkeypatch):
+    target = _patch_wait_env(monkeypatch, trading=False)
+
+    class _Center:
+        def available_dates(self, dataset, timeout=None):
+            raise AssertionError("非交易日不该等")
+
+    index_sync._wait_center_daily_ready(_Center(), "etf", target)
+
+
+def test_wait_center_daily_returns_when_index_unavailable(monkeypatch):
+    """旧版中心/索引不可达 (None): 不依赖索引, 立即放行。"""
+    target = _patch_wait_env(monkeypatch)
+    calls = []
+
+    class _Center:
+        def available_dates(self, dataset, timeout=None):
+            calls.append(dataset)
+            return None
+
+    index_sync._wait_center_daily_ready(_Center(), "etf", target)
+    assert calls == ["daily_etf"]
+
+
+def test_wait_center_daily_times_out(monkeypatch):
+    target = _patch_wait_env(monkeypatch)
+    monkeypatch.setattr(index_sync, "_CENTER_WAIT_MAX_S", 0.0)
+    calls = []
+
+    class _Center:
+        def available_dates(self, dataset, timeout=None):
+            calls.append(dataset)
+            return {"2026-12-15"}
+
+    index_sync._wait_center_daily_ready(_Center(), "index", target)
+    assert calls and calls[0] == "daily_index"

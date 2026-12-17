@@ -12,7 +12,7 @@ import { executionApi, executionKey, executionListKey, sourceFromReport, type Ex
 const select = cn(SELECT_MD, 'mt-1 w-full')
 const field = cn(INPUT_MD, 'mt-1 w-full')
 const button = 'rounded-btn border border-border px-3 py-1.5 text-xs hover:bg-elevated disabled:opacity-40'
-const reasonLabels: Record<string, string> = { signal: '策略买卖点', stop_loss: '止损', take_profit: '止盈', trailing_stop: '移动止损', trailing_take_profit: '移动止盈', max_hold: '持仓到期' }
+const reasonLabels: Record<string, string> = { signal: '策略买卖点', stop_loss: '止损', take_profit: '止盈', take_profit_open: '开盘止盈', trailing_stop: '移动止损', trailing_take_profit: '移动止盈', max_hold: '持仓到期' }
 
 function SnapshotDetails({ preview }: { preview: ExecutionPreview }) {
   const s = preview.snapshot

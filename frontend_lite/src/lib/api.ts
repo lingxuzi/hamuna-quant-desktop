@@ -164,6 +164,17 @@ export interface CustomSignalCondition {
   rightDays?: number
 }
 
+export interface CustomSignal {
+  id: string
+  name: string
+  kind: 'entry' | 'exit' | 'both'
+  conditions: CustomSignalCondition[]
+  enabled?: boolean
+  timeframe?: 'daily' | 'intraday'
+  min_bars?: number
+  column?: string | null
+}
+
 export interface PositionPolicyInfo {
   id: string
   label: string
@@ -473,11 +484,7 @@ export interface TableStats {
   latest_date: string | null
   symbols_covered: number
   trading_days: number
-}
-
-/** 分钟K 的上游定稿日期。分钟盘后入库, 日K 当日就有 —— 不能共用日K当参照。 */
-export interface MinuteStats extends TableStats {
-  /** 上游已发布的最新日期；取不到时为 null（退回按日K参照） */
+  /** 上游已发布的最新日期（分钟K / ETF 日K 这类盘后定稿的数据集）；取不到时为 null */
   source_latest?: string | null
 }
 
@@ -486,7 +493,7 @@ export interface DataStatus {
   enriched: TableStats | null
   index_daily: TableStats | null
   etf_daily: TableStats | null
-  minute: MinuteStats | null
+  minute: TableStats | null
   adj_factor: TableStats | null
   /** instruments 没有 date 列，用 as_of 做最新时间 */
   instruments: (Omit<TableStats, 'latest_date'> & { latest_as_of: string | null; named: number }) | null
@@ -694,6 +701,10 @@ export interface CustomSignalOptions {
   groups?: { key: string; label: string; fields: { key: string; label: string }[] }[]
   operators: string[]
   kinds: { key: string; label: string }[]
+  intraday?: {
+    fields: { key: string; label: string }[]
+    operators: string[]
+  }
 }
 
 export interface SettingsState {
@@ -1006,6 +1017,16 @@ export const api = {
   // 参考数据
   factorColumns: () => request<{ columns: FactorColumn[] }>('/api/backtest/factor/columns'),
   customSignalsOptions: () => request<CustomSignalOptions>('/api/custom-signals/options'),
+  customSignalsList: () => request<{ signals: CustomSignal[] }>('/api/custom-signals'),
+  customSignalSave: (body: CustomSignal) =>
+    request<{ ok: boolean; signal: CustomSignal }>('/api/custom-signals', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  customSignalDelete: (id: string) =>
+    request<{ ok: boolean }>(`/api/custom-signals/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
   instrumentSearch: (q: string, limit = 20, assetTypes = 'stock') =>
     request<{ results: { symbol: string; name: string; code: string; asset_type?: string }[] }>(
       `/api/kline/instruments/search?q=${encodeURIComponent(q)}&limit=${limit}&asset_types=${encodeURIComponent(assetTypes)}`,

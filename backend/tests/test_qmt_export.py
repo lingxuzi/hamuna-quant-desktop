@@ -266,7 +266,9 @@ def test_config_round_trips_into_script() -> None:
 # ── 驱动层: 从生成产物里 exec 出真实函数, 验刚修过的持仓语义 ──
 _DRIVER_FUNCS = {"_held_bars", "_exit_holds", "_trade", "_lots", "_ranked_entries",
                  "_instrument_detail", "_shares", "_stock_meta",
-                 "_live_price_row", "_xt", "_fetch", "_sector_codes"}
+                 "_live_price_row", "_xt", "_fetch", "_sector_codes",
+                 "_entry_band", "_scan_entry_band", "_minute_bars_from_frame",
+                 "_minute_code_bars", "_on_entry_band", "_in_session"}
 _DRIVER_CLASSES = {"_State"}
 
 def _driver_ns(strategy_id: str = "ma_golden_cross") -> dict:
@@ -785,3 +787,195 @@ def test_polars_expr_signals_match_backtest_semantics(tmp_path) -> None:
     assert entry.shape == close.shape
     assert entry.dtype == bool
     assert not entry[:4].any()
+
+# ── 矩阵策略通用盘中入场价格区间 (entry_price_low/high) ──────────
+_BAND_STRATEGY = '''"""盘中区间入场"""
+import numpy as np
+from app.backtest.matrix import MarketDataMatrix, SignalMatrix, make_signal_matrix
+
+META = {
+    "id": "ai_band_export",
+    "name": "区间入场",
+    "asset_types": ["stock"],
+    "timeframes": ["1d"],
+    "params": [
+        {"id": "stop_loss", "label": "止损", "type": "float",
+         "default": -0.08, "min": -0.5, "max": -0.01, "step": 0.01},
+        {"id": "exit_on_profit_open", "label": "开盘止盈", "type": "bool",
+         "default": True},
+    ],
+    "scoring": {},
+}
+EXECUTION_BACKEND = "matrix_native"
+STOP_LOSS = -0.05
+RULES = """
+1. 规则一
+2. 规则二
+3. 规则三
+"""
+
+class BandStrategy:
+    def required_fields(self):
+        return frozenset()
+
+    def required_warmup_bars(self, params):
+        return 60
+
+    def compute_signals(self, market, params):
+        entry = (market.close > 0).astype(np.uint8)
+        low = np.full(market.shape, np.nan, dtype=np.float32)
+        high = np.full(market.shape, np.nan, dtype=np.float32)
+        low[:, :] = params.get("low", 9.8)
+        return make_signal_matrix(
+            market.shape, entry=entry,
+            entry_price_low=low, entry_price_high=high)
+
+MATRIX_STRATEGY = BandStrategy()
+'''
+
+def _install_band_strategy(tmp_path: Path, override: dict | None = None):
+    data_dir = tmp_path / "data"
+    (data_dir / "strategies" / "ai").mkdir(parents=True)
+    (data_dir / "strategies" / "custom").mkdir(parents=True)
+    (data_dir / "strategies" / "composite").mkdir(parents=True)
+    (data_dir / "strategies" / "ai" / "ai_band_export.py").write_text(
+        _BAND_STRATEGY, encoding="utf-8")
+    if override is not None:
+        override_dir = data_dir / "user_data" / "strategy_overrides"
+        override_dir.mkdir(parents=True)
+        import json
+
+        (override_dir / "ai_band_export.json").write_text(
+            json.dumps(override), encoding="utf-8")
+    return data_dir
+
+def test_band_strategy_exports_and_shim_accepts_bands(tmp_path) -> None:
+    data_dir = _install_band_strategy(tmp_path)
+    data = _build_from(data_dir, "ai_band_export")
+    text = data.decode("gbk")
+    assert "entry_price_low" in text and "entry_price_high" in text
+    assert "qmt-entry-band" in text
+    ns: dict = {}
+    exec(compile(text, "<qmt-band>", "exec"), ns)
+    import numpy as np
+
+    signals = ns["make_signal_matrix"](
+        (2, 1), entry=np.array([[1], [0]], dtype=np.uint8),
+        entry_price_low=np.array([[9.0], [np.nan]]),
+        entry_price_high=np.array([[11.0], [np.nan]]),
+    )
+    assert signals.entry_price_low.dtype == np.float32
+    assert signals.entry_price_low.shape == (2, 1)
+    assert np.isnan(signals.entry_price_low[1, 0])
+    assert signals.entry_price_high[0, 0] == 11.0
+    assert ns["make_signal_matrix"]((2, 1)).entry_price_low is None
+
+def test_band_constants_use_meta_params_and_override_priority(tmp_path) -> None:
+    """风控参数优先级: overrides > META.params > 顶层常量 (与回测一致)。"""
+    data_dir = _install_band_strategy(tmp_path)
+    ns: dict = {}
+    text = _build_from(data_dir, "ai_band_export").decode("gbk")
+    exec(compile(text, "<qmt-band-params>", "exec"), ns)
+    assert ns["STOP_LOSS"] == -0.08
+    assert ns["EXIT_ON_PROFIT_OPEN"] is True
+
+    data_dir = _install_band_strategy(tmp_path / "override", {
+        "stop_loss": -0.03, "exit_on_profit_open": False})
+    ns = {}
+    text = _build_from(data_dir, "ai_band_export").decode("gbk")
+    exec(compile(text, "<qmt-band-override>", "exec"), ns)
+    assert ns["STOP_LOSS"] == -0.03
+    assert ns["EXIT_ON_PROFIT_OPEN"] is False
+
+def test_scan_entry_band_matches_backtest_semantics() -> None:
+    import numpy as np
+    ns = _driver_ns()
+    scan = ns["_scan_entry_band"]
+    inside = np.array([[10.0, 10.5, 9.5]], dtype=float)
+    assert scan(inside, 9.5, 10.5) == 10.0
+    low_touch = np.array([[9.0, 10.2, 8.8]], dtype=float)
+    assert scan(low_touch, 10.0, 11.0) == 10.0
+    high_touch = np.array([[12.0, 12.5, 10.5]], dtype=float)
+    assert scan(high_touch, 9.0, 11.0) == 11.0
+    not_hit = np.array([[9.0, 9.5, 8.5], [11.5, 12.0, 11.1]], dtype=float)
+    assert scan(not_hit, 10.0, 11.0) is None
+    assert scan(None, 10.0, 11.0) is None
+    assert scan(inside, 11.0, 10.0) is None
+    assert scan(inside, None, None) is None
+
+def test_trade_band_live_defers_to_minute_callback() -> None:
+    import numpy as np
+
+    ns = _driver_ns()
+    ns["CONFIG"].update({"max_positions": 3, "live_trade": False,
+                         "strategy_name": "t", "amount": 10000})
+    ns["_STATE"].band_date = "20260105"
+    market = _Market(["600000.SH"], [20260102], np.array([[10.0]]))
+    bought = []
+    ns["_positions"] = lambda C: {}
+    ns["_available_cash"] = lambda C: 1e6
+    ns["_buy"] = lambda C, code, price, cash: bought.append((code, price)) or 10000.0
+    ns["_ranked_entries"] = lambda C, m, entry_row, score_row: ["600000.SH"]
+    ns["_trade"](
+        None, market, np.ones(1, bool), np.zeros(1, bool), np.array([10.0]),
+        20260102, entry_price_low=np.array([9.5]), entry_price_high=np.array([10.5]),
+        exec_date=20260105)
+    assert bought == []
+    assert ns["_STATE"].band_pending == [
+        {"code": "600000.SH", "low": 9.5, "high": 10.5}]
+
+    import datetime as dt
+    import pandas as pd
+
+    frames = {"600000.SH": pd.DataFrame(
+        {"open": [9.8], "high": [10.1], "low": [9.7]},
+        index=pd.DatetimeIndex([pd.Timestamp("2026-01-05 09:31")]),
+    )}
+    ns["time"] = type("T", (), {"strftime": staticmethod(lambda _f: "20260105")})
+    ns["_fetch_minute"] = lambda C, codes, count, end_time: frames
+
+    class _LiveC:
+        do_back_test = False
+
+    ns["_on_entry_band"](_LiveC(), now=dt.datetime(2026, 1, 5, 9, 35))
+    assert bought == [("600000.SH", 9.8)]
+    assert ns["_STATE"].band_pending == []
+    assert "600000.SH" in ns["_STATE"].band_filled
+
+def test_trade_band_backtest_fills_only_when_minute_touches() -> None:
+    import numpy as np
+    import pandas as pd
+
+    ns = _driver_ns()
+    ns["CONFIG"].update({"max_positions": 3, "live_trade": False,
+                         "strategy_name": "t", "amount": 10000})
+
+    class _BacktestC:
+        do_back_test = True
+
+    market = _Market(["600000.SH"], [20260105], np.array([[10.0]]))
+    bought = []
+    ns["_positions"] = lambda C: {}
+    ns["_available_cash"] = lambda C: 1e6
+    ns["_buy"] = lambda C, code, price, cash: bought.append(price) or 10000.0
+    ns["_ranked_entries"] = lambda C, m, entry_row, score_row: ["600000.SH"]
+    frame = pd.DataFrame(
+        {"open": [9.4], "high": [10.2], "low": [9.3]},
+        index=pd.DatetimeIndex([pd.Timestamp("2026-01-05 09:31")]),
+    )
+    ns["_fetch_minute"] = lambda C, codes, count, end_time: {"600000.SH": frame}
+    ns["_trade"](
+        _BacktestC(), market, np.ones(1, bool), np.zeros(1, bool),
+        np.array([10.0]), 20260105,
+        entry_price_low=np.array([10.0]), entry_price_high=np.array([11.0]),
+        exec_date=20260105, minute_end="20260105150000")
+    assert bought == [10.0]
+
+    bought.clear()
+    ns["_fetch_minute"] = lambda C, codes, count, end_time: {}
+    ns["_trade"](
+        _BacktestC(), market, np.ones(1, bool), np.zeros(1, bool),
+        np.array([10.0]), 20260105,
+        entry_price_low=np.array([10.0]), entry_price_high=np.array([11.0]),
+        exec_date=20260105, minute_end="20260105150000")
+    assert bought == []

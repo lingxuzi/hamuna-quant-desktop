@@ -183,7 +183,14 @@ def test_matrix_method_signature_is_checked() -> None:
     _assert_invalid(code, "3 个位置参数")
 
 
-def test_minute_signal_count_limit() -> None:
+def test_minute_signal_count_limit(tmp_path) -> None:
+    from app.strategy import custom_signals
+
+    custom_signals.save_one(tmp_path, {
+        "id": "x", "name": "盘中信号", "kind": "entry", "timeframe": "intraday",
+        "conditions": [{"left": "price", "op": "cross_up", "right": "field:vwap"}],
+    })
+    custom_signals.invalidate_intraday_cache()
     seven = ", ".join(['"csgi_x"'] * 7)
     code = f'''import polars as pl
 META = {{"id": "ai_minute", "name": "分钟", "asset_types": ["stock"],
@@ -202,7 +209,10 @@ def filter_minute_history(df, params):
     return hit.group_by("symbol").agg(
         close=pl.col("close").last(), last_datetime=pl.col("datetime").max())
 '''
-    _assert_invalid(code, "最多 6 个")
+    result = AIStrategyGenerator(data_dir=tmp_path).validate_code(code)
+    assert result["valid"] is False, result
+    assert "最多 6 个" in (result["error"] or ""), result["error"]
+    assert AIStrategyGenerator.needs_structural_repair(result)
 
 
 def test_missing_asset_types_and_timeframes_is_rejected() -> None:
@@ -261,3 +271,19 @@ def test_update_path_can_skip_new_meta_rules() -> None:
         validate_ai_strategy_spec(code, meta, "polars_expr")
 
     validate_ai_strategy_spec(code, meta, "polars_expr", strict_meta=False)
+
+
+def test_unavailable_margin_field_error_explains_external_data() -> None:
+    code = MATRIX_BASE.replace(
+        "return make_signal_matrix(market.shape, entry=(market.close > 0))",
+        'flag = matrix_feature(market, "is_margin_tradable")\n'
+        "        return make_signal_matrix(market.shape, entry=(flag > 0))",
+    )
+
+    result = _validate(code)
+    assert result["valid"] is False
+    error = result["error"] or ""
+    assert "is_margin_tradable" in error
+    assert "两融标的" in error
+    assert "不得编造字段名" in error
+    assert AIStrategyGenerator.needs_structural_repair(result)

@@ -449,6 +449,10 @@ def _safe_aggregate_etf_daily(repo) -> dict | None:
                 "latest_date": str(row[2]) if row[2] else None,
                 "symbols_covered": int(row[3] or 0),
                 "trading_days": int(row[4] or 0),
+                # 上游已定稿的最新日期: 前端拿它当 ETF 日K 行的参照 (本地 == 上游
+                # → 完整, 落后才算待补齐)。ETF 实时默认关、中心 15:35 盘后产出,
+                # 拿股票日K 的盘中最新日当参照会永久显示待补齐。
+                "source_latest": _etf_daily_source_latest(),
             }
     return None
 
@@ -488,26 +492,37 @@ def _safe_aggregate_adj_factor(repo) -> dict | None:
         return None
 
 
-def _minute_source_latest() -> str | None:
-    """上游分钟库已定稿的最新日期; 取不到返回 None。
+def _source_latest(dataset: str, provider_name: str) -> str | None:
+    """上游该数据集已定稿的最新日期; 取不到返回 None。
 
-    分钟K 盘后定稿才进历史库, 日K 当日盘中就有 —— 前端拿日K最新日当分钟行的
-    参照, 会在「上游还没定稿今天」时永久显示待补齐, 而点了也补不出数据。
-    只做只读索引查询 (provider 内部缓存 30s), 且本函数跑在状态缓存的后台刷新
-    线程里, 不占请求路径。
+    分钟K、ETF 日K 都是盘后定稿才进历史库, 股票日K 当日盘中就有 —— 前端拿
+    日K最新日当这些行的参照, 会在「上游还没定稿今天」时永久显示待补齐, 而点了
+    也补不出数据。只做只读索引查询 (provider 内部缓存 30s), 且本函数跑在状态
+    缓存的后台刷新线程里, 不占请求路径。
     """
     try:
         from app.data_providers import custom as custom_sources
-        from app.services import preferences
 
-        provider = custom_sources.get_provider(preferences.get_minute_data_provider())
+        provider = custom_sources.get_provider(provider_name)
         fn = getattr(provider, "available_dates", None)
         # 3s: 状态页是后台刷新, 绝不为了一个挂掉的中心等 120s 的默认超时。
-        dates = fn("minute", timeout=3.0) if fn is not None else None
+        dates = fn(dataset, timeout=3.0) if fn is not None else None
     except Exception as e:  # noqa: BLE001 — 上游不可达不该让状态接口失败
-        logger.debug("分钟上游日期清单不可用: %s", e)
+        logger.debug("%s 上游日期清单不可用: %s", dataset, e)
         return None
     return max(dates) if dates else None
+
+
+def _minute_source_latest() -> str | None:
+    from app.services import preferences
+
+    return _source_latest("minute", preferences.get_minute_data_provider())
+
+
+def _etf_daily_source_latest() -> str | None:
+    from app.services import preferences
+
+    return _source_latest("daily_etf", preferences.get_daily_data_provider())
 
 def _safe_aggregate_minute(repo) -> dict | None:
     """分钟 K 统计 — 股票 + ETF 两张表合并，日期直接读分区目录名。

@@ -89,3 +89,44 @@ def test_minute_source_latest_none_when_unavailable(monkeypatch):
 
     monkeypatch.setattr(custom_sources, "get_provider", _raise)
     assert data_api._minute_source_latest() is None
+
+
+def test_etf_daily_aggregate_carries_source_latest(tmp_path, monkeypatch):
+    """ETF 日K 盘后定稿: 上游日期要单独给, 参考日不能是股票日K的盘中最新日。"""
+    part = tmp_path / "kline_etf_daily" / "date=2026-12-16"
+    part.mkdir(parents=True)
+    pl.DataFrame({
+        "symbol": ["510300.SH"], "date": [date(2026, 12, 16)],
+    }).write_parquet(part / "part.parquet")
+    monkeypatch.setattr(data_api, "_etf_daily_source_latest", lambda: "2026-12-16")
+
+    stats = data_api._safe_aggregate_etf_daily(KlineRepository(DataStore(tmp_path)))
+
+    assert stats is not None
+    assert stats["latest_date"] == "2026-12-16"
+    assert stats["source_latest"] == "2026-12-16"
+
+
+def test_etf_daily_source_latest_reads_provider_index(monkeypatch):
+    from app.data_providers import custom as custom_sources
+
+    seen: list[tuple[str, float | None]] = []
+
+    class _Provider:
+        def available_dates(self, dataset, timeout=None):
+            seen.append((dataset, timeout))
+            return {"2026-12-15", "2026-12-16"}
+
+    monkeypatch.setattr(custom_sources, "get_provider", lambda _n: _Provider())
+    assert data_api._etf_daily_source_latest() == "2026-12-16"
+    assert seen == [("daily_etf", 3.0)], "状态页必须给短超时, 不能等中心 120s"
+
+
+def test_etf_daily_source_latest_none_when_unavailable(monkeypatch):
+    from app.data_providers import custom as custom_sources
+
+    def _raise(_name):
+        raise ValueError("provider not configured")
+
+    monkeypatch.setattr(custom_sources, "get_provider", _raise)
+    assert data_api._etf_daily_source_latest() is None

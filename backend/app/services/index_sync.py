@@ -199,6 +199,64 @@ def bulk_files_preferred(
         return False
 
 
+# 中心盘后管道 15:35 启动 (data_center/ingest/ingest/schedule.py), 客户端默认
+# 也是 15:35 —— 同一刻开跑, 客户端读中心索引时当天的 ETF/指数日K分区还没
+# 写出来, 于是只拉到昨天, 当天分区永久缺失 (次日完整性自检才补)。
+# 收盘后同步窗口含今天、而中心索引可用却还没有今天分区时, 等中心写出再拉。
+_CENTER_DAILY_PUBLISH_TIME = (15, 35)
+_CENTER_WAIT_MAX_S = 20 * 60
+_CENTER_WAIT_POLL_S = 20.0
+
+
+def _wait_center_daily_ready(center, asset_type: str, target) -> None:
+    """中心尚未发布 target 分区时等待盘后管道写出 (有上限)。
+
+    只在「确实是管线竞态」时等:
+      - target 是北京今天 (等历史日期没意义);
+      - 已过中心盘后管道启动时刻 15:35 (之前今天本来就还没产出);
+      - 今天是交易日 (is_trading_day() 非 False);
+      - 中心索引可用且不含 target (None = 旧版中心/不可达, 不依赖它)。
+    """
+    import time as _time
+
+    from app.market_time import cn_now, cn_today
+    from app.plugins.center.provider import _canonical_dataset
+    from app.services import trading_day
+
+    now = cn_now()
+    if target != cn_today() or (now.hour, now.minute) < _CENTER_DAILY_PUBLISH_TIME:
+        return
+    try:
+        if trading_day.is_trading_day() is False:
+            return
+    except Exception as e:  # noqa: BLE001 — 判不了交易日就按未知继续
+        logger.debug("等待中心前判断交易日失败: %s", e)
+    fn = getattr(center, "available_dates", None)
+    if not callable(fn):
+        return
+    dataset = _canonical_dataset("daily", asset_type)
+    key = target.isoformat()
+    deadline = _time.monotonic() + _CENTER_WAIT_MAX_S
+    logged = False
+    while True:
+        dates = fn(dataset, timeout=3.0)
+        if dates is None or key in dates:
+            return
+        if _time.monotonic() >= deadline:
+            logger.warning(
+                "%s 日K: 等待中心 %s 分区 %s 超时, 按现有数据同步",
+                asset_type, dataset, key,
+            )
+            return
+        if not logged:
+            logger.info(
+                "%s 日K: 中心 %s 尚无 %s 分区, 等盘后管道写出 (最长 %d 分钟)…",
+                asset_type, dataset, key, _CENTER_WAIT_MAX_S // 60,
+            )
+            logged = True
+        _time.sleep(_CENTER_WAIT_POLL_S)
+
+
 def _sync_custom_daily(
     repo: KlineRepository,
     symbols: list[str],
@@ -229,11 +287,15 @@ def _sync_custom_daily(
     # ETF/指数日K整文件路径: 与个股一致, 长窗口 + 高覆盖率时拉整分区 parquet
     # (经 center.iter_daily_files → _fetch_partition, 自动优先同网段对等节点),
     # 本地过滤后逐帧 persist。拿不到数据则无声回落下面的流式循环。
+    center_name = default_provider_for("daily")
+    has_center = any(n == center_name for n, _ in chain)
+    if has_center:
+        _wait_center_daily_ready(
+            custom_sources.get_provider(center_name), asset_type, end_time.date(),
+        )
     prefer_bulk = _prefer_bulk_files(
         repo, chain, symbols, asset_type, start_time, end_time
     )
-    center_name = default_provider_for("daily")
-    has_center = any(n == center_name for n, _ in chain)
 
     def _try_bulk() -> int:
         """整文件拉一次，返回落盘行数；失败/无数据返回 0（不抛）。

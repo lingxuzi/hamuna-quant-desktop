@@ -235,6 +235,26 @@ def _matrix_feature_supported(name: str) -> bool:
     )
 
 
+# 模型常按常识杜撰这些字段; 明确告诉它属于「未接入的数据」, 避免回炉时继续瞎猜新字段名。
+_UNAVAILABLE_FIELD_CATEGORIES = (
+    (("margin", "rzrq", "融资", "融券"), "两融标的资格/融资融券余额"),
+    (("north", "hsgt", "沪股通", "深股通", "北向"), "北向/沪深股通持股"),
+    (("fund_flow", "money_flow", "资金流", "main_net"), "资金流向"),
+    (("finance", "财务", "pe_", "pb_", "roe", "revenue", "profit"), "财务指标"),
+    (("holder", "股东", "龙虎", "lhb", "dragon"), "股东户数/龙虎榜"),
+    (("concept", "概念", "industry", "行业", "sector"), "概念/行业成分"),
+    (("suspend", "停牌", "trade_status"), "停复牌状态"),
+)
+
+
+def _unavailable_field_hint(name: str) -> str:
+    lowered = name.lower()
+    for tokens, label in _UNAVAILABLE_FIELD_CATEGORIES:
+        if any(token in lowered for token in tokens):
+            return label
+    return ""
+
+
 def _feature_window(name: str) -> int:
     if name.startswith(("ma", "ema", "rsi_", "momentum_")):
         digits = "".join(ch for ch in name if ch.isdigit())
@@ -325,7 +345,12 @@ def _validate_matrix_spec(tree: ast.Module, meta: dict) -> None:
             and not name.startswith(("signal_", "csg_", "csgi_", "ext_"))
         )
         if bad:
-            _fail(f"required_fields() 引用了不存在的字段: {bad}")
+            hints = sorted({hint for name in bad if (hint := _unavailable_field_hint(name))})
+            suffix = f"（{', '.join(hints)}属于未接入策略的外部数据，不能作为策略字段）" if hints else ""
+            _fail(
+                f"required_fields() 引用了不存在的字段: {bad}{suffix}; "
+                "只能使用指南里列出的真实 enriched 字段或矩阵内置计算字段"
+            )
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) \
@@ -346,7 +371,12 @@ def _validate_matrix_spec(tree: ast.Module, meta: dict) -> None:
             if not _matrix_feature_supported(feature) \
                     and feature not in allowed_fields \
                     and not feature.startswith(("signal_", "csg_", "csgi_", "ext_")):
-                _fail(f"matrix_feature() 引用了不存在的字段 {feature!r}")
+                hint = _unavailable_field_hint(feature)
+                suffix = f"（{hint}属于未接入策略的外部数据，不能作为策略字段）" if hint else ""
+                _fail(
+                    f"matrix_feature() 引用了不存在的字段 {feature!r}{suffix}; "
+                    "只能使用指南「日线常用字段」/「矩阵内置计算字段」里的真实字段，不得编造字段名"
+                )
             if declared_fields is not None and feature not in declared_fields \
                     and feature not in {"open", "high", "low", "close", "volume"} \
                     and not _matrix_feature_supported(feature):

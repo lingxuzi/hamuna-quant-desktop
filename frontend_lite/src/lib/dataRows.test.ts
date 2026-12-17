@@ -155,6 +155,36 @@ import type { DataStatus } from './api.ts'
   }
 }
 
+// ETF 日K 与分钟K 一样是盘后定稿才入库（ETF 实时默认关、中心 15:35 盘后产出）。
+// 参照日必须用上游已发布日期，不能跟着股票日K 的盘中最新日走，否则盘中永远待补齐。
+{
+  const base = {
+    daily: { rows: 1, earliest_date: '2016-12-01', latest_date: '2026-12-17', symbols_covered: 10, trading_days: 5 },
+    enriched: null, index_daily: null, minute: null, adj_factor: null,
+    instruments: null, financials: null, storage: null,
+    next_pipeline_run: null, last_pipeline_run: null,
+    checked_at: '2026-12-17T02:00:00Z',
+  }
+  const etf = (latest: string, source: string | null) => ({
+    rows: 1743, earliest_date: '2015-01-05', latest_date: latest,
+    symbols_covered: 1896, trading_days: 2600, source_latest: source,
+  })
+
+  // 本地追平上游（落后股票日K一天）→ 完整，不该亮补齐
+  const done = buildRows({ ...base, etf_daily: etf('2026-12-16', '2026-12-16') } as unknown as DataStatus)
+  const doneRow = done.find((r) => r.key === 'etf')!
+  assert.equal(doneRow.fill, 100)
+  assert.ok(!doneRow.warn, '已追平上游的 ETF 日K 不该标待补齐')
+
+  // 上游已定稿到 12-16，本地停在 12-15 → 真落后，点补齐有意义
+  const behind = buildRows({ ...base, etf_daily: etf('2026-12-15', '2026-12-16') } as unknown as DataStatus)
+  assert.ok(behind.find((r) => r.key === 'etf')!.warn, '落后上游一档必须标待补齐')
+
+  // 上游日期拿不到 → 退回日K参照的旧口径
+  const unknown = buildRows({ ...base, etf_daily: etf('2026-12-16', null) } as unknown as DataStatus)
+  assert.ok(unknown.find((r) => r.key === 'etf')!.warn, '无上游日期时按日K参照：落后一天仍然待补齐')
+}
+
 console.log('dataRows: 全部通过')
 
 // 分钟行的参照日是上游定稿日期，不是日K最新日：分钟盘后入库，日K 当日盘中就有。

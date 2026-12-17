@@ -2,8 +2,8 @@
  * 各执行后端的代码骨架。模板必须能通过后端 `/code/validate`，
  * 否则用户一进编辑器就看到「代码有问题」—— 起点必须是绿的。
  *
- * 只给 lite 能导出 QMT 的后端（见 lib/qmt.ts）：polars_expr / matrix_native。
- * python_history_legacy 与 minute_filter 导出的脚本 QMT 跑不动，不在这里出现。
+ * 只给 lite 能导出 QMT 的后端（见 lib/qmt.ts）：polars_expr / matrix_native / minute_filter。
+ * python_history_legacy 导出的脚本 QMT 跑不动，不在这里出现。
  *
  * `basic_filter` 段与 frontend_v2 的默认基础参数同一份默认值（价格 5~200、
  * 流通市值 30~1500 亿、换手率 ≥1%、排除 ST、沪深主板/创业板/科创板）。
@@ -17,7 +17,7 @@ import {
 } from './basicFilterDefaults'
 
 /** 写代码时的后端（必须有骨架）。auto_qmt 只在 AI 弹窗里选，编辑器不落地成代码。 */
-export type LiteBackend = Extract<ExecutionBackend, 'polars_expr' | 'matrix_native'>
+export type LiteBackend = Extract<ExecutionBackend, 'polars_expr' | 'matrix_native' | 'minute_filter'>
 /** AI 弹窗的后端：受限自选 + 两个具体档。全仓库 auto 不在 lite 出现 —— 它可能
  *  选到 python_history_legacy，而那一档导不出 QMT（lib/qmt.ts 的 QMT_BACKENDS）。 */
 export type AiBackend = LiteBackend | 'auto_qmt'
@@ -25,10 +25,11 @@ export type AiBackend = LiteBackend | 'auto_qmt'
 export const LITE_BACKENDS: readonly { value: LiteBackend; label: string; hint: string }[] = [
   { value: 'polars_expr', label: 'Polars 表达式', hint: '逐日横截面筛选' },
   { value: 'matrix_native', label: '矩阵原生', hint: '跨日状态 / 自定义循环' },
+  { value: 'minute_filter', label: '一分钟策略', hint: '盘中分钟信号触发' },
 ]
 
 export const AI_BACKENDS: readonly { value: AiBackend; label: string; hint: string }[] = [
-  { value: 'auto_qmt', label: '自动判断', hint: '按规则在下列两档中选' },
+  { value: 'auto_qmt', label: '自动判断', hint: '按规则在下列三档中选' },
   ...LITE_BACKENDS,
 ]
 
@@ -123,9 +124,46 @@ class CustomMatrixStrategy:
 MATRIX_STRATEGY = CustomMatrixStrategy()
 `
 
+const MINUTE_TEMPLATE = `"""一分钟策略：盘中信号触发后买入"""
+
+import polars as pl
+
+META = {
+    "id": "custom_minute_strategy",
+    "name": "未命名分钟策略",
+    "description": "",
+    "tags": ["分钟"],
+    "asset_types": ["stock"],
+    "timeframes": ["1m"],
+    "basic_filter": {
+${BASIC_FILTER_PLACEHOLDER}
+    },
+    "params": [],
+    "scoring": {},
+    "order_by": "score",
+    "descending": True,
+    "limit": 100,
+}
+
+EXECUTION_BACKEND = "minute_filter"
+# 改成设置页「盘中信号」里创建的信号 id（列名 csgi_<id>）
+ENTRY_SIGNALS = ["csgi_my_signal"]
+EXIT_SIGNALS = []
+STOP_LOSS = -0.05
+MAX_HOLD_DAYS = 1
+
+def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
+    hit = df.filter(pl.col("csgi_my_signal").fill_null(False))
+    return hit.group_by("symbol").agg(
+        close=pl.col("close").last(),
+        last_datetime=pl.col("datetime").max(),
+    )
+`
+
 const TEMPLATES: Record<LiteBackend, string> = {
   polars_expr: POLARS_TEMPLATE,
   matrix_native: MATRIX_TEMPLATE,
+  minute_filter: MINUTE_TEMPLATE,
 }
 
 /** 后端 → 骨架。换后端时用它整份替换未改过的代码。 */

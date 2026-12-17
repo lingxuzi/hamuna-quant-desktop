@@ -541,6 +541,10 @@ class SignalMatrix:
     exit_signal_code: np.ndarray
     entry_signal_ids: tuple[str, ...] = ()
     exit_signal_ids: tuple[str, ...] = ()
+    # 通用盘中入场价格区间 (time x asset, float32, NaN=该侧无界)。
+    # 两侧都 NaN 表示没有盘中价格条件, 按原成交规则处理。
+    entry_price_low: np.ndarray | None = None
+    entry_price_high: np.ndarray | None = None
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -587,6 +591,9 @@ class MarketMatrix:
     # 逐格入场价覆盖 (time x asset, NaN=回退 open/close 惯例)。分钟策略回测用:
     # 信号在盘中第 m 根触发, 入场价 = 触发分钟收盘价, 而非当日开盘/收盘。
     entry_price: np.ndarray | None = None
+    # 通用盘中入场价格区间 (已随 entry_delay_bars 对齐到执行行), NaN=该侧无界。
+    entry_price_low: np.ndarray | None = None
+    entry_price_high: np.ndarray | None = None
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -2515,6 +2522,8 @@ def make_signal_matrix(
     exit_signal_code: np.ndarray | None = None,
     entry_signal_ids: tuple[str, ...] = (),
     exit_signal_ids: tuple[str, ...] = (),
+    entry_price_low: np.ndarray | None = None,
+    entry_price_high: np.ndarray | None = None,
 ) -> SignalMatrix:
     """Create a compact read-only signal matrix with canonical dtypes."""
     entry_array = _coerce_array(entry, shape, np.uint8, 0)
@@ -2522,6 +2531,8 @@ def make_signal_matrix(
     score_array = _coerce_array(score, shape, np.float32, 0.0)
     entry_codes = _coerce_array(entry_signal_code, shape, np.int16, -1)
     exit_codes = _coerce_array(exit_signal_code, shape, np.int16, -1)
+    low = _coerce_optional_price(entry_price_low, shape)
+    high = _coerce_optional_price(entry_price_high, shape)
     return _finalize_signal_matrix(
         entry_array,
         exit_array,
@@ -2530,7 +2541,19 @@ def make_signal_matrix(
         exit_codes,
         entry_signal_ids=entry_signal_ids,
         exit_signal_ids=exit_signal_ids,
+        entry_price_low=low,
+        entry_price_high=high,
     )
+
+
+def _coerce_optional_price(
+    value: np.ndarray | None,
+    shape: tuple[int, int],
+) -> np.ndarray | None:
+    if value is None:
+        return None
+    array = _coerce_array(value, shape, np.float32, np.nan)
+    return array
 
 
 def _finalize_signal_matrix(
@@ -2542,9 +2565,16 @@ def _finalize_signal_matrix(
     *,
     entry_signal_ids: tuple[str, ...] = (),
     exit_signal_ids: tuple[str, ...] = (),
+    entry_price_low: np.ndarray | None = None,
+    entry_price_high: np.ndarray | None = None,
 ) -> SignalMatrix:
     shape = entry.shape
-    _make_read_only(entry, exit_, score, entry_signal_code, exit_signal_code)
+    optional_arrays = tuple(
+        array for array in (entry_price_low, entry_price_high) if array is not None
+    )
+    _make_read_only(
+        entry, exit_, score, entry_signal_code, exit_signal_code, *optional_arrays
+    )
     result = SignalMatrix(
         entry=entry,
         exit=exit_,
@@ -2553,6 +2583,8 @@ def _finalize_signal_matrix(
         exit_signal_code=exit_signal_code,
         entry_signal_ids=tuple(entry_signal_ids),
         exit_signal_ids=tuple(exit_signal_ids),
+        entry_price_low=entry_price_low,
+        entry_price_high=entry_price_high,
     )
     validate_signal_matrix(result, shape)
     return result
@@ -2580,6 +2612,38 @@ def validate_signal_matrix(signals: SignalMatrix, shape: tuple[int, int]) -> Non
             raise ValueError(f"SignalMatrix.{name} must be read-only")
     if not np.isfinite(signals.score).all():
         raise ValueError("SignalMatrix.score must contain only finite values")
+    bands = {
+        "entry_price_low": signals.entry_price_low,
+        "entry_price_high": signals.entry_price_high,
+    }
+    for name, array in bands.items():
+        if array is None:
+            continue
+        if not isinstance(array, np.ndarray):
+            raise TypeError(f"SignalMatrix.{name} must be a numpy array or None")
+        if array.shape != shape:
+            raise ValueError(
+                f"SignalMatrix.{name} shape {array.shape} does not match market {shape}"
+            )
+        if array.dtype != np.float32:
+            raise TypeError(
+                f"SignalMatrix.{name} must use {np.float32}, got {array.dtype}"
+            )
+        if array.flags.writeable:
+            raise ValueError(f"SignalMatrix.{name} must be read-only")
+        if np.isinf(array).any():
+            raise ValueError(
+                f"SignalMatrix.{name} must not contain infinite values; use NaN for unbounded"
+            )
+        finite = np.isfinite(array)
+        if (finite & (array <= 0)).any():
+            raise ValueError(f"SignalMatrix.{name} finite values must be positive")
+    if signals.entry_price_low is not None and signals.entry_price_high is not None:
+        both = np.isfinite(signals.entry_price_low) & np.isfinite(signals.entry_price_high)
+        if (both & (signals.entry_price_low > signals.entry_price_high)).any():
+            raise ValueError(
+                "SignalMatrix.entry_price_low must not exceed entry_price_high"
+            )
 
 
 def build_market_matrix_from_signals(
@@ -2607,6 +2671,8 @@ def build_market_matrix_from_signals(
         raise ValueError("entry_price_override shape does not match MarketDataMatrix")
 
     present = _present_matrix(market.open, market.high, market.low, market.close, market.volume)
+    entry_price_low = _delay_optional_array(signals.entry_price_low, entry_delay_bars)
+    entry_price_high = _delay_optional_array(signals.entry_price_high, entry_delay_bars)
     entry, entry_signal_time, entry_signal_code = _delay_signal_matrix(
         signals.entry,
         signals.entry_signal_code,
@@ -2659,6 +2725,9 @@ def build_market_matrix_from_signals(
         trigger_mask = signals.exit != 0
         resolved_reference_price[trigger_mask] = trigger_reference[trigger_mask]
 
+    band_arrays = tuple(
+        array for array in (entry_price_low, entry_price_high) if array is not None
+    )
     _make_read_only(
         entry,
         exit_,
@@ -2667,6 +2736,7 @@ def build_market_matrix_from_signals(
         exit_signal_time,
         entry_signal_code,
         exit_signal_code,
+        *band_arrays,
     )
 
     return MarketMatrix(
@@ -2698,7 +2768,23 @@ def build_market_matrix_from_signals(
             if entry_price_override is not None
             else None
         ),
+        entry_price_low=entry_price_low,
+        entry_price_high=entry_price_high,
     )
+
+
+def _delay_optional_array(
+    array: np.ndarray | None, delay_bars: int
+) -> np.ndarray | None:
+    """把逐格可选价格场随信号一起延后; NaN 表示该侧无界, 原样保留。"""
+    if array is None:
+        return None
+    if delay_bars == 0:
+        return np.array(array, dtype=np.float32, copy=True)
+    out = np.full(array.shape, np.nan, dtype=np.float32)
+    if delay_bars < array.shape[0]:
+        out[delay_bars:] = array[:-delay_bars]
+    return out
 
 
 def build_market_matrix(
@@ -2893,6 +2979,16 @@ def slice_signal_matrix(signals: SignalMatrix, start: int, stop: int) -> SignalM
         signals.exit_signal_code[start:stop],
         entry_signal_ids=signals.entry_signal_ids,
         exit_signal_ids=signals.exit_signal_ids,
+        entry_price_low=(
+            signals.entry_price_low[start:stop]
+            if signals.entry_price_low is not None
+            else None
+        ),
+        entry_price_high=(
+            signals.entry_price_high[start:stop]
+            if signals.entry_price_high is not None
+            else None
+        ),
     )
 
 
@@ -4039,6 +4135,8 @@ class MatrixStrategyPipeline:
             exit_codes,
             entry_signal_ids=signals.entry_signal_ids,
             exit_signal_ids=signals.exit_signal_ids,
+            entry_price_low=signals.entry_price_low,
+            entry_price_high=signals.entry_price_high,
         )
 
 
@@ -4748,6 +4846,20 @@ def apply_time_masks(
     exit_codes = np.array(signals.exit_signal_code, dtype=np.int16, copy=True)
     entry_codes[entry == 0] = -1
     exit_codes[exit_ == 0] = -1
+    low = (
+        np.where(entry != 0, signals.entry_price_low, np.float32(np.nan)).astype(
+            np.float32, copy=False
+        )
+        if signals.entry_price_low is not None
+        else None
+    )
+    high = (
+        np.where(entry != 0, signals.entry_price_high, np.float32(np.nan)).astype(
+            np.float32, copy=False
+        )
+        if signals.entry_price_high is not None
+        else None
+    )
     return _finalize_signal_matrix(
         entry,
         exit_,
@@ -4756,6 +4868,8 @@ def apply_time_masks(
         exit_codes,
         entry_signal_ids=signals.entry_signal_ids,
         exit_signal_ids=signals.exit_signal_ids,
+        entry_price_low=low,
+        entry_price_high=high,
     )
 
 

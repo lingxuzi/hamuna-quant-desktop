@@ -57,7 +57,8 @@ class SignalMatrix(object):
     """与仓库同名对象的结构兼容子集。"""
 
     def __init__(self, entry, exit_, score, entry_signal_code,
-                 exit_signal_code, entry_signal_ids, exit_signal_ids):
+                 exit_signal_code, entry_signal_ids, exit_signal_ids,
+                 entry_price_low=None, entry_price_high=None):
         self.entry = entry
         self.exit = exit_
         self.score = score
@@ -65,6 +66,8 @@ class SignalMatrix(object):
         self.exit_signal_code = exit_signal_code
         self.entry_signal_ids = entry_signal_ids
         self.exit_signal_ids = exit_signal_ids
+        self.entry_price_low = entry_price_low
+        self.entry_price_high = entry_price_high
 
     @property
     def shape(self):
@@ -73,7 +76,8 @@ class SignalMatrix(object):
 
 def make_signal_matrix(shape, entry=None, exit=None, score=None,
                        entry_signal_code=None, exit_signal_code=None,
-                       entry_signal_ids=(), exit_signal_ids=()):
+                       entry_signal_ids=(), exit_signal_ids=(),
+                       entry_price_low=None, entry_price_high=None):
     """与 ``app/backtest/matrix.py:make_signal_matrix`` 同签名同默认值。"""
     return SignalMatrix(
         _coerce(entry, shape, np.uint8, 0),
@@ -83,7 +87,15 @@ def make_signal_matrix(shape, entry=None, exit=None, score=None,
         _coerce(exit_signal_code, shape, np.int16, -1),
         tuple(entry_signal_ids),
         tuple(exit_signal_ids),
+        _coerce_optional_price(entry_price_low, shape),
+        _coerce_optional_price(entry_price_high, shape),
     )
+
+
+def _coerce_optional_price(values, shape):
+    if values is None:
+        return None
+    return _coerce(values, shape, np.float32, np.nan)
 
 
 def _coerce(values, shape, dtype, fill):

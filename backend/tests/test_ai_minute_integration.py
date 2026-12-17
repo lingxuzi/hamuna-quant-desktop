@@ -42,22 +42,50 @@ def filter_minute_history(df, params):
 '''
 
 
-def test_ai_generation_accepts_minute_backend():
+def _minute_data_dir(tmp_path, *signal_ids):
+    from app.strategy import custom_signals
+
+    for sid in signal_ids:
+        custom_signals.save_one(tmp_path, {
+            "id": sid, "name": f"盘中信号{sid}", "kind": "entry",
+            "timeframe": "intraday",
+            "conditions": [{"left": "price", "op": "cross_up", "right": "field:vwap"}],
+        })
+    custom_signals.invalidate_intraday_cache()
+    return tmp_path
+
+
+def test_ai_generation_accepts_minute_backend(tmp_path):
     """分钟策略可导出 QMT (1m K + 盘中信号上升沿), 生成链路不再排除它。"""
     assert BuildRequest(step=1, execution_backend="minute_filter").execution_backend == "minute_filter"
     assert AIIterateRequest(execution_backend="minute_filter").execution_backend == "minute_filter"
-    gen = AIStrategyGenerator(execution_backend="minute_filter")
+    gen = AIStrategyGenerator(
+        execution_backend="minute_filter", data_dir=_minute_data_dir(tmp_path, "breakout")
+    )
     result = gen.validate_code(EXPORTABLE_MINUTE_CODE)
     assert result["valid"], result["error"]
 
 
-def test_ai_generation_rejects_minute_self_computed_condition():
+def test_ai_generation_rejects_fabricated_minute_signal(tmp_path):
+    """编造未注册的 csgi_ 信号 = 假指标, 生成期直接拦下。"""
+    bad = EXPORTABLE_MINUTE_CODE.replace("csgi_breakout", "csgi_jjj_trigger")
+    result = AIStrategyGenerator(
+        execution_backend="minute_filter", data_dir=_minute_data_dir(tmp_path, "breakout")
+    ).validate_code(bad)
+    assert not result["valid"]
+    assert "不可用的信号" in (result["error"] or "")
+    assert "csgi_jjj_trigger" in (result["error"] or "")
+
+
+def test_ai_generation_rejects_minute_self_computed_condition(tmp_path):
     """入场夹带声明信号之外的列 → QMT 侧重算不出来, 生成期就判失败。"""
     bad = EXPORTABLE_MINUTE_CODE.replace(
         'pl.col("csgi_breakout").fill_null(False)',
         '(pl.col("csgi_breakout") & (pl.col("vwap") > pl.col("close")))',
     )
-    result = AIStrategyGenerator(execution_backend="minute_filter").validate_code(bad)
+    result = AIStrategyGenerator(
+        execution_backend="minute_filter", data_dir=_minute_data_dir(tmp_path, "breakout")
+    ).validate_code(bad)
     assert not result["valid"]
 
 

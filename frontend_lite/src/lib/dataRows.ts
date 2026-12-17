@@ -197,7 +197,14 @@ export function buildRows(st: DataStatus): DatasetRow[] {
       note: '',
       ...day(st.minute, 'minute', false, st.minute?.source_latest ?? ref),
     },
-    { key: 'etf', name: 'ETF 日K', note: '—', ...day(st.etf_daily, 'etf_daily') },
+    // ETF 日K 同样盘后定稿才入库（ETF 实时默认关、中心 15:35 盘后产出），
+    // 参照日要用上游已发布日期，不能用股票日K的盘中最新日。拿不到退回日K参照。
+    {
+      key: 'etf',
+      name: 'ETF 日K',
+      note: '—',
+      ...day(st.etf_daily, 'etf_daily', true, st.etf_daily?.source_latest ?? ref),
+    },
     {
       key: 'index',
       name: '指数日K',

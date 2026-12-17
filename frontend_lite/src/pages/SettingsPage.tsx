@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { TopBar } from '../components/TopBar'
 import { api, ApiError } from '../lib/api'
@@ -49,18 +49,118 @@ export function SettingsPage() {
   const [applying, setApplying] = useState('')
   // 一键应用只动 basic_filter，不碰各策略已调的 params/风控；与完整版同一条 PATCH 通道
   const strategiesQ = useQuery({
-    queryKey: ['strategies'],
+    queryKey: ['strategies', 'stock', '1d'],
     queryFn: () => api.strategies('stock', '1d'),
     staleTime: 30_000,
   })
-  const strategyCount = strategiesQ.data?.strategies.length ?? 0
+  const minuteStrategiesQ = useQuery({
+    queryKey: ['strategies', 'stock', '1m'],
+    queryFn: () => api.strategies('stock', '1m'),
+    staleTime: 30_000,
+  })
+  const allStrategyIds = useMemo(() => {
+    const ids = new Set<string>()
+    for (const q of [strategiesQ.data, minuteStrategiesQ.data]) {
+      for (const s of q?.strategies ?? []) ids.add(s.id)
+    }
+    return [...ids]
+  }, [strategiesQ.data, minuteStrategiesQ.data])
+  const strategyCount = allStrategyIds.length
+
+  // ── 盘中信号（一分钟策略引用的 csgi_* 列）──
+  const signalsQ = useQuery({
+    queryKey: ['customSignals'],
+    queryFn: api.customSignalsList,
+    staleTime: 30_000,
+  })
+  const signalOptionsQ = useQuery({
+    queryKey: ['customSignalsOptions'],
+    queryFn: api.customSignalsOptions,
+    staleTime: 60_000,
+  })
+  const intradayFields = signalOptionsQ.data?.intraday?.fields ?? []
+  const intradayOps = signalOptionsQ.data?.intraday?.operators ?? [
+    '>',
+    '>=',
+    '<',
+    '<=',
+    '==',
+    '!=',
+    'cross_up',
+    'cross_down',
+  ]
+  const [sigId, setSigId] = useState('')
+  const [sigName, setSigName] = useState('')
+  const [sigLeft, setSigLeft] = useState('price')
+  const [sigOp, setSigOp] = useState('cross_up')
+  const [sigRightMode, setSigRightMode] = useState<'field' | 'number'>('field')
+  const [sigRightField, setSigRightField] = useState('vwap')
+  const [sigRightNum, setSigRightNum] = useState('')
+  const [sigMinBars, setSigMinBars] = useState('0')
+  const [sigMsg, setSigMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
+  const intradaySignals = (signalsQ.data?.signals ?? []).filter(
+    (x) => x.timeframe === 'intraday',
+  )
+  const createSignal = useMutation({
+    mutationFn: () => {
+      const id = sigId.trim()
+      const right =
+        sigRightMode === 'field' ? `field:${sigRightField}` : sigRightNum.trim()
+      return api.customSignalSave({
+        id,
+        name: sigName.trim(),
+        kind: 'both',
+        conditions: [{ left: sigLeft, op: sigOp, right }],
+        enabled: true,
+        timeframe: 'intraday',
+        min_bars: Math.max(0, Number(sigMinBars) || 0),
+      })
+    },
+    onSuccess: (r) => {
+      setSigMsg({ kind: 'ok', text: `已创建，策略里引用 csgi_${r.signal.id}` })
+      setSigId('')
+      setSigName('')
+      void qc.invalidateQueries({ queryKey: ['customSignals'] })
+    },
+    onError: (e) => setSigMsg({ kind: 'err', text: e instanceof ApiError ? e.message : '创建失败' }),
+  })
+  const submitSignal = () => {
+    const id = sigId.trim()
+    if (!/^[a-z0-9_]{1,40}$/.test(id)) {
+      setSigMsg({ kind: 'err', text: '信号 ID 仅支持小写字母、数字、下划线（1-40 位）' })
+      return
+    }
+    if (!sigName.trim()) {
+      setSigMsg({ kind: 'err', text: '请填写信号名称' })
+      return
+    }
+    if (
+      sigRightMode === 'number' &&
+      (sigRightNum.trim() === '' || !Number.isFinite(Number(sigRightNum)))
+    ) {
+      setSigMsg({ kind: 'err', text: '右值不是有效数字' })
+      return
+    }
+    setSigMsg(null)
+    createSignal.mutate()
+  }
+  const deleteSignal = async (id: string) => {
+    if (!window.confirm(`删除盘中信号「${id}」？引用它的分钟策略将无法运行。`)) return
+    setSigMsg(null)
+    try {
+      await api.customSignalDelete(id)
+      void qc.invalidateQueries({ queryKey: ['customSignals'] })
+    } catch (e) {
+      setSigMsg({ kind: 'err', text: e instanceof ApiError ? e.message : '删除失败' })
+    }
+  }
 
   const saveBf = () => {
     saveDefaultBasicFilter(bf)
     setBfMsg('已保存，之后新建的策略会带上这些参数')
   }
   const applyAll = async () => {
-    const ids = (strategiesQ.data?.strategies ?? []).map((s) => s.id)
+    const ids = allStrategyIds
     if (!ids.length) return
     if (!window.confirm(`覆盖全部 ${ids.length} 个股票策略的基础参数？（只动基础过滤，不影响其他配置）`)) return
     setBfMsg('')
@@ -171,6 +271,138 @@ export function SettingsPage() {
             {managed
               ? '当前使用默认服务, 无需配置。'
               : 'AI 配置用于策略的 AI 生成与迭代。策略编辑与 QMT 导出不依赖 AI。'}
+          </div>
+        </div>
+
+        <div className="card-pane">
+          <div className="pane-head">
+            <span>盘中信号</span>
+            <span className="dim" style={{ fontSize: 11 }}>
+              一分钟策略引用 csgi_* 列
+            </span>
+          </div>
+          <div className="params">
+            {intradaySignals.map((sig) => (
+              <div className="fld" key={sig.id}>
+                <label>{sig.name}</label>
+                <span className="num dim">csgi_{sig.id}</span>
+                <div className="spacer" />
+                <button className="btn sm" onClick={() => void deleteSignal(sig.id)}>
+                  删除
+                </button>
+              </div>
+            ))}
+            {!signalsQ.isPending && !intradaySignals.length && (
+              <div className="hint">还没有盘中信号。用下面的「特征 + 运算符 + 右值」创建一条。</div>
+            )}
+            <div className="fld">
+              <label>信号 ID</label>
+              <input
+                className="input"
+                value={sigId}
+                onChange={(e) => setSigId(e.target.value)}
+                placeholder="例如 vwap_cross_price"
+                style={{ width: 220 }}
+              />
+            </div>
+            <div className="fld">
+              <label>名称</label>
+              <input
+                className="input"
+                value={sigName}
+                onChange={(e) => setSigName(e.target.value)}
+                placeholder="例如 分时均价上穿现价"
+                style={{ width: 220 }}
+              />
+            </div>
+            <div className="fld">
+              <label>特征</label>
+              <select
+                className="input"
+                value={sigLeft}
+                onChange={(e) => setSigLeft(e.target.value)}
+              >
+                {intradayFields.map((f) => (
+                  <option key={f.key} value={f.key}>
+                    {f.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="fld">
+              <label>运算符</label>
+              <select className="input" value={sigOp} onChange={(e) => setSigOp(e.target.value)}>
+                {intradayOps.map((op) => (
+                  <option key={op} value={op}>
+                    {op === 'cross_up' ? '上穿' : op === 'cross_down' ? '下穿' : op}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="fld">
+              <label>右值</label>
+              <select
+                className="input"
+                value={sigRightMode}
+                onChange={(e) => setSigRightMode(e.target.value as 'field' | 'number')}
+              >
+                <option value="field">另一特征</option>
+                <option value="number">数值</option>
+              </select>
+              {sigRightMode === 'field' ? (
+                <select
+                  className="input"
+                  value={sigRightField}
+                  onChange={(e) => setSigRightField(e.target.value)}
+                >
+                  {intradayFields.map((f) => (
+                    <option key={f.key} value={f.key}>
+                      {f.label}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  className="input"
+                  type="number"
+                  step="any"
+                  value={sigRightNum}
+                  onChange={(e) => setSigRightNum(e.target.value)}
+                  placeholder="例如 2"
+                  style={{ width: 100 }}
+                />
+              )}
+            </div>
+            <div className="fld">
+              <label>最少分钟数</label>
+              <input
+                className="input"
+                type="number"
+                min={0}
+                max={240}
+                value={sigMinBars}
+                onChange={(e) => setSigMinBars(e.target.value)}
+                style={{ width: 90 }}
+              />
+            </div>
+          </div>
+          {sigMsg && (
+            <div className={'banner' + (sigMsg.kind === 'ok' ? ' ok' : '')} style={{ margin: '0 16px 12px' }}>
+              {sigMsg.text}
+            </div>
+          )}
+          <div className="acts">
+            <button
+              className="btn primary lg"
+              style={{ width: 160 }}
+              disabled={createSignal.isPending || !intradayFields.length}
+              onClick={submitSignal}
+            >
+              {createSignal.isPending ? '创建中…' : '创建信号'}
+            </button>
+          </div>
+          <div className="hint" style={{ padding: '0 16px 16px' }}>
+            基于当天已完成的一分钟K计算，条件由 false 变 true 的那一分钟触发。
           </div>
         </div>
 

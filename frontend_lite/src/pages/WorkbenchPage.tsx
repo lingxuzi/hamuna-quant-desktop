@@ -203,8 +203,13 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
   const taskResult = task?.result ?? null
 
   const strategiesQ = useQuery({
-    queryKey: ['strategies', assetType],
+    queryKey: ['strategies', assetType, '1d'],
     queryFn: () => api.strategies(assetType, '1d'),
+    staleTime: 30_000,
+  })
+  const minuteStrategiesQ = useQuery({
+    queryKey: ['strategies', assetType, '1m'],
+    queryFn: () => api.strategies(assetType, '1m'),
     staleTime: 30_000,
   })
   const capsQ = useQuery({
@@ -220,11 +225,20 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
     enabled: positionSizing === 'policy',
   })
 
-  // 只留能导 QMT 的 —— 跑完导不出去的策略在 lite 里没有意义
-  const list = useMemo(
-    () => (strategiesQ.data?.strategies ?? []).filter(isQmtExportable),
-    [strategiesQ.data],
-  )
+  // 日线 + 分钟策略合并去重；只留能导 QMT 的 —— 跑完导不出去的策略在 lite 里没有意义
+  const list = useMemo(() => {
+    const seen = new Set<string>()
+    const out: StrategyDetail[] = []
+    for (const s of [
+      ...(strategiesQ.data?.strategies ?? []),
+      ...(minuteStrategiesQ.data?.strategies ?? []),
+    ]) {
+      if (seen.has(s.id) || !isQmtExportable(s)) continue
+      seen.add(s.id)
+      out.push(s)
+    }
+    return out
+  }, [strategiesQ.data, minuteStrategiesQ.data])
 
   // 刷新/切页后接回未结束的回测
   useEffect(() => {
@@ -314,6 +328,18 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
   }, [selected?.id, selectedSignature, assetType])
 
   const isMinuteStrategy = selected?.execution_backend === 'minute_filter'
+  const dataStatusQ = useQuery({
+    queryKey: ['dataStatus'],
+    queryFn: api.dataStatus,
+    staleTime: 60_000,
+    enabled: isMinuteStrategy,
+  })
+  const minuteStats = dataStatusQ.data?.minute ?? null
+  const minuteStartMismatch =
+    isMinuteStrategy &&
+    !!minuteStats?.earliest_date &&
+    !!start &&
+    start < minuteStats.earliest_date
   const effectiveExitSignals =
     (overrides.exit_signals as string[] | undefined) ??
     selected?.exit_signals ??
@@ -650,6 +676,19 @@ export function WorkbenchPage({ embedded = false, onSwitch }: {
                 title="逗号分隔的代码，留空 = 全市场"
               />
             </div>
+            {isMinuteStrategy && (
+              <div className="hint">
+                分钟策略逐日回放分钟K，信号分钟收盘价买入，仅支持 A 股。
+                {minuteStats?.earliest_date
+                  ? ` 本地分钟K ${minuteStats.earliest_date} ~ ${minuteStats.latest_date}（${minuteStats.trading_days} 个交易日），缺分区自动跳过。`
+                  : ' 本地暂无分钟K数据，请先在数据页同步。'}
+                {minuteStartMismatch && (
+                  <div className="hint warn">
+                    开始日期早于分钟数据起点 {minuteStats.earliest_date}，运行会被拒绝，请调整开始日期。
+                  </div>
+                )}
+              </div>
+            )}
 
             <div className="divider" />
             <div className="sect">成交方式</div>
@@ -1589,6 +1628,7 @@ const REASON_TEXT: Record<string, string> = {
   signal: '信号',
   stop_loss: '止损',
   take_profit: '止盈',
+  take_profit_open: '开盘止盈',
   trailing_stop: '移动止损',
   trailing_take_profit: '移动止盈',
   max_hold: '到期',

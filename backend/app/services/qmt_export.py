@@ -648,10 +648,14 @@ def _signals(market):
         signals = MATRIX_STRATEGY.compute_signals(market, dict(PARAMS))
         entry_mask, exit_mask = signals.entry.astype(bool), signals.exit.astype(bool)
         fallback = signals.score
+        band_low = getattr(signals, "entry_price_low", None)
+        band_high = getattr(signals, "entry_price_high", None)
     else:
         entry_mask = declared_signal_mask(market, SIGNAL_DEFS_ENTRY)
         exit_mask = declared_signal_mask(market, SIGNAL_DEFS_EXIT)
         fallback = np.zeros(market.shape, dtype=np.float32)
+        band_low = None
+        band_high = None
 
     basic = dict(BASIC_FILTER or {})
     if not basic.get("enabled", True):
@@ -664,7 +668,7 @@ def _signals(market):
         market, entry.astype(bool), SCORING, ORDER_BY, DESCENDING,
         fallback=fallback, directions=SCORING_DIRECTIONS,
     )
-    return entry, exit_mask, score
+    return entry, exit_mask, score, band_low, band_high
 
 
 # ── 下单 ──────────────────────────────────────────────────────────
@@ -804,7 +808,77 @@ def _exit_holds(market, exit_row, last_row, positions, today, open_row=None):
     return reasons
 
 
-def _trade(C, market, entry_row, exit_row, last_row, today, open_row=None):
+def _entry_band(low_row, high_row, column):
+    """该格入场价格区间 (低, 高); 双侧都无效返回 None (无区间条件)。"""
+    low = float(low_row[column]) if low_row is not None else np.nan
+    high = float(high_row[column]) if high_row is not None else np.nan
+    low_ok = np.isfinite(low) and low > 0
+    high_ok = np.isfinite(high) and high > 0
+    if not low_ok and not high_ok:
+        return None
+    return (low if low_ok else None, high if high_ok else None)
+
+def _scan_entry_band(bars, low, high):
+    """按分钟 K 扫描入场价格区间, 返回首次触达价; 未触达返回 None。
+
+    与仓库回测同口径: 开盘在区间内按开盘价; 低开等上触下沿按 low;
+    高开等回落上沿按 high; 全天未触达不买, 不回退收盘价。
+    """
+    if bars is None or len(bars) == 0:
+        return None
+    has_low = low is not None and np.isfinite(low) and low > 0
+    has_high = high is not None and np.isfinite(high) and high > 0
+    if not has_low and not has_high:
+        return None
+    if has_low and has_high and low > high:
+        return None
+    for row in range(len(bars)):
+        open_price = float(bars[row, 0])
+        if not (0 < open_price < np.inf):
+            continue
+        raw_high = float(bars[row, 1])
+        raw_low = float(bars[row, 2])
+        bar_high = raw_high if np.isfinite(raw_high) else open_price
+        bar_low = raw_low if np.isfinite(raw_low) else open_price
+        if has_low and open_price < low:
+            if bar_high >= low:
+                return float(low)
+            continue
+        if has_high and open_price > high:
+            if bar_low <= high:
+                return float(high)
+            continue
+        return open_price
+    return None
+
+def _minute_bars_from_frame(frame, day):
+    """当日 1 分钟 K → (N, 3) open/high/low; 无数据返回 None。"""
+    if frame is None or len(frame) == 0:
+        return None
+    import pandas as pd
+    try:
+        frame = pd.DataFrame(frame)
+        keep = frame.index.strftime("%Y%m%d") == str(day)
+        frame = frame[keep]
+    except (AttributeError, TypeError):
+        return None
+    if len(frame) == 0:
+        return None
+    if not all(name in frame.columns for name in ("open", "high", "low")):
+        return None
+    return np.column_stack([
+        frame[name].astype(float).values for name in ("open", "high", "low")
+    ])
+
+def _minute_code_bars(C, code, day, end_time):
+    raw = _fetch_minute(C, [code], 240, end_time)
+    if not raw:
+        return None
+    return _minute_bars_from_frame(raw.get(code), day)
+
+def _trade(C, market, entry_row, exit_row, last_row, today, open_row=None,
+           entry_price_low=None, entry_price_high=None, exec_date=None,
+           minute_end=""):
     positions = _positions(C)
     held = set(positions)
     cash_left = _available_cash(C)
@@ -827,15 +901,37 @@ def _trade(C, market, entry_row, exit_row, last_row, today, open_row=None):
     slots = int(CONFIG["max_positions"]) - len(held)
     if slots <= 0:
         return
-    for code in _ranked_entries(C, market, entry_row, last_row)[:slots]:
+    live = not bool(getattr(C, "do_back_test", False))
+    for code in _ranked_entries(C, market, entry_row, last_row):
+        if slots <= 0:
+            break
         column = market.symbols.index(code)
-        price = float(last_row[column])
+        band = _entry_band(entry_price_low, entry_price_high, column)
+        if band is not None:
+            if live:
+                # 盘中区间触发: 先挂起占位, 由每分钟定时器扫描当日 1 分钟 K,
+                # 未触及全天不买 (不回退收盘价)。
+                _STATE.band_pending.append(
+                    {"code": code, "low": band[0], "high": band[1]})
+                slots -= 1
+                continue
+            bars = _minute_code_bars(
+                C, code, exec_date if exec_date is not None else today,
+                minute_end)
+            price = _scan_entry_band(bars, band[0], band[1])
+            if price is None:
+                continue
+        else:
+            price = float(last_row[column])
+        if not np.isfinite(price):
+            continue
         spent = _buy(C, code, price, cash_left)
         if spent > 0:
             _STATE.held_since[code] = today
             # 建仓当日的浮盈从 0 起算, 不能继承上一轮持仓的峰值
             _STATE.peak[code] = 0.0
             cash_left -= spent
+            slots -= 1
 
 
 def _live_price_row(C, market):
@@ -890,6 +986,12 @@ class _State(object):
         self.pending_buy = set()
         self.pending_sell = set()
         self.minute_exec_date = None
+        # 矩阵策略盘中入场价格区间 (entry_price_low/high)
+        self.band_low = None
+        self.band_high = None
+        self.band_pending = []
+        self.band_filled = set()
+        self.band_date = None
 
 _STATE = _State()
 
@@ -912,6 +1014,11 @@ def init(C):
     # 每日一次: interval=1 天 + repeat_times=-1 (不限次数)
     C.schedule_run(_on_open, time_point, -1,
                    dt.timedelta(days=1), "qmt-export")
+    if HAS_MATRIX_STRATEGY:
+        # 盘中价格区间触发: 每分钟检查昨夜信号行上的 entry_price_low/high。
+        # 没有待触发单时回调立刻返回, 不发行情请求。
+        C.schedule_run(_on_entry_band, time.strftime("%Y%m%d") + "093200",
+                       -1, dt.timedelta(minutes=1), "qmt-entry-band")
 
 
 def after_init(C):
@@ -926,10 +1033,12 @@ def after_init(C):
     if market is None:
         print("warn: after_init got no market data")
         return
-    entry, exit_, score = _signals(market)
+    entry, exit_, score, band_low, band_high = _signals(market)
     _STATE.market = market
     _STATE.entry = entry
     _STATE.exit = exit_
+    _STATE.band_low = band_low
+    _STATE.band_high = band_high
     print("warmup ok: %d bars x %d symbols" % market.shape)
 
 
@@ -952,8 +1061,12 @@ def handlebar(C):
     if row < int(WARMUP_BARS):
         return  # 与仓库回测同口径: 预热区间只喂指标, 不交易
     _STATE.last_date = trade_date
+    band_low = _STATE.band_low[row] if _STATE.band_low is not None else None
+    band_high = _STATE.band_high[row] if _STATE.band_high is not None else None
     _trade(C, _STATE.market, _STATE.entry[row], _STATE.exit[row],
-           _STATE.market.close[row], trade_date, open_row=_STATE.market.open[row])
+           _STATE.market.close[row], trade_date, open_row=_STATE.market.open[row],
+           entry_price_low=band_low, entry_price_high=band_high,
+           exec_date=trade_date, minute_end=digits)
 
 
 def _signal_row(market, entry_fill):
@@ -977,10 +1090,58 @@ def _on_open(C):
         print("warn: no market data at open (本地没有该股票池的日线历史? "
               "需在 QMT 客户端下载)")
         return
-    entry, exit_, score = _signals(market)
+    entry, exit_, score, band_low, band_high = _signals(market)
     row = _signal_row(market, CONFIG.get("entry_fill", "open_t+1"))
+    today = time.strftime("%Y%m%d")
+    _STATE.band_pending = []
+    _STATE.band_filled = set()
+    _STATE.band_date = today
     _trade(C, market, entry[row], exit_[row],
-           _live_price_row(C, market), int(market.trading_dates[row]))
+           _live_price_row(C, market), int(market.trading_dates[row]),
+           entry_price_low=band_low[row] if band_low is not None else None,
+           entry_price_high=band_high[row] if band_high is not None else None,
+           exec_date=int(today))
+
+def _on_entry_band(C, now=None):
+    """实盘每分钟: 扫描当日已走出的 1 分钟 K, 触发挂起的区间入场单。"""
+    if C.do_back_test or not _STATE.band_pending:
+        return
+    import datetime as dt
+    now = now or dt.datetime.now()
+    today = time.strftime("%Y%m%d")
+    if _STATE.band_date != today:
+        _STATE.band_pending = []
+        return
+    if now.hour * 60 + now.minute >= 15 * 60:
+        _STATE.band_pending = []
+        return
+    if not _in_session(now):
+        return
+    codes = [item["code"] for item in _STATE.band_pending]
+    raw = _fetch_minute(C, codes, 240, "")
+    if not raw:
+        return
+    cash_left = _available_cash(C)
+    remaining = []
+    for item in _STATE.band_pending:
+        code = item["code"]
+        bars = _minute_bars_from_frame(raw.get(code), today)
+        price = _scan_entry_band(bars, item["low"], item["high"])
+        if price is None:
+            remaining.append(item)
+            continue
+        held = set(_positions(C)) | _STATE.band_filled
+        if len(held) >= int(CONFIG["max_positions"]):
+            continue  # 仓位已满: 视为错过, 不再挂起
+        spent = _buy(C, code, price, cash_left)
+        if spent > 0:
+            _STATE.held_since[code] = int(today)
+            _STATE.peak[code] = 0.0
+            _STATE.band_filled.add(code)
+            cash_left -= spent
+            continue
+        remaining.append(item)
+    _STATE.band_pending = remaining
 
 # ── 分钟模式 (period="1m") ────────────────────────────────────────
 def _fetch_minute(C, codes, count, end_time):
@@ -1353,18 +1514,27 @@ def _header(strategy, strategy_id: str, meta: dict) -> str:
         lines.append(
             "6. 表达式策略的 filter() 不随导出运行，买卖点只按 "
             "ENTRY_SIGNALS/EXIT_SIGNALS 重算（导出期已校验两者等价）")
+    else:
+        lines.append(
+            "6. 矩阵策略声明了 entry_price_low/high 时，实盘由每分钟定时器扫描"
+            "当日 1 分钟 K 触发（开盘在区间内/上触下沿/回落上沿），全天未触及"
+            "不买；日线回测导出依赖本地 1 分钟数据，缺分钟不买（与仓库回测同口径）")
     lines += ['"""', ""]
     return "\n".join(lines)
 
 
-def _effective_risk(overrides: dict, key: str, default):
-    """风控字段的 override 口径, 与回测 _override_value 一致。
+def _effective_risk(overrides: dict, key: str, default, params: dict | None = None):
+    """风控字段口径, 与回测 _risk_value 一致: overrides > META.params > 顶层常量。
 
-    必须区分「override 里没这个 key」与「显式存了 None」: 前者回落策略源文件
-    的默认值, 后者表示用户在设置里清空了风控。用 `overrides.get(key, default)`
+    必须区分「override 里没这个 key」与「显式存了 None」: 前者回落策略参数/
+    默认值, 后者表示用户在设置里清空了风控。用 `overrides.get(key, default)`
     会把显式 None 也当成缺省, 用户清空的止损会在导出脚本里复活。
     """
-    return overrides[key] if key in overrides else default
+    if key in overrides:
+        return overrides[key]
+    if params is not None and key in params:
+        return params[key]
+    return default
 
 
 def _constants(strategy, config: dict, params: dict, *, signals=None) -> str:
@@ -1379,19 +1549,23 @@ def _constants(strategy, config: dict, params: dict, *, signals=None) -> str:
         basic_filter.update(overrides["basic_filter"])
     # 风控与回测同口径: 用户在策略设置里改的止损/最大持有日必须进导出脚本,
     # 否则回测按 -5% 算、实盘按源文件的 -8% 卖, 两边结果对不上。
-    stop_loss = _effective_risk(overrides, "stop_loss", strategy.stop_loss)
-    max_hold_days = _effective_risk(overrides, "max_hold_days", strategy.max_hold_days)
-    take_profit = _effective_risk(overrides, "take_profit", getattr(strategy, "take_profit", None))
-    trailing_stop = _effective_risk(overrides, "trailing_stop", getattr(strategy, "trailing_stop", None))
+    stop_loss = _effective_risk(overrides, "stop_loss", strategy.stop_loss, params)
+    max_hold_days = _effective_risk(overrides, "max_hold_days", strategy.max_hold_days, params)
+    take_profit = _effective_risk(
+        overrides, "take_profit", getattr(strategy, "take_profit", None), params)
+    trailing_stop = _effective_risk(
+        overrides, "trailing_stop", getattr(strategy, "trailing_stop", None), params)
     ttp_activate = _effective_risk(
         overrides, "trailing_take_profit_activate",
-        getattr(strategy, "trailing_take_profit_activate", None),
+        getattr(strategy, "trailing_take_profit_activate", None), params,
     )
     ttp_drawdown = _effective_risk(
         overrides, "trailing_take_profit_drawdown",
-        getattr(strategy, "trailing_take_profit_drawdown", None),
+        getattr(strategy, "trailing_take_profit_drawdown", None), params,
     )
-    exit_on_profit_open = bool(getattr(strategy, "exit_on_profit_open", False))
+    exit_on_profit_open = bool(_effective_risk(
+        overrides, "exit_on_profit_open",
+        getattr(strategy, "exit_on_profit_open", False), params))
 
     entry_defs, exit_defs = signals or ([], [])
     # 用 repr（Python 字面量）而非 json.dumps —— json 的 true/false/null 在

@@ -129,7 +129,13 @@ np.isfinite(market.close)`（没有 `"valid"` 特征），可交易看 `market.t
 
 `make_signal_matrix(shape, *, entry=None, exit=None, score=None,
 entry_signal_code=None, exit_signal_code=None, entry_signal_ids=(),
-exit_signal_ids=())` —— 只有这些参数名。**打分由 `META.scoring` 决定**（引擎按权重
+exit_signal_ids=(), entry_price_low=None, entry_price_high=None)` —— 只有这些参数名。
+`entry_price_low/high` 是可选盘中入场价格区间（形状同 `entry`，float32；NaN 表示该侧无界；
+两侧都 NaN 或都省略 = 无盘中价格条件）。挂在 `entry != 0` 的格子上，引擎用该执行日分钟K
+扫描：开盘在区间内按开盘价成交；低于下沿则等上触下沿按 `low` 成交；高于上沿则等回落
+上沿按 `high` 成交；全天未进入区间则不买（不回退收盘价）；该日无分钟数据也不买。支持只设
+单侧（另一侧 NaN）。若规则是「昨日指标 → 次日盘中价格触发」，在 `compute_signals` 里把
+昨日的价格区间用 `shift(..., 1)` 对齐到信号行即可；涨跌停/停牌仍由引擎自动拦截。**打分由 `META.scoring` 决定**（引擎按权重
 算），不要写 `scoring_features=`/`scoring=` 这类不存在的参数（会报 unexpected
 keyword argument）。`matrix_feature(market, "列名")`；`valid_shift(values,
 periods=1, valid_mask=None)`、`valid_rolling_mean/max/min/std/sum(values,
@@ -147,8 +153,11 @@ valid_mask, window)` —— 参数名照抄，别改成 `valid`/`N`。
    - `TAKE_PROFIT = 0.10`：固定涨幅止盈（最小 1%，不能表达「任意浮盈开盘即卖」）；
    - `TRAILING_STOP`、`TRAILING_TAKE_PROFIT_ACTIVATE`、`TRAILING_TAKE_PROFIT_DRAWDOWN`、`MAX_HOLD_DAYS`。
    风控离场优先于 `exit` 信号 / `MAX_HOLD_DAYS` / 期末强平；`EXIT_ON_PROFIT_OPEN` 优先级最高。
-   **`META.params` 里的风控参数不会自动传给撮合层**：不要声明 `stop_loss_pct` 之类却只在
-   `compute_signals` 里读一下不用；规则要止损就写顶层 `STOP_LOSS`，参数表里不要留死参数。
+   风控参数可选用 `META.params` 暴露成可调参数，id 必须是框架统一键名：`stop_loss`、
+   `take_profit`、`exit_on_profit_open`、`trailing_stop`、`trailing_take_profit_activate`、
+   `trailing_take_profit_drawdown`、`max_hold_days`。引擎会直接消费这些 id（优先级：本次
+   回测 overrides > `META.params` > 顶层常量），不需要在 `compute_signals` 里再读它们；
+   其他 id 仍必须在代码里真正读取使用。没有在 `META.params` 暴露的风控条件写顶层常量。
 
 **打分与排序只有一份真相：**
 
@@ -166,8 +175,9 @@ valid_mask, window)` —— 参数名照抄，别改成 `valid`/`N`。
 - rolling / shift 的 `valid_mask` 用 `np.isfinite(源数组)`（或 `ooo_valid` 这类派生有效掩码），
   不要用与源无关的 `valid`；`required_warmup_bars()` 覆盖最大窗口 + 所有 shift 的叠加。
 - 代码条件与 `RULES` 必须一一对应：不要私自加 `ehh > 0`、`momentum > 0` 等规则未写的过滤，
-  也不要漏掉规则里的排序 / 数量截断。规则里的盘中实时价条件日线矩阵无法表达，必须改用
-  `minute_filter` 或明确降级为日线口径；涨跌停/停牌由引擎自动拦截，不用手写。
+  也不要漏掉规则里的排序 / 数量截断。规则里的「昨日决策 + 次日盘中价格区间触发」用
+  `entry_price_low/high` 表达（无需写分钟扫描代码）；其他逐分钟形态条件才改用
+  `minute_filter`。涨跌停/停牌由引擎自动拦截，不用手写。
 
 ## minute_filter 分钟策略
 
@@ -178,9 +188,10 @@ valid_mask, window)` —— 参数名照抄，别改成 `valid`/`N`。
 盘中信号列 `csgi_*`（当日条件上升沿）。导出 QMT 时函数不随脚本运行：入场只按
 `ENTRY_SIGNALS` 里声明的 `csgi_*` 重算，所以：
 
-- `ENTRY_SIGNALS` 必须非空且全是 `csgi_*`（「自定义信号」里 timeframe=intraday 的信号），最多 6 个（导出真值表校验上限）；
+- `ENTRY_SIGNALS` 必须非空且全是**已注册**的 `csgi_*`（「自定义信号」里 timeframe=intraday 的信号，见文末「当前可用信号」），最多 6 个（导出真值表校验上限）；不得编造未注册的 `csgi_*` 名字（如 `csgi_jjj_trigger`）；规则需要日线指标计算且清单里没有对应盘中信号时，改用 `matrix_native` 实现，不要用假信号冒充；
 - 函数里只用 `pl.col("csgi_xxx")` 过滤和 `symbol/datetime/close` 等聚合列，
   不得写价格、量比、涨跌幅等自算条件（导出后会丢，买得比回测多）；
+- `META.params` 的每个参数必须在函数里实际读取并参与计算，不得只赋值给从不读取的局部变量；
 - `META.scoring` 只能用盘中特征：`price/vwap/pct_vs_prev_close/pct_from_open/
   vol_ratio_1m_today/vol_ratio_3m_today/vol_ratio_5m_today/day_high_dist/
   day_low_dist/open_30m_high_dist/open_30m_low_dist`；
@@ -218,6 +229,8 @@ def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 
 动量与波动：`momentum_5d`, `momentum_10d`, `momentum_20d`, `momentum_30d`, `momentum_60d`, `annual_vol_20d`, `high_60d`, `low_60d`
 
+矩阵内置计算字段（`matrix_feature()` 可用）：`amihud_20d`, `amount_mean_20d`, `amount_ratio_5d`, `amplitude_trend_20_60`, `atr_pct`, `boll_position`, `boll_width`, `close_position`, `distance_from_low_60d`, `distance_to_high_240d`, `distance_to_high_60d`, `downside_vol_20d`, `gap_return`, `intraday_ret_20d`, `intraday_return`, `kdj_kd_diff`, `limit_up_count_20d`, `limit_up_count_60d`, `log_amount`, `log_float_mv`, `macd_dea_pct`, `macd_dif_pct`, `macd_hist_pct`, `max_ret_20d`, `mom_accel_20_60`, `obv_trend_20d`, `overnight_ret_20d`, `position_240d`, `ret_skew_20d`, `rsi_14_delta_5d`, `turnover_mean_20d`, `turnover_ratio_5d`, `turnover_std_20d`, `turnover_z_60d`, `up_days_20d`, `vol_ratio_10d`, `vol_regime_5_60`, `vol_trend_5_10`, `vol_trend_5_60`, `vol_price_corr_20d`, `vwap_bias`；也支持动态 `maN`/`emaN`/`rsi_N`/`momentum_Nd` 以及对应 `_bias`。
+
 虚拟评分：`ma20_bias = close / ma20 - 1`（仅内存计算）。
 
 涨跌停：`consecutive_limit_ups`, `consecutive_limit_downs`
@@ -234,4 +247,7 @@ def filter_minute_history(df: pl.DataFrame, params: dict) -> pl.DataFrame:
 
 ## 不可直接引用的数据
 
-不在 enriched 中, 不能引用：财务、扩展数据、概念/行业/人气排名/资金流向、盘中分时价、五档盘口。
+不在 enriched 中, 不能引用：财务、扩展数据、概念/行业/人气排名/资金流向、盘中分时价、五档盘口、
+两融标的资格/融资融券余额、北向/沪深股通持股、股东户数/龙虎榜、停复牌状态。
+不得编造 `is_margin_tradable` 这类字段名；规则依赖这些未接入数据时，不要用近似指标冒充，
+在 `RULES` 里如实注明该条件因数据未接入未实现。
